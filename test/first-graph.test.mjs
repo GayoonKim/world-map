@@ -1166,6 +1166,30 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   const chatRequest = (tab, connection = endpoint) => tab.request.get(connection.base + "/api/chat", {
     headers: { Origin: connection.origin },
   }).then(response => response.json());
+  const retryNotices = [1, 2, 3, 4, 5].map(attempt => `재연결 중 (${attempt}/5)`);
+  const recordChatNotices = async tab => {
+    const recording = await tab.locator("#chat-scroll #chat-connection").evaluateHandle(element => {
+      const notices = [];
+      const observer = new MutationObserver(() => {
+        const text = element.textContent;
+        if (!text || text === notices.at(-1)) return;
+        const { width, height } = element.getBoundingClientRect();
+        if (width > 0 && height > 0 && getComputedStyle(element).visibility === "visible") notices.push(text);
+      });
+      observer.observe(element, { childList: true, characterData: true, subtree: true });
+      return { notices, observer };
+    });
+    return async () => {
+      try {
+        return await recording.evaluate(({ notices, observer }) => {
+          observer.disconnect();
+          return notices;
+        });
+      } finally {
+        await recording.dispose();
+      }
+    };
+  };
   assert.equal(await page.getByRole("heading", { name: "프로젝트 대화" }).isVisible(), true);
   const palette = await page.evaluate(() => [".map", ".masthead", "#sidebar", "#chat"].map(selector => {
     const { backgroundColor, color } = getComputedStyle(document.querySelector(selector));
@@ -1402,8 +1426,10 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   const draft = another.getByRole("textbox", { name: "메시지" });
   const connection = another.locator("#chat-scroll #chat-connection");
   await draft.fill("전송하지 않은 초안");
+  const interruptedNotices = await recordChatNotices(another);
   proxy.interrupt();
-  await another.locator("#chat-scroll").getByText("재연결 중 (1/5)", { exact: true }).waitFor();
+  await connection.waitFor();
+  assert.ok((await interruptedNotices()).includes(retryNotices[0]));
   await another.locator("#chat-working").waitFor({ state: "hidden" });
   assert.equal(await draft.inputValue(), "전송하지 않은 초안");
   assert.equal(await another.getByText(taskResponse, { exact: true }).count(), 1);
@@ -1416,12 +1442,11 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   await connection.waitFor({ state: "hidden" });
   assert.equal(await draft.inputValue(), "전송하지 않은 초안");
 
+  const failedConnectionNotices = await recordChatNotices(another);
   proxy.interrupt({ reject: true });
-  for (const attempt of [1, 2, 3, 4, 5]) {
-    await another.locator("#chat-scroll").getByText(`재연결 중 (${attempt}/5)`, { exact: true }).waitFor();
-  }
   const connectionFailure = "연결할 수 없습니다. 네트워크 상태를 확인한 뒤 새로고침해 주세요.";
   await another.locator("#chat-scroll").getByText(connectionFailure, { exact: true }).waitFor();
+  assert.deepEqual(await failedConnectionNotices(), [...retryNotices, connectionFailure]);
   assert.equal(await another.getByText(/재연결 중/).count(), 0);
   assert.equal(await another.getByRole("button", { name: "대화 다시 연결" }).count(), 0);
   assert.equal(await draft.inputValue(), "전송하지 않은 초안");
@@ -1513,12 +1538,13 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   }
   await writeFile(join(root, "history-once"), "");
   await showTasks(reopened);
+  const historyNotices = await recordChatNotices(reopened);
   await reopened.getByRole("button", { name: "사진 크기 검사", exact: true }).click();
-  await reopened.locator("#chat-scroll").getByText("재연결 중 (1/5)", { exact: true }).waitFor();
   const restoredResponses = reopened.getByText(taskResponse, { exact: true });
   await restoredResponses.nth(1).waitFor();
   assert.equal(await restoredResponses.count(), 2);
   await reopened.locator("#chat-connection").waitFor({ state: "hidden" });
+  assert.ok((await historyNotices()).includes(retryNotices[0]));
   const wire = await protocol();
   const started = wire.filter(({ method }) => method === "thread/start");
   assert.deepEqual(started.map(({ cwd }) => cwd), ["project", "tasks/photo"]);
@@ -1553,9 +1579,11 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   server = await startServer(project, environment, ["--codex-chat"]);
   await reopened.goto(server.url);
   await showTasks(reopened);
+  const failedResumeNotices = await recordChatNotices(reopened);
   await reopened.getByRole("button", { name: "사진 크기 검사", exact: true }).click();
-  await reopened.locator("#chat-scroll").getByText("재연결 중 (1/5)", { exact: true }).waitFor();
-  await reopened.locator("#chat-scroll").getByText("저장된 Codex 대화를 재개할 수 없습니다.", { exact: true }).waitFor();
+  const resumeFailure = "저장된 Codex 대화를 재개할 수 없습니다.";
+  await reopened.locator("#chat-scroll").getByText(resumeFailure, { exact: true }).waitFor();
+  assert.deepEqual(await failedResumeNotices(), [...retryNotices, resumeFailure]);
   const newChat = reopened.getByRole("button", { name: "새 대화 열기", exact: true });
   await newChat.waitFor();
   const failedResume = (await protocol()).filter(({ method, refused }) => method === "thread/resume" && refused);
@@ -1563,8 +1591,12 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   assert.ok(failedResume.every(({ threadId }) => threadId === saved.currentThreadId));
   assert.equal((await protocol()).filter(({ method }) => method === "thread/start").length, 2);
   await newChat.click();
+  await reopened.locator("#chat-main-thread").waitFor();
   await reopened.locator("#chat-connection").waitFor({ state: "hidden" });
-  assert.equal((await protocol()).filter(({ method }) => method === "thread/start").length, 3);
+  const startedAfterRecovery = (await protocol()).filter(({ method }) => method === "thread/start");
+  assert.equal(startedAfterRecovery.length, 3);
+  assert.equal(startedAfterRecovery[2].cwd, "tasks/photo");
+  assert.notEqual(startedAfterRecovery[2].threadId, saved.currentThreadId);
   assert.equal((await protocol()).filter(({ method }) => method === "turn/start").length, expectedTurns);
 });
 
