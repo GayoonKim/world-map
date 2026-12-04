@@ -232,6 +232,8 @@ async function handle(line, client) {
         assert.ok(text.includes(JSON.stringify(thread.projectFlowLocation)));
       }
       thread.canReportCompletion = text.includes("[[worldmap-task-completed]]");
+      const preparation = /GET (\/api\/task-preparation\?\S+)를 조회합니다[^\n]*계획 버전 ([a-f0-9]{64})을 대조/.exec(text);
+      thread.preparation = preparation && { route: preparation[1], planVersion: preparation[2] };
       if (thread.cwd !== project) {
         assert.match(text, /changes 항목에 pullRequests 배열/);
         assert.match(text, / phases에 나열된 모든 세부 계획/);
@@ -261,6 +263,35 @@ async function handle(line, client) {
       turn.items.push(user);
       notify("item/completed", { ...turnParams, item: user });
       notify("thread/tokenUsage/updated", { ...turnParams, tokenUsage: { modelContextWindow: 1_000, last: { totalTokens: 250 } } });
+      if (text === "이 변경을 이제 코드에 반영해 줘.") {
+        assert.ok(thread.preparation);
+        const { route, planVersion } = thread.preparation;
+        const port = (await readFile(join(project, ".worldmap", "browser-port"), "utf8")).trim();
+        const origin = `http://127.0.0.1:${port}`;
+        const url = origin + route;
+        const view = async () => {
+          const response = await fetch(url);
+          assert.equal(response.status, 200);
+          return response.json();
+        };
+        const initial = await view();
+        assert.equal(initial.planVersion, planVersion);
+        if (initial.status !== "ready") {
+          const response = await fetch(url, { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+            body: JSON.stringify({ planVersion }) });
+          assert.equal(response.status, 202);
+          const deadline = Date.now() + 5_000;
+          let current = await view();
+          while (current.status === "preparing" && Date.now() < deadline) {
+            await wait(40);
+            current = await view();
+          }
+          assert.equal(current.status, "ready");
+        }
+        await record({ method: "implementation-prepared", threadId: thread.id, planVersion });
+        await complete(thread, turn, "이 작업의 전용 공간을 준비했습니다.");
+        return;
+      }
       if (text === "검증 완료 신호만" || text === "검증 병합과 정리") {
         assert.ok(thread.canReportCompletion && dirname(thread.cwd) === join(root, "tasks"));
         if (text === "검증 병합과 정리") {

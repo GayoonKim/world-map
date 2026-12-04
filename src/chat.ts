@@ -138,8 +138,20 @@ const answerInstructions = [
   "World Map 작업 계획을 작성하거나 갱신할 때는 공통 계획의 implementation 배열에 실제 수정할 저장소의 작업 공간만 {workspace, baseCommit}으로 적습니다. workspace는 workspaces의 ID이고 baseCommit은 구현할 기준을 확인한 Git 커밋의 전체 ID입니다. 참고만 하는 저장소는 이 배열에 넣지 마세요. 기준을 확인하지 못한 계획은 구현 승인 준비가 됐다고 안내하지 마세요.",
   "기존 동작을 바꾸는 계획에서 현재 구현을 비교하려면 세부 계획의 currentFlowTarget에 기존 함수 대상 ID를 적으세요. 프로젝트 .worldmap/browser-port의 포트로 127.0.0.1에 접속해 GET /api/implementation에 repository, file, declaration을 URL 인코딩하여 전달합니다. repository는 등록 저장소 ID, file은 저장소 상대 경로, declaration은 인수 레이블을 포함한 이름입니다. 검토한 코드와 응답 diagram을 대조한 뒤 같은 작업 공간의 workspaces 항목에 응답의 flowBasis를 기록합니다. 이후 기준을 다시 검토할 때만 flowBasis를 바꾸세요.",
   "예정 흐름에서 그 공개본의 처리를 이어 쓰면 계획 항목의 sourceStep과 연결의 sourceLink를 {target, id}로 적습니다. target은 currentFlowTarget으로 선택한 기존 함수 대상 ID이고 id는 응답 diagram의 최상위 단계 또는 연결 ID입니다. 연결의 양쪽 항목에도 각각 대응하는 sourceStep을 적으세요. 변경은 changes를 사용합니다. 기준 흐름을 조회할 수 없는 때에도 계획을 읽을 수 있도록 계획 항목과 조건은 자체 완결되게 적으세요.",
-  "계획 검토가 끝나면 사용자가 작업 화면에서 구현을 승인하도록 안내하세요. 수정 대상의 전용 작업 공간이 모두 준비된 뒤 그 작업 공간에서 코드를 수정합니다.",
+  "구현할 계획을 작성하거나 수정할 때는 사용자가 해당 작업 대화에서 코드 구현을 요청하도록 안내하세요.",
 ].join("\n");
+
+function implementationInstructions(project: string, task: Target): string {
+  const route = "/api/task-preparation?" + new URLSearchParams({ task: task.key, id: task.id }).toString();
+  return [
+    "이 안내는 같은 작업 대화에서 예전에 구현 승인 버튼을 안내한 내용을 대체합니다.",
+    "현재 사용자 메시지와 맥락에서 이 작업의 실제 코드 구현을 맡겼는지 판단합니다. 사용자의 의도가 명확한 구현 요청이 승인입니다. 계획 수정, 검토, 동작 설명만 요청받으면 계획과 설명 범위에서 답하고 작업 준비나 코드 수정을 시작하지 않습니다. 구현 여부가 모호하면 의도부터 확인합니다.",
+    task.planVersion
+      ? `명확한 구현 요청에 응답할 때만 ${JSON.stringify(join(project, ".worldmap", "browser-port"))}의 포트로 127.0.0.1에 접속해 GET ${route}를 조회합니다. 받은 planVersion과 이번 대화 요청의 계획 버전 ${task.planVersion}을 대조하세요. 일치하고 상태가 review 또는 failed이면 같은 경로에 Origin을 해당 로컬 서버 주소, Content-Type을 application/json으로 지정해 POST {"planVersion":"${task.planVersion}"}를 보냅니다. 준비가 시작됐으면 GET으로 상태를 확인합니다.`
+      : "이번 요청에 구현할 계획 버전이 없습니다. 실제 구현을 요청받았다면 필요한 수정 대상과 검토한 기준 커밋을 확인할 수 있게 계획을 준비하고 최신 계획의 구현 요청을 받으세요.",
+    "같은 버전에서 ready를 확인하면 준비된 해당 작업의 workspaces 경로에서 구현과 검증을 시작합니다. 버전이 달라졌거나 준비에 실패했거나 서버에 연결할 수 없으면 이유를 설명하고 코드 수정을 보류합니다. 권한 설정과 승인 정책을 따르세요. 구현, 원격 푸시, PR 열기와 병합은 각각 사용자가 요청한 범위에 따릅니다.",
+  ].join("\n");
+}
 
 function unavailableFlowInstructions(canCompare: boolean): string {
   return [
@@ -835,7 +847,8 @@ export class ChatService {
       const flowTask = task?.hasWorkspaces && target?.canCompareCurrent ? target : undefined;
       const flowInstructions = flowTask ? currentFlowInstructions(this.project, flowTask.id) :
         target ? unavailableFlowInstructions(target.canCompareCurrent) : projectFlowInstructions(this.project);
-      const instructions = [answerInstructions, flowInstructions, ...(target ? [completionInstructions] : [])].join("\n\n");
+      const instructions = [answerInstructions, flowInstructions,
+        ...(target ? [implementationInstructions(this.project, target), completionInstructions] : [])].join("\n\n");
       if (state.instructions?.threadId !== threadId || state.instructions.text !== instructions) {
         await connection.request("thread/inject_items", {
           threadId,

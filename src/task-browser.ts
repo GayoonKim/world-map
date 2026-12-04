@@ -516,6 +516,7 @@ export function showTaskPreviews(
   const flowViews = get("task-flow-views");
   const showPlanned = get<HTMLButtonElement>("show-planned-flow");
   const showCurrent = get<HTMLButtonElement>("show-current-flow");
+  const chatEnabled = get("workspace").dataset.chatEnabled === "true";
   const approvalPanel = get("task-preparation");
   const approvalTargets = get("task-preparation-targets");
   const approve = get<HTMLButtonElement>("approve-implementation");
@@ -669,7 +670,7 @@ export function showTaskPreviews(
     const ready = preparation?.status === "ready" && preparation.planVersion === reviewedPlan;
     const retry = preparation?.status === "failed";
     approve.textContent = retry ? "작업 공간 준비 다시 시도" : "구현 승인";
-    approve.hidden = Boolean(ready);
+    approve.hidden = chatEnabled || Boolean(ready);
     approve.disabled = Boolean(!flowConnected || preparing || !reviewedPlan || preparation?.planVersion !== reviewedPlan);
     preparationSpinner.hidden = !preparing;
     approvalTargets.replaceChildren(...(preparation?.workspaces ?? []).map(({ repository, path, baseCommit }) => {

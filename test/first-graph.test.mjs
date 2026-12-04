@@ -879,6 +879,55 @@ async function setupCodexFixture(root, after) {
   return { environment, protocol };
 }
 
+test("작업 대화의 구현 요청에서 검토한 계획으로 전용 작업 공간을 준비한다", { timeout: 35_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t);
+  const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trimEnd();
+  git("add", ".");
+  git("-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "검증 기준");
+  const baseCommit = git("rev-parse", "HEAD");
+  const { environment, protocol } = await setupCodexFixture(root, after);
+  const tasks = join(root, "tasks");
+  const folder = join(tasks, "photo");
+  await mkdir(folder, { recursive: true });
+  const config = join(project, ".worldmap");
+  await mkdir(config);
+  await writeFile(join(config, "repository.json"), JSON.stringify({ id: "photo-repo", path: repository }));
+  const { task, phase } = photoPlan();
+  task.workspaces[0].repositoryId = "photo-repo";
+  task.implementation = [{ workspace: task.workspaces[0].id, baseCommit }];
+  await writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task));
+  await writeFile(join(folder, task.phases[0].file), JSON.stringify(phase));
+  const server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  await showTasks(page);
+  await page.getByRole("button", { name: task.title, exact: true }).click();
+  const input = page.locator("#chat-input");
+  const worktree = join(folder, task.workspaces[0].path);
+  await page.locator("#chat-main-thread").waitFor();
+  assert.equal(await page.getByRole("button", { name: "구현 승인", exact: true }).count(), 0);
+  await input.fill("이 계획이 적절한지 검토해 줘.");
+  await input.press("Enter");
+  await page.getByText(`이 작업의 공통 계획은 ${task.title}입니다.`, { exact: true }).waitFor();
+  await page.locator("#chat-working").waitFor({ state: "hidden" });
+  await assert.rejects(access(worktree), { code: "ENOENT" });
+  assert.equal((await protocol()).filter(event => event.method === "implementation-prepared").length, 0);
+  await input.fill("이 변경을 이제 코드에 반영해 줘.");
+  await input.press("Enter");
+  await page.getByText("이 작업의 전용 공간을 준비했습니다.", { exact: true }).waitFor();
+  await page.getByText("전용 작업 공간이 준비됐습니다.", { exact: true }).waitFor();
+  const preparation = (await protocol()).filter(event => event.method === "implementation-prepared");
+  assert.equal(preparation.length, 1);
+  const view = await page.request.get(`/api/task-preparation?${new URLSearchParams({ task: "photo", id: task.id })}`);
+  assert.equal((await view.json()).planVersion, preparation[0].planVersion);
+  assert.equal(git("worktree", "list", "--porcelain").split("\n").includes("worktree " + worktree), true);
+  assert.equal(git("status", "--porcelain"), "");
+});
+
 test("PR 연결을 갱신해도 이미 준비한 작업 공간을 유지한다", { timeout: 35_000 }, async t => {
   const { root, project, repository, after } = await makeFixture(t);
   const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trimEnd();

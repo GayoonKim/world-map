@@ -26,9 +26,11 @@ export interface PreparationPlan {
 }
 
 export interface TaskChatTarget {
+  key: string;
   id: string;
   folder: string;
   canCompareCurrent: boolean;
+  planVersion?: string;
 }
 
 export interface TaskCatalog {
@@ -281,7 +283,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     chatTarget(key, id) {
       const entry = entries.get(key);
       if (!error && entry?.plan?.id === id && !entry.item.error) {
-        return { id, folder: join(root, key), canCompareCurrent: entry.item.canCompareCurrent };
+        return { key, id, folder: join(root, key), canCompareCurrent: entry.item.canCompareCurrent, planVersion: entry.planVersion };
       }
     },
     canCompareCurrent(task) {
