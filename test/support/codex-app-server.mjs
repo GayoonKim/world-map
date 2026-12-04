@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
-import { access, appendFile, mkdir, readFile, realpath, rename, writeFile } from "node:fs/promises";
-import { join, relative } from "node:path";
+import { createHash, randomUUID } from "node:crypto";
+import { access, appendFile, mkdir, readFile, realpath, rename, unlink, writeFile } from "node:fs/promises";
+import { dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import { WebSocketServer } from "ws";
@@ -111,7 +111,7 @@ async function handle(line, client) {
       if (writePlan) await savePlan();
       await complete(thread, turn, writePlan ? "사진 크기 검사 계획을 저장했습니다." : "추가 승인 요청을 확인했습니다.");
     } else if (method === "thread/start" || method === "thread/resume") {
-      assert.ok(params.cwd === project || params.cwd === join(root, "tasks", "photo"));
+      assert.ok(params.cwd === project || dirname(params.cwd) === join(root, "tasks"));
       assert.deepEqual(Object.keys(params).sort(), (method === "thread/start" ? ["cwd"] : ["cwd", "excludeTurns", "threadId"]));
       if (method === "thread/resume" && params.cwd !== project && await control("resume-fail")) {
         await record({ method, threadId: params.threadId, refused: true });
@@ -231,6 +231,12 @@ async function handle(line, client) {
         thread.projectFlowLocation = join(project, ".worldmap", "project-flow-location.json");
         assert.ok(text.includes(JSON.stringify(thread.projectFlowLocation)));
       }
+      thread.canReportCompletion = text.includes("[[worldmap-task-completed]]");
+      if (thread.cwd !== project) {
+        assert.match(text, /changes 항목에 pullRequests 배열/);
+        assert.match(text, / phases에 나열된 모든 세부 계획/);
+        assert.match(text, /하나라도 병합되지 않았다면 계획과 작업 공간을 보존/);
+      }
       await record({ method, threadId: thread.id, includesFlow, includesProjectFlow });
       respond({});
     } else if (method === "turn/start") {
@@ -255,6 +261,21 @@ async function handle(line, client) {
       turn.items.push(user);
       notify("item/completed", { ...turnParams, item: user });
       notify("thread/tokenUsage/updated", { ...turnParams, tokenUsage: { modelContextWindow: 1_000, last: { totalTokens: 250 } } });
+      if (text === "검증 완료 신호만" || text === "검증 병합과 정리") {
+        assert.ok(thread.canReportCompletion && dirname(thread.cwd) === join(root, "tasks"));
+        if (text === "검증 병합과 정리") {
+          const deadline = Date.now() + 10_000;
+          while (!await control("finish-task") && Date.now() < deadline) await wait(25);
+          assert.ok(await control("finish-task"));
+          const taskId = JSON.parse(await readFile(join(thread.cwd, "worldmap-task.json"), "utf8")).id;
+          const binding = createHash("sha256").update(taskId).digest("hex");
+          await unlink(join(thread.cwd, `worldmap-codex-${binding}.json`));
+          await unlink(join(thread.cwd, "worldmap-plan-check.json"));
+          await unlink(join(thread.cwd, "worldmap-task.json"));
+        }
+        await complete(thread, turn, "검증용 완료 응답입니다.\n\n[[worldmap-task-completed]]");
+        return;
+      }
       if (text.startsWith("검증 승인 ")) {
         const scenarios = JSON.parse(await readFile(join(root, "approval-scenarios.json"), "utf8"));
         const scenario = scenarios[text.slice("검증 승인 ".length)];

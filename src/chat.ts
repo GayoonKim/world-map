@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexPipe, RpcError, type Rpc } from "./codex.js";
 import { openStdio, type CodexTransport } from "./codex-transport.js";
@@ -22,6 +22,7 @@ export type ModelChoice = { model: string; name: string; efforts: string[]; defa
 type ModelSelection = { model: string; name?: string; effort?: string };
 type RateWindow = { minutes: number; used: number; resetsAt?: number };
 type Answer = { view: Approval; id: RequestId; responses: object[] };
+type Completion = { request: string; folder: string; dev: number; ino: number; reported: boolean; expires?: NodeJS.Timeout };
 export interface ChatView {
   messages: Item[];
   running: boolean;
@@ -53,6 +54,7 @@ type Session = {
   approvals: Map<string, Answer>;
   changes: Map<string, string[]>;
   turn?: string;
+  completion?: Completion;
   startedAt?: number;
   model?: ModelSelection;
   nextModel?: ModelSelection;
@@ -80,6 +82,28 @@ const timestamp = (value: unknown): number | undefined => {
 const validId = (value: unknown): value is string => /^[a-zA-Z0-9_-]{1,128}$/.test(asText(value));
 const connectionLost = "Codex 연결이 끊겼습니다. 같은 대화에서 다시 시도해 주세요.";
 const unavailable = "Codex 대화를 열 수 없습니다. 설치와 계정 연결 상태를 확인해 주세요.";
+const completionMarker = "[[worldmap-task-completed]]";
+const completionInstructions = [
+  "사용자가 요청하여 PR을 열거나 기존 PR을 연결할 때, GitHub에서 실제 PR과 변경 범위를 확인하고 그 PR이 다루는 세부 계획의 changes 항목에 pullRequests 배열을 기록합니다. 각 참조는 {repository, number}로 적으며 repository는 GitHub의 owner/repo 이름, number는 PR 번호입니다. 한 변경에 필요한 PR을 모두 연결하고 이미 확인한 연결은 유지합니다.",
+  `완료를 확인할 때는 현재 대화에 연결된 작업의 ${commonPlanName}과 phases에 나열된 모든 세부 계획을 읽습니다. 구현에 필요한 각 변경에 연결된 PR이 그 변경을 다루는지 확인합니다. 같은 저장소와 PR 번호는 한 번씩 GitHub에서 조회해 필요한 리뷰와 실제 병합을 확인합니다. 계획이나 PR 연결이 빠졌거나, 조회 및 리뷰 확인에 실패했거나, 하나라도 병합되지 않았다면 계획과 작업 공간을 보존하고 이유를 알립니다.`,
+  "현재 작업의 완료 조건을 모두 확인하고 사용자가 요청한 정리를 수행해 공통 계획 JSON까지 삭제한 경우에만 최종 답변에 완료 신호를 붙입니다. 다른 작업의 계획, 변경과 작업 공간은 그대로 둡니다.",
+  "작업 폴더 자체는 World Map이 완료 신호를 받은 뒤 비어 있을 때 정리합니다. Codex는 작업 폴더 안에서 필요한 정리와 검증을 수행하고 공통 계획 JSON을 마지막에 삭제한 뒤 최종 답변을 보냅니다. 작업 폴더 자체의 삭제나 그 삭제를 위한 권한 요청은 하지 않습니다.",
+  `그 경우 최종 답변의 마지막 줄에 ${completionMarker}만 적습니다. PR이 남았거나 정리가 막혔거나 작업이 중단됐거나 계획 파일만 이동 또는 삭제한 경우에는 완료 신호를 쓰지 않습니다.`,
+].join("\n");
+export const validCompletionRequest = (value: unknown): value is string =>
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(asText(value));
+
+function reportedCompletion(item: Wire): boolean {
+  return item.type === "agentMessage" && item.phase === "final_answer" &&
+    asText(item.text).trimEnd().split("\n").at(-1) === completionMarker;
+}
+
+function withoutCompletionMarker(text: string, running: boolean): string {
+  const line = text.lastIndexOf("\n");
+  const tail = text.slice(line + 1).trimEnd();
+  return tail === completionMarker || (running && tail && completionMarker.startsWith(tail))
+    ? text.slice(0, line + 1).trimEnd() : text;
+}
 
 function fileName(target: ThreadBinding): string {
   const version = createHash("sha256").update(target.id).digest("hex");
@@ -274,11 +298,12 @@ export class ChatService {
   private readonly resuming = new Map<string, Rpc[]>();
   private readonly shutdown = new AbortController();
   private readonly modelLists = new Map<string, Promise<ModelChoice[]>>();
+  private readonly completions = new Map<string, Completion>();
   private windows: RateWindow[] = [];
   private ratesRevision = 0;
   private closed = false;
 
-  constructor(private readonly project: string, private readonly changed: (target?: Target, all?: boolean) => void,
+  constructor(private readonly project: string, private readonly changed: (target?: Target, all?: boolean, completion?: boolean) => void,
     private readonly transport: (signal: AbortSignal) => Promise<CodexTransport> =
       async signal => { signal.throwIfAborted(); return openStdio(project); }) {}
 
@@ -294,7 +319,8 @@ export class ChatService {
 
   view(target?: Target): ChatView {
     const state = this.session(target);
-    return { messages: [...state.items.values()], running: state.running,
+    return { messages: [...state.items.values()].map(item => item.role === "agent" && !item.activity
+      ? { ...item, text: withoutCompletionMarker(item.text, state.running) } : item), running: state.running,
       approvals: [...state.approvals.values()].map(({ view }) => view),
       startedAt: state.startedAt, model: state.model, nextModel: state.nextModel,
       permissionProfile: state.permissionSettings?.permissions, permissionMode: currentPermissionMode(state.permissionSettings),
@@ -337,7 +363,7 @@ export class ChatService {
           state.permissionSettings = undefined;
           state.permissionUpdate?.observe?.();
           state.permissionNext = undefined;
-          this.changed(state.target);
+          this.changed(state.target, false, this.finishCompletion(state, false));
         }
         this.changed(undefined, true);
       });
@@ -389,6 +415,7 @@ export class ChatService {
     }
     if (!state) return;
     const turnId = asText(params.turnId) || asText(asObject(params.turn).id);
+    let completion = false;
     if (event.method === "thread/tokenUsage/updated") {
       const usage = asObject(params.tokenUsage);
       const window = amount(usage.modelContextWindow);
@@ -427,12 +454,18 @@ export class ChatService {
         }
         const msg = messageItem(item, event.method === "item/started");
         if (msg) this.updateMessage(state, msg);
+        if (state.completion && turnId && turnId === state.turn && event.method === "item/completed" && item.phase === "final_answer") {
+          state.completion.reported = reportedCompletion(item);
+        }
       } else if (event.method === "turn/completed") {
         const turn = asObject(params.turn);
         for (const raw of asArray(turn.items)) {
           const item = messageItem(raw, false);
           if (item) this.updateMessage(state, item);
+          const final = asObject(raw);
+          if (state.completion && final.phase === "final_answer") state.completion.reported = reportedCompletion(final);
         }
+        completion = this.finishCompletion(state, Boolean(turnId && turnId === state.turn && turn.status === "completed"));
         const timing = turnTiming(turn, state.startedAt);
         if (timing) state.items.set(timing.id, timing);
         state.running = false;
@@ -449,7 +482,47 @@ export class ChatService {
         }
       } else return;
     }
-    this.changed(state.target);
+    this.changed(state.target, false, completion);
+  }
+
+  private finishCompletion(state: Session, completed: boolean): boolean {
+    const record = state.completion;
+    state.completion = undefined;
+    if (!record || this.completions.get(record.request) !== record) return false;
+    if (completed && record.reported) {
+      void this.confirmCompletion(record, state.target);
+      return false;
+    }
+    this.forgetCompletion(record.request);
+    return true;
+  }
+
+  private async confirmCompletion(record: Completion, target?: Target): Promise<void> {
+    let removed = false;
+    let sameFolder = false;
+    try {
+      const folder = await lstat(record.folder);
+      sameFolder = folder.isDirectory() && folder.dev === record.dev && folder.ino === record.ino;
+      if (sameFolder) await lstat(join(record.folder, commonPlanName));
+    } catch (error) {
+      removed = (error as NodeJS.ErrnoException).code === "ENOENT";
+    }
+    if (this.completions.get(record.request) !== record) return;
+    if (removed && sameFolder) await rmdir(record.folder).catch(() => {});
+    if (this.completions.get(record.request) !== record) return;
+    if (removed) record.expires = setTimeout(() => this.forgetCompletion(record.request), 300_000).unref();
+    else this.forgetCompletion(record.request);
+    this.changed(target, false, true);
+  }
+
+  forgetCompletion(request: string): void {
+    clearTimeout(this.completions.get(request)?.expires);
+    this.completions.delete(request);
+  }
+
+  completionStatus(request: string): "pending" | "completed" | undefined {
+    const record = this.completions.get(request);
+    return record && (record.expires ? "completed" : "pending");
   }
 
   private updateMessage(state: Session, item: Item): void {
@@ -736,7 +809,7 @@ export class ChatService {
     }
   }
 
-  async send(target: Target | undefined, text: string): Promise<void> {
+  async send(target: Target | undefined, text: string, completionRequest?: string): Promise<void> {
     const state = this.session(target);
     if (state.running) throw new Error("Codex가 이 대화의 요청을 처리하고 있습니다.");
     await this.open(target);
@@ -744,6 +817,11 @@ export class ChatService {
     const { connection, id: threadId } = state;
     if (state.running || !connection || !threadId) throw new Error("현재 대화에서 전송할 수 없습니다.");
     if (state.permissionUpdate) throw new Error("권한 변경을 확인한 뒤 메시지를 보내 주세요.");
+    if (target && task && completionRequest) {
+      if (this.completions.has(completionRequest)) throw new Error("메시지를 다시 보내 주세요.");
+      state.completion = { request: completionRequest, folder: target.folder, dev: task.dev, ino: task.ino, reported: false };
+      this.completions.set(completionRequest, state.completion);
+    }
     state.running = true;
     state.error = undefined;
     const id = randomUUID();
@@ -757,7 +835,7 @@ export class ChatService {
       const flowTask = task?.hasWorkspaces && target?.canCompareCurrent ? target : undefined;
       const flowInstructions = flowTask ? currentFlowInstructions(this.project, flowTask.id) :
         target ? unavailableFlowInstructions(target.canCompareCurrent) : projectFlowInstructions(this.project);
-      const instructions = answerInstructions + "\n\n" + flowInstructions;
+      const instructions = [answerInstructions, flowInstructions, ...(target ? [completionInstructions] : [])].join("\n\n");
       if (state.instructions?.threadId !== threadId || state.instructions.text !== instructions) {
         await connection.request("thread/inject_items", {
           threadId,
@@ -785,6 +863,7 @@ export class ChatService {
       }
       this.changed(target);
     } catch {
+      const completion = state.completion?.request === completionRequest && this.finishCompletion(state, false);
       state.running = false;
       state.turn = undefined;
       state.startedAt = undefined;
@@ -794,7 +873,7 @@ export class ChatService {
         state.pendingUser = undefined;
       }
       state.error = "Codex에 메시지를 전송하지 못했습니다. 대화 상태를 확인한 뒤 다시 시도해 주세요.";
-      this.changed(target);
+      this.changed(target, false, completion);
       throw new Error(state.error);
     }
   }
@@ -814,5 +893,6 @@ export class ChatService {
     this.closed = true;
     this.shutdown.abort();
     this.pipe?.close();
+    for (const request of this.completions.keys()) this.forgetCompletion(request);
   }
 }

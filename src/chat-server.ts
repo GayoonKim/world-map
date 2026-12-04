@@ -20,8 +20,8 @@ export async function startChatServer(project: string, root: string) {
   let pending = 0;
   let lastRequest = Date.now();
   let origin: string;
-  const chats = new ChatService(project, (target, all) => {
-    const message = `event: chat\ndata: ${JSON.stringify({ taskId: target?.id ?? null, all })}\n\n`;
+  const chats = new ChatService(project, (target, all, completion) => {
+    const message = `event: chat\ndata: ${JSON.stringify({ taskId: target?.id ?? null, all, completion })}\n\n`;
     for (const listener of listeners) listener.write(message);
   }, signal => openHostedTransport(root, signal));
 

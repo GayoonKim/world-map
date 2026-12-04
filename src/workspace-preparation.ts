@@ -52,7 +52,8 @@ export function workspacePreparation(
       throw new Error("작업 공간 준비 기록의 실제 경로를 확인해 주세요.");
     }
     if (!value) {
-      const text = await readRecord(path);
+      const text = await readRecord(path) ?? (plan.legacyPlanVersion && plan.legacyPlanVersion !== plan.planVersion
+        ? await readRecord(join(directory, plan.legacyPlanVersion + ".json")) : undefined);
       return text ? JSON.parse(text) as PreparationRecord : undefined;
     }
     const temporary = join(directory, randomUUID() + ".tmp");

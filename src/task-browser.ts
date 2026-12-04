@@ -1,5 +1,7 @@
 import type { CurrentFlowView, FlowDiagram } from "./graph.js";
-import type { PlanDetailPreview, PlanEffectReference, PlanPreview, TaskItem, TaskList, TaskPreview, WorkspacePreparationView } from "./plan.js";
+import { showFloatingWindow } from "./source-window-browser.js";
+import type { CompletedTask, PlanDetailPreview, PlanEffectReference, PlanPreview, TaskItem, TaskList, TaskPreview,
+  WorkspacePreparationView } from "./plan.js";
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const taskViewKey = ({ key, id }: Pick<TaskItem, "key" | "id">): string => JSON.stringify([key, id]);
@@ -486,6 +488,25 @@ export function showTaskPreviews(
   const phases = get("task-phases");
   const back = get<HTMLButtonElement>("show-base-map");
   const base = get("base-map");
+  const completionPanel = get("task-completion-summary");
+  const completionTitle = get("task-completion-title");
+  const completionChanges = get("task-completion-changes");
+  const completionLocations = get("task-completion-locations");
+  const completionClose = get<HTMLButtonElement>("dismiss-task-completion");
+  const completionWindow = showFloatingWindow(completionPanel, {
+    header: get("task-completion-header"),
+    move: get("move-task-completion"),
+    resize: get("resize-task-completion"),
+    close: completionClose,
+    initialSize: { width: 360, height: 176 },
+    minimumSize: { width: 240, height: 120 },
+    initialPosition: (area, { width, height }) => ({ x: area.right - width - 48, y: area.bottom - height - 48 }),
+    bounds() {
+      if (!base.hidden) return { left: 0, top: 0, right: document.documentElement.clientWidth, bottom: document.documentElement.clientHeight };
+    },
+  });
+  window.addEventListener("resize", completionWindow.fit);
+  const pendingCompletions: CompletedTask[] = [];
   const taskMap = get("task-map");
   const map = get("base-map").parentElement!;
   const notice = get("task-preview-error");
@@ -525,6 +546,50 @@ export function showTaskPreviews(
     comparison?: { scope: string; references: Set<string> } } | undefined;
   let comparedNode: { scope: string; reference: string; plannedStep?: string } | undefined;
   let revealComparison: "planned" | "current" | undefined;
+
+  function showCompletion(): void {
+    if (base.hidden) return;
+    if (!completionPanel.hidden) {
+      completionWindow.fit();
+      return;
+    }
+    if (!catalog.revision || catalog.error) return;
+    const index = pendingCompletions.findIndex(result => !catalog.tasks.some(task => task.key === result.key));
+    if (index === -1) return;
+    const [result] = pendingCompletions.splice(index, 1);
+    completionTitle.title = completionTitle.textContent = `완료한 작업: ${result.title}`;
+    completionChanges.replaceChildren(...(result.summary?.changes ?? []).map(change => {
+      const item = document.createElement("li");
+      item.textContent = change;
+      return item;
+    }));
+    completionLocations.replaceChildren(...(result.summary?.locations ?? []).map(({ name, file }) => {
+      const item = document.createElement("li");
+      const declaration = document.createElement("code");
+      declaration.textContent = name;
+      const path = document.createElement("small");
+      path.textContent = file;
+      item.append(declaration, path);
+      return item;
+    }));
+    completionChanges.hidden = !completionChanges.childElementCount;
+    completionLocations.hidden = !completionLocations.childElementCount;
+    completionPanel.hidden = false;
+    completionWindow.fit();
+  }
+
+  completionClose.addEventListener("click", () => {
+    completionWindow.cancelDrag();
+    completionPanel.hidden = true;
+    completionTitle.title = completionTitle.textContent = "";
+    completionChanges.replaceChildren();
+    completionLocations.replaceChildren();
+    showCompletion();
+  });
+  events.addEventListener("task-completed", (event) => {
+    pendingCompletions.push((event as CustomEvent<CompletedTask>).detail);
+    showCompletion();
+  });
 
   function highlightComparedNode(): void {
     const active = comparedNode?.scope === drawn?.comparison?.scope ? comparedNode : undefined;
@@ -836,6 +901,7 @@ export function showTaskPreviews(
     base.hidden = false;
     map.setAttribute("aria-labelledby", "map-heading");
     listView();
+    showCompletion();
   }
 
   function open(task: TaskItem, requested?: string): void {
@@ -861,6 +927,7 @@ export function showTaskPreviews(
     }
     selectChat(task);
     const number = ++previewRequest;
+    completionWindow.cancelDrag();
     base.hidden = true;
     taskMap.hidden = back.hidden = false;
     map.setAttribute("aria-labelledby", "task-title");
@@ -925,7 +992,10 @@ export function showTaskPreviews(
         const task = data.tasks.find((task) => task.key === selected?.key);
         if (task) open(task, task.id === selected.id ? selected.phase : undefined);
         else close();
-      } else listView();
+      } else {
+        listView();
+        showCompletion();
+      }
     } catch {
       if (number !== listRequest) return;
       get("task-list-message").textContent = "작업 목록을 확인할 수 없습니다. World Map 주소를 확인해 주세요.";

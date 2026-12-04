@@ -35,6 +35,19 @@
       <p id="map-connection" class="message task-error" role="status" hidden>World Map에 연결할 수 없습니다. 터미널에서 World Map을 다시 실행해 주세요.</p>
       <div id="base-map">
       <h1 id="map-heading" class="visually-hidden">코드 지도</h1>
+      <section id="task-completion-summary" class="task-completion-summary floating-window" role="dialog" aria-labelledby="task-completion-title" hidden>
+        <header id="task-completion-header">
+          <button id="move-task-completion" class="floating-window-move" type="button" aria-label="완료 요약 이동" aria-describedby="task-completion-keyboard">⠿</button>
+          <h2 id="task-completion-title" aria-live="polite"></h2>
+          <button id="dismiss-task-completion" type="button" aria-label="완료 요약 닫기">×</button>
+        </header>
+        <div class="task-completion-details">
+          <ul id="task-completion-changes" aria-label="핵심 변경" hidden></ul>
+          <ul id="task-completion-locations" aria-label="찾아볼 코드" hidden></ul>
+        </div>
+        <button id="resize-task-completion" class="floating-window-resize" type="button" aria-label="완료 요약 크기 조절" aria-describedby="task-completion-keyboard"></button>
+        <p id="task-completion-keyboard" class="visually-hidden">방향키로 조절합니다.</p>
+      </section>
       <p id="project-flow-status" class="message task-error" role="status"></p>
       <span id="project-flow-spinner" class="task-spinner" aria-hidden="true" hidden></span>
       <div id="notice" class="map-notice" role="status">
@@ -67,9 +80,9 @@
             <div id="map-nodes"></div>
             <canvas id="map-edges" aria-hidden="true"></canvas>
           </div>
-          <section id="node-source" class="node-source" role="dialog" aria-label="코드 원문" hidden>
+          <section id="node-source" class="node-source floating-window" role="dialog" aria-label="코드 원문" hidden>
             <header id="node-source-header">
-              <button id="move-node-source" type="button" aria-label="코드 창 이동" aria-describedby="node-source-keyboard">⠿</button>
+              <button id="move-node-source" class="floating-window-move" type="button" aria-label="코드 창 이동" aria-describedby="node-source-keyboard">⠿</button>
               <div class="node-source-title">
                 <h2 id="node-source-name"></h2>
                 <p id="node-source-location"></p>
@@ -82,7 +95,7 @@
               <pre id="node-source-lines" class="node-source-lines" aria-hidden="true"></pre>
               <pre><code id="node-source-code"></code></pre>
             </div>
-            <button id="resize-node-source" type="button" aria-label="코드 창 크기 조절" aria-describedby="node-source-keyboard"></button>
+            <button id="resize-node-source" class="floating-window-resize" type="button" aria-label="코드 창 크기 조절" aria-describedby="node-source-keyboard"></button>
             <p id="node-source-keyboard" class="visually-hidden">방향키로 조절합니다.</p>
           </section>
         </div>

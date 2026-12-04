@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
@@ -228,6 +228,27 @@ function photoPlan() {
   };
   return { task, phase };
 }
+
+test("세부 계획의 변경에 실제 PR 여러 개를 연결할 수 있고 미연결 계획도 읽는다", () => {
+  const { task, phase } = photoPlan();
+  const draft = parsePhasePlan(phase, phase.id);
+  assert.equal(draft.changes[0].pullRequests, undefined);
+  const withPullRequests = pullRequests => parsePhasePlan({
+    ...phase, changes: [{ ...phase.changes[0], pullRequests }],
+  }, phase.id);
+  const references = [{ repository: "apple/swift-algorithms", number: 202 }, { repository: "apple/swift-algorithms", number: 224 }];
+  const linked = withPullRequests(references);
+  assert.deepEqual(linked.changes[0].pullRequests, references);
+  assert.deepEqual(withPullRequests([]).changes[0].pullRequests, []);
+  const common = parseTaskPlan(task);
+  assert.deepEqual(composePreview(common, [linked]), composePreview(common, [draft]));
+  assert.throws(() => withPullRequests(references[0]), /pullRequests.*목록/);
+  assert.throws(() => withPullRequests([{ repository: "https://github.com/apple/swift-algorithms", number: 202 }]), /owner\/repo/);
+  assert.throws(() => withPullRequests([{ repository: "apple/..", number: 202 }]), /owner\/repo/);
+  for (const number of [0, -1, 1.5, "202"]) {
+    assert.throws(() => withPullRequests([{ repository: "apple/swift-algorithms", number }]), /number/);
+  }
+});
 
 test("계획 검사가 선행 단계를 순서대로 적용하고 순환 및 작업 폴더 밖 참조를 거부한다", () => {
   const { task, phase } = photoPlan();
@@ -857,6 +878,213 @@ async function setupCodexFixture(root, after) {
   });
   return { environment, protocol };
 }
+
+test("PR 연결을 갱신해도 이미 준비한 작업 공간을 유지한다", { timeout: 35_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t);
+  const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trimEnd();
+  git("add", ".");
+  git("-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "검증 기준");
+  const baseCommit = git("rev-parse", "HEAD");
+  const tasks = join(root, "tasks");
+  const folder = join(tasks, "photo");
+  await mkdir(folder, { recursive: true });
+  const config = join(project, ".worldmap");
+  await mkdir(config);
+  await writeFile(join(config, "repository.json"), JSON.stringify({ id: "photo-repo", path: repository }));
+  const { task, phase } = photoPlan();
+  task.workspaces[0].repositoryId = "photo-repo";
+  task.implementation = [{ workspace: task.workspaces[0].id, baseCommit }];
+  await writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task));
+  await writeFile(join(folder, task.phases[0].file), JSON.stringify(phase));
+  const server = await startServer(project, {}, ["--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  await showTasks(page);
+  await page.getByRole("button", { name: task.title, exact: true }).click();
+  const worktree = join(folder, task.workspaces[0].path);
+  const route = `/api/task-preparation?${new URLSearchParams({ task: "photo", id: task.id })}`;
+  const { planVersion } = await (await page.request.get(route)).json();
+  await page.getByRole("button", { name: "구현 승인", exact: true }).click();
+  await page.getByText("전용 작업 공간이 준비됐습니다.", { exact: true }).waitFor();
+  assert.equal((await (await page.request.get(route)).json()).planVersion, planVersion);
+  assert.equal(git("worktree", "list", "--porcelain").split("\n").includes("worktree " + worktree), true);
+  assert.equal(git("status", "--porcelain"), "");
+  const { dev, ino } = await stat(folder);
+  const legacy = createHash("sha256").update(JSON.stringify([folder, dev, ino]));
+  for (const name of ["worldmap-task.json", task.phases[0].file]) {
+    legacy.update(JSON.stringify([name, await readFile(join(folder, name), "utf8")]));
+  }
+  const records = join(project, ".worldmap", "workspace-preparation");
+  const legacyRecord = join(records, legacy.digest("hex") + ".json");
+  const currentRecord = join(records, planVersion + ".json");
+  await rename(currentRecord, legacyRecord);
+  assert.equal((await (await page.request.get(route)).json()).status, "ready");
+  await rename(legacyRecord, currentRecord);
+
+  phase.changes[0].pullRequests = [{ repository: "apple/swift-algorithms", number: 202 }];
+  const reordered = Object.fromEntries(Object.entries(phase).reverse());
+  await atomicSave(join(folder, task.phases[0].file), JSON.stringify(reordered, null, 2));
+  assert.deepEqual(await (await page.request.get(route)).json(), {
+    planVersion, status: "ready",
+    workspaces: [{ repository: basename(repository), path: task.workspaces[0].path, baseCommit }],
+  });
+  phase.changes[0].reason = "다른 변경이 필요합니다.";
+  await atomicSave(join(folder, task.phases[0].file), JSON.stringify(phase, null, 2));
+  const revised = await (await page.request.get(route)).json();
+  assert.notEqual(revised.planVersion, planVersion);
+  assert.equal(revised.status, "review");
+});
+
+test("정리한 작업의 요약을 요청한 탭의 전체 지도에서만 표시한다", { timeout: 40_000 }, async (t) => {
+  const { root, project, repository, after } = await makeFixture(t);
+  const tasks = join(root, "tasks");
+  const { environment } = await setupCodexFixture(root, after);
+  await mkdir(tasks);
+  const server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 900 } });
+  const other = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(8_000);
+  other.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  await other.goto(server.url);
+  const registration = (await (await page.request.get("/api/group")).json()).repositories[0].repository;
+  const folder = join(tasks, "photo");
+  const remaining = join(tasks, "next");
+  const change = "유효한 사진 크기 범위를 검사합니다.";
+  const titles = ["사진 업로드 검사", "후속 작업"];
+  for (const [index, path] of [folder, remaining].entries()) {
+    await mkdir(path);
+    await writeFile(join(path, "worldmap-plan-check.json"), JSON.stringify({ id: "check", summary: change, changes: [] }));
+    await writeFile(join(path, "worldmap-task.json"), JSON.stringify({
+      schemaVersion: 1, id: basename(path), title: titles[index], changesExistingBehavior: false,
+      workspaces: [{ id: "swift", repositoryId: registration.id, path: "code/swift" }],
+      initial: { entry: "start", steps: [{ id: "start", label: "사진 선택" }],
+        targets: [{ id: "policy", kind: "existing", workspace: "swift", file: targetPath, name: policyDeclaration }] },
+      phases: [{ id: "check", title: "크기 검사", file: "worldmap-plan-check.json" }],
+    }));
+  }
+  const taskButton = (tab, index) => tab.getByRole("button", { name: titles[index], exact: true });
+  for (const tab of [page, other]) {
+    await showTasks(tab);
+    await taskButton(tab, 0).click();
+    await tab.locator("#chat-main-thread").waitFor();
+  }
+  const summary = page.locator("#task-completion-summary");
+  const send = async text => {
+    const response = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/api/chat") &&
+      response.request().method() === "POST" && response.request().postDataJSON()?.text === text);
+    const composer = page.locator("#chat-input");
+    await composer.fill(text);
+    await composer.press("Enter");
+    const sent = await response;
+    assert.equal(sent.status(), 200, await sent.text());
+    return sent.request().postDataJSON().completion;
+  };
+
+  const declined = page.waitForResponse(response => new URL(response.url()).searchParams.has("completion") &&
+    response.request().method() === "GET" && response.status() === 404);
+  await send("검증 완료 신호만");
+  await declined;
+  const endpoint = await chatEndpoint(server, page);
+  const status = request => page.request.get(`${endpoint.base}/api/chat?completion=${request}`,
+    { headers: { Origin: endpoint.origin } });
+  await page.getByText("검증용 완료 응답입니다.", { exact: true }).waitFor();
+  assert.doesNotMatch(await page.locator("#chat-messages").innerText(), /worldmap-task-completed/);
+  assert.equal(await summary.isVisible(), false);
+
+  const accepted = await send("검증 병합과 정리");
+  assert.deepEqual(await (await status(accepted)).json(), { status: "pending" });
+  await taskButton(page, 1).click();
+  await writeFile(join(root, "finish-task"), "");
+  await other.locator("#base-map").waitFor();
+  assert.equal(await other.locator("#task-completion-summary").isVisible(), false);
+  assert.equal(await page.locator("#task-title").textContent(), titles[1]);
+  await page.getByRole("button", { name: "전체 코드 지도", exact: true }).click();
+  await summary.getByRole("heading", { name: "완료한 작업: " + titles[0] }).waitFor();
+  await summary.getByText(change, { exact: true }).waitFor();
+  await summary.getByText(policyDeclaration, { exact: true }).waitFor();
+  await summary.getByText(targetPath, { exact: true }).waitFor();
+  await taskButton(page, 0).waitFor({ state: "hidden" });
+  await taskButton(page, 1).waitFor();
+  await assert.rejects(stat(folder), { code: "ENOENT" });
+  assert.equal((await stat(join(remaining, "worldmap-task.json"))).isFile(), true);
+
+  const move = summary.getByRole("button", { name: "완료 요약 이동" });
+  const resize = summary.getByRole("button", { name: "완료 요약 크기 조절" });
+  const dismiss = summary.getByRole("button", { name: "완료 요약 닫기" });
+  async function drag(handle, dx, dy) {
+    const { x, y, width, height } = await handle.boundingBox();
+    await page.mouse.move(x + width / 2, y + height / 2);
+    await page.mouse.down();
+    await page.mouse.move(x + width / 2 + dx, y + height / 2 + dy, { steps: 8 });
+    await page.mouse.up();
+  }
+
+  const opened = await summary.boundingBox();
+  await drag(resize, 24, 20);
+  const initial = await summary.boundingBox();
+  assert.deepEqual(initial, { ...opened, width: opened.width + 24, height: opened.height + 20 });
+  await drag(summary.locator("h2"), -initial.x, -initial.y);
+  const moved = await summary.boundingBox();
+  const masthead = await page.locator(".masthead").boundingBox();
+  const sidebar = await page.locator("#sidebar").boundingBox();
+  assert.ok(moved.y < masthead.y + masthead.height && moved.x < sidebar.x + sidebar.width);
+  assert.deepEqual([moved.width, moved.height], [initial.width, initial.height]);
+  await dismiss.click({ trial: true });
+  await drag(resize, 60, 48);
+  const resized = await summary.boundingBox();
+  assert.deepEqual([resized.width, resized.height], [moved.width + 60, moved.height + 48]);
+  await move.press("ArrowDown");
+  await resize.press("ArrowLeft");
+  const adjusted = await summary.boundingBox();
+  assert.deepEqual(adjusted, { ...resized, y: resized.y + 20, width: resized.width - 20 });
+  await drag(summary.locator("h2"), 1_050, 0);
+  const besideChat = await summary.boundingBox();
+  assert.ok(besideChat.x >= (await page.locator("#chat").boundingBox()).x);
+  await page.setViewportSize({ width: 320, height: 480 });
+  await page.waitForFunction(() => {
+    const { left, right, top, bottom } = document.getElementById("task-completion-summary").getBoundingClientRect();
+    return left >= 0 && top >= 0 && right <= innerWidth && bottom <= innerHeight;
+  });
+  await dismiss.click({ trial: true });
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await summary.waitFor();
+  await page.waitForFunction(frame => {
+    const { x, y, width, height } = document.getElementById("task-completion-summary").getBoundingClientRect();
+    return x === frame.x && y === frame.y && width === frame.width && height === frame.height;
+  }, besideChat);
+
+  await page.getByRole("tab", { name: "파일 탐색기" }).click();
+  await page.locator("#directory-list > li > details > summary").click();
+  const search = page.getByRole("searchbox", { name: "기능 검색" });
+  await search.fill(policyDeclaration);
+  await search.press("Enter");
+  const result = page.getByRole("list", { name: "기능 검색 결과" }).getByRole("button", { name: /PhotoSizePolicy.swift/ });
+  await result.click();
+  await page.locator("#world-map").getByRole("button", { name: policyDeclaration, exact: true })
+    .and(page.locator(`[title$="${targetPath}:${targetLine}"]`)).click();
+  const source = page.getByRole("dialog", { name: "코드 원문" });
+  await source.getByText("return bytes > 0 && bytes <= maximumBytes", { exact: false }).waitFor();
+  assert.equal(await summary.isVisible(), true);
+  await dismiss.click();
+  assert.equal(await summary.locator("ul li").count(), 0);
+  assert.equal(await source.isVisible(), true);
+  await source.getByRole("button", { name: "코드 창 닫기" }).click();
+  await showTasks(page);
+  await taskButton(page, 1).click();
+  await rename(join(remaining, "worldmap-task.json"), join(root, "manually-moved.json"));
+  await page.locator("#base-map").waitFor();
+  assert.equal(await summary.isVisible(), false);
+  assert.equal(await summary.locator("h2").textContent(), "");
+});
 
 test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex 대화를 열고 이력을 다시 읽는다", { timeout: 45_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);

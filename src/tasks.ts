@@ -13,6 +13,7 @@ interface TaskEntry {
   plan?: TaskPlan;
   phases: Map<string, PhasePlan | string>;
   planVersion?: string;
+  legacyPlanVersion?: string;
 }
 
 export interface PreparationPlan {
@@ -20,6 +21,7 @@ export interface PreparationPlan {
   id: string;
   folder: string;
   planVersion: string;
+  legacyPlanVersion?: string;
   targets: { id: string; repositoryId: string; path: string; baseCommit: string }[];
 }
 
@@ -133,30 +135,58 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   const fallback = before?.item ?? { key, title: key, phases: [] };
   const folder = join(root, key);
   const digest = createHash("sha256");
-  const collect = (file: string) => (source: string) => { digest.update(JSON.stringify([file, source])); };
+  const legacyDigest = createHash("sha256");
   let plan: TaskPlan;
   try {
     const { dev, ino } = await lstat(folder);
-    digest.update(JSON.stringify([folder, dev, ino]));
-    plan = parseTaskPlan(await readJson(root, join(folder, commonPlanName), collect(commonPlanName)));
+    const identity = JSON.stringify([folder, dev, ino]);
+    digest.update(identity);
+    legacyDigest.update(identity);
+    plan = parseTaskPlan(await readJson(root, join(folder, commonPlanName), source => {
+      const record = JSON.stringify([commonPlanName, source]);
+      digest.update(record);
+      legacyDigest.update(record);
+    }));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
     return { item: { ...fallback, canCompareCurrent: false, error: `${commonPlanName}의 ${(error as Error).message}` }, phases: new Map() };
   }
   const phases = new Map<string, PhasePlan | string>();
   for (const { id, file } of plan.phases) {
-    try { phases.set(id, parsePhasePlan(await readJson(root, join(folder, file), collect(file)), id)); }
-    catch (error) {
+    try {
+      const value = await readJson(root, join(folder, file), source => {
+        legacyDigest.update(JSON.stringify([file, source]));
+      });
+      phases.set(id, parsePhasePlan(value, id));
+      const phase = value as { changes: Record<string, unknown>[] };
+      const implementation = { ...phase, changes: phase.changes.map(({ pullRequests, ...change }) => change) };
+      digest.update(JSON.stringify([file, implementation], (_key, value) => {
+        if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+        return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+      }));
+    } catch (error) {
       phases.set(id, (error as NodeJS.ErrnoException).code === "ENOENT"
         ? `${file}을 찾을 수 없습니다. 파일을 복원하거나 공통 계획의 참조를 수정해 주세요.`
         : `${file}의 ${(error as Error).message}`);
     }
   }
   const hasImplementation = Boolean(plan.implementation?.length);
-  return { plan, phases, planVersion: hasImplementation ? digest.digest("hex") : undefined, item: {
+  const details = [...phases.values()].filter((phase): phase is PhasePlan => typeof phase !== "string");
+  const targets = [...plan.initial.targets, ...details.flatMap(phase => phase.targets)];
+  const preferred = new Set(details.map(phase => phase.currentFlowTarget));
+  const locations = new Map<string, { name: string; file: string }>();
+  const addLocation = ({ name, file }: { name: string; file: string }) => {
+    if (locations.size < 3) locations.set(JSON.stringify([name, file]), { name, file });
+  };
+  for (const target of targets) if (preferred.has(target.id)) addLocation(target);
+  for (const target of targets) addLocation(target);
+  const changes = [...new Set(details.map(phase => phase.summary))].slice(0, 3);
+  return { plan, phases, planVersion: hasImplementation ? digest.digest("hex") : undefined,
+    legacyPlanVersion: hasImplementation ? legacyDigest.digest("hex") : undefined, item: {
     key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
     hasImplementation,
+    summary: { changes, locations: [...locations.values()] },
     canCompareCurrent: plan.changesExistingBehavior ?? legacyChangesExistingBehavior(plan, phases),
   } };
 }
@@ -301,9 +331,10 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
       }
       const { plan } = entry;
       for (const phase of plan.phases) composePreview(plan, phaseSequence(plan, entry.phases, phase.id));
-      return { key, id, folder, planVersion: entry.planVersion, targets: entry.plan.implementation.map(target => ({
-        ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
-      })) };
+      return { key, id, folder, planVersion: entry.planVersion, legacyPlanVersion: entry.legacyPlanVersion,
+        targets: entry.plan.implementation.map(target => ({
+          ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
+        })) };
     },
     async close() {
       closed = true;
