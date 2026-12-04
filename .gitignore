@@ -1,0 +1,35 @@
+# 운영체제가 생성하는 파일
+.DS_Store
+Thumbs.db
+Desktop.ini
+
+# 실행 설정과 로컬 검증 산출물
+.worldmap/
+.codex/
+.audit/
+node_modules/
+dist/
+/test-results/
+/playwright-report/
+*.tap
+*.log
+*.sqlite
+*.sqlite3
+
+# 로컬 인증 설정과 키
+.env
+.env.*
+!.env.example
+!.env.sample
+.envrc
+.npmrc
+.netrc
+.git-credentials
+.aws/
+.ssh/
+auth.json
+credentials.json
+*.key
+*.pem
+*.p12
+*.pfx

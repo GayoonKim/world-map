@@ -1,0 +1,47 @@
+{
+  "name": "world-map-local",
+  "version": "0.1.0",
+  "license": "Apache-2.0",
+  "private": true,
+  "type": "module",
+  "bin": {
+    "world-map": "scripts/world-map.mjs"
+  },
+  "files": [
+    "dist/**/*.js",
+    "web/index.html",
+    "web/style.css",
+    "scripts/add-repository.mjs",
+    "scripts/world-map.mjs",
+    "docs/examples/photo-upload.md",
+    "CONTRIBUTING.md",
+    "THIRD_PARTY_NOTICES.md",
+    "licenses/tree-sitter-swift-0.7.1.txt"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "prepack": "npm run build",
+    "start": "node dist/server.js",
+    "repo:add": "node scripts/add-repository.mjs",
+    "test": "npm run build && node --test test/check-staged.test.mjs test/first-graph.test.mjs test/npm-pack.test.mjs"
+  },
+  "dependencies": {
+    "@ladybugdb/core": "0.23.1",
+    "chokidar": "4.0.3",
+    "ignore": "7.0.5",
+    "koffi": "3.3.8",
+    "tree-sitter": "0.22.4",
+    "tree-sitter-swift": "0.7.1",
+    "typescript": "5.9.3",
+    "web-tree-sitter": "0.25.10",
+    "ws": "8.23.1"
+  },
+  "devDependencies": {
+    "@types/node": "^22.0.0",
+    "@types/ws": "8.18.1",
+    "playwright-core": "1.56.1"
+  }
+}

@@ -1,0 +1,639 @@
+import type { CodeNode, GroupView, KeyFlow, ProjectFlowView } from "./graph.js";
+
+const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const regionOf = (path: string) => path.includes("/") ? path.split("/")[0] : "";
+const pointKey = (repository: string, node: string) => JSON.stringify([repository, node]);
+
+interface Selection {
+  repository: string;
+  node: CodeNode;
+}
+
+interface Point {
+  x: number;
+  y: number;
+}
+
+interface Camera extends Point {
+  scale: number;
+}
+
+interface RepositoryLayout {
+  center: Point;
+  color: number;
+  files: Map<string, number>;
+  nextFile: number;
+  symbols: Map<string, Map<string, number>>;
+}
+
+function spaceStars() {
+  let seed = 7927;
+  const sample = () => {
+    seed = (Math.imul(1664525, seed) + 1013904223) >>> 0;
+    return seed / 4294967296;
+  };
+  return Array.from({ length: 136 }, () => ({ x: sample(), y: sample(), light: sample() }));
+}
+
+function ringPoint(index: number, firstCount: number, radius: number, gap: number, start: number): Point {
+  let ring = 1;
+  while (index >= ring * firstCount) {
+    index -= ring * firstCount;
+    ring++;
+  }
+  const angle = start + Math.PI * 2 * index / (ring * firstCount);
+  const distance = radius + (ring - 1) * gap;
+  return { x: Math.cos(angle) * distance, y: Math.sin(angle) * distance };
+}
+
+function position(element: HTMLElement, point: Point, leftLabel = false): void {
+  element.classList.add("map-position");
+  element.style.left = `${point.x}px`;
+  element.style.top = `${point.y}px`;
+  element.dataset.labelSide = leftLabel ? "left" : "right";
+}
+
+function mapLabel(text: string): HTMLSpanElement {
+  const label = document.createElement("span");
+  label.className = "map-label";
+  label.textContent = text;
+  return label;
+}
+
+function drawKeyFlow(flow: KeyFlow): HTMLOListElement {
+  const list = document.createElement("ol");
+  list.className = "key-flow-steps";
+  const byId = new Map(flow.steps.map(step => [step.id, step]));
+  for (const step of flow.steps) {
+    const row = document.createElement("li");
+    const title = document.createElement("strong");
+    title.textContent = step.label;
+    row.append(title);
+    if (step.flow?.steps.length) row.append(drawKeyFlow(step.flow));
+    const branches = flow.links.filter(link => link.from === step.id && link.condition);
+    if (branches.length) {
+      const conditions = document.createElement("ul");
+      for (const branch of branches) {
+        const item = document.createElement("li");
+        item.textContent = `${branch.condition} → ${byId.get(branch.to)?.label}`;
+        conditions.append(item);
+      }
+      row.append(conditions);
+    }
+    list.append(row);
+  }
+  return list;
+}
+
+function incomplete(flow: KeyFlow): boolean {
+  return Boolean(flow.partial || flow.steps.some(step => step.flow && incomplete(step.flow)));
+}
+
+export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean) => void) {
+  const map = get("world-map");
+  const stage = get("map-stage");
+  const layer = get("map-nodes");
+  const canvas = get<HTMLCanvasElement>("map-edges");
+  const zoomIn = get<HTMLButtonElement>("zoom-map-in");
+  const zoomOut = get<HTMLButtonElement>("zoom-map-out");
+  const relationList = get("map-relations");
+  const panel = get("project-flow");
+  const scroll = get("base-map").parentElement!;
+  const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
+  const stars = spaceStars();
+  let view: GroupView = { repositories: [], connections: [] };
+  let names = new Map<string, string>();
+  let selection: Selection | undefined;
+  let focused: { result: ProjectFlowView; entry: GroupView["repositories"][number] } | undefined;
+  let beforeFocus: { selection?: Selection; camera?: Camera; automatic: Camera; repositories: string; left: number; top: number } | undefined;
+  let points = new Map<string, HTMLButtonElement>();
+  let links: { from: HTMLElement; to: HTMLElement; emphasis: boolean; arrow: boolean }[] = [];
+  let pulseStart: number | undefined;
+  const overviewFiles = new Map<string, string[]>();
+  const layouts = new Map<string, RepositoryLayout>();
+  let nextRepository = 0;
+  let overviewPoints: Point[] = [];
+  let visiblePoints: Point[] = [];
+  let focusPoints: Point[] = [];
+  let automaticPoints: Point[] = [];
+  let overviewRepositories = "";
+  let frame = 0;
+  let camera: Camera | undefined;
+  let movement: { from: Camera; to: Camera; start: number } | undefined;
+  let drag: { pointer: number; x: number; y: number; camera: Camera } | undefined;
+
+  function entry(repository: string | undefined) {
+    return view.repositories.find(item => item.repository.id === repository);
+  }
+
+  function repositoryLayoutKey(): string {
+    return JSON.stringify(view.repositories.map(({ repository, graph }) => [repository.id, Boolean(graph)]));
+  }
+
+  function layoutFor(repository: string): RepositoryLayout {
+    let layout = layouts.get(repository);
+    if (!layout) {
+      const index = nextRepository++;
+      const center = index === 0 ? { x: 0, y: 0 } : ringPoint(index - 1, 6, 420, 420, -Math.PI / 7);
+      layout = { center, color: index % 6, files: new Map(), nextFile: 0, symbols: new Map() };
+      layouts.set(repository, layout);
+    }
+    return layout;
+  }
+
+  function filePoint(layout: RepositoryLayout, path: string): Point {
+    let index = layout.files.get(path);
+    if (index === undefined) {
+      index = layout.nextFile++;
+      layout.files.set(path, index);
+    }
+    const offset = ringPoint(index, 6, 108, 105, -Math.PI * .76);
+    return { x: layout.center.x + offset.x, y: layout.center.y + offset.y };
+  }
+
+  function symbolPoint(layout: RepositoryLayout, node: CodeNode, file: Point): Point {
+    const slots = layout.symbols.get(node.path) ?? new Map();
+    layout.symbols.set(node.path, slots);
+    let index = slots.get(node.id);
+    if (index === undefined) {
+      index = slots.size;
+      slots.set(node.id, index);
+    }
+    const direction = Math.atan2(file.y - layout.center.y, file.x - layout.center.x);
+    const offset = ringPoint(index, 7, 62, 74, direction);
+    return { x: file.x + offset.x, y: file.y + offset.y };
+  }
+
+  function fit(points: Point[], maximum = 1.12): Camera {
+    if (!points.length) return { x: 0, y: 0, scale: 1 };
+    let left = Infinity, right = -Infinity, top = Infinity, bottom = -Infinity;
+    for (const point of points) {
+      left = Math.min(left, point.x);
+      right = Math.max(right, point.x);
+      top = Math.min(top, point.y);
+      bottom = Math.max(bottom, point.y);
+    }
+    // 전체 맞춤에서 가장자리의 노드와 이름 주위에 여백을 둔다.
+    const scale = Math.min(maximum, Math.max(40, stage.clientWidth - 242) / Math.max(1, right - left),
+      Math.max(40, stage.clientHeight - 184) / Math.max(1, bottom - top));
+    return { x: -(left + right) * scale / 2, y: -(top + bottom) * scale / 2, scale };
+  }
+
+  function currentCamera(): Camera {
+    return camera ?? fit(automaticPoints);
+  }
+
+  function positionCamera(): void {
+    const { x, y, scale } = currentCamera();
+    layer.style.transform = `translate(${stage.clientWidth / 2 + x}px, ${stage.clientHeight / 2 + y}px) scale(${scale})`;
+    layer.style.setProperty("--map-marker-scale", String(1 / scale));
+    zoomIn.disabled = scale >= 3;
+    zoomOut.disabled = scale <= Math.min(.25, fit(visiblePoints).scale);
+  }
+
+  function applyCamera(): void {
+    positionCamera();
+    paint();
+  }
+
+  function moveToFocus(): void {
+    const from = currentCamera();
+    const to = fit(focusPoints, 2);
+    if (reducedMotion.matches || (from.x === to.x && from.y === to.y && from.scale === to.scale)) {
+      movement = undefined;
+      camera = to;
+      applyCamera();
+    } else {
+      movement = { from, to, start: performance.now() };
+      paint();
+    }
+    if (!get("base-map").hidden) stage.scrollIntoView({ block: "nearest", behavior: "instant" });
+  }
+
+  function zoom(factor: number, anchor: Point = { x: 0, y: 0 }): void {
+    movement = undefined;
+    const current = currentCamera();
+    const scale = Math.max(Math.min(.25, fit(visiblePoints).scale), Math.min(3, current.scale * factor));
+    const ratio = scale / current.scale;
+    camera = { x: anchor.x + (current.x - anchor.x) * ratio, y: anchor.y + (current.y - anchor.y) * ratio, scale };
+    applyCamera();
+  }
+
+  function paint(): void {
+    cancelAnimationFrame(frame);
+    frame = requestAnimationFrame(draw);
+  }
+
+  function draw(now: number): void {
+    if (movement) {
+      const { from, to, start } = movement;
+      const progress = reducedMotion.matches ? 1 : Math.min(1, Math.max(0, (now - start) / 320));
+      const eased = progress ** 2 * (3 - 2 * progress);
+      camera = progress === 1 ? to : { x: from.x + (to.x - from.x) * eased,
+        y: from.y + (to.y - from.y) * eased, scale: from.scale + (to.scale - from.scale) * eased };
+      if (progress === 1) movement = undefined;
+      positionCamera();
+    }
+    const bounds = canvas.getBoundingClientRect();
+    if (!bounds.width || !bounds.height) return;
+    const scale = Math.min(devicePixelRatio, 2, 8192 / Math.max(bounds.width, bounds.height));
+    const width = Math.round(bounds.width * scale), height = Math.round(bounds.height * scale);
+    if (canvas.width !== width) canvas.width = width;
+    if (canvas.height !== height) canvas.height = height;
+    const ctx = canvas.getContext("2d");
+    if (!ctx) return;
+    ctx.setTransform(scale, 0, 0, scale, 0, 0);
+    ctx.clearRect(0, 0, bounds.width, bounds.height);
+    const count = Math.min(stars.length, Math.round(25 + bounds.width * bounds.height / 8_000));
+    ctx.fillStyle = "#c8d7ff";
+    for (let index = 0; index < count; index++) {
+      const star = stars[index];
+      const x = star.x * bounds.width, y = star.y * bounds.height;
+      const size = .5 + star.light * 1.1;
+      ctx.globalAlpha = .13 + .48 * star.light ** 2;
+      ctx.fillRect(x, y, size, size);
+      if (star.light > .97) {
+        ctx.globalAlpha = .16;
+        ctx.fillRect(x - 2, y + .35, size + 4, .55);
+        ctx.fillRect(x + .35, y - 2, .55, size + 4);
+      }
+    }
+    ctx.globalAlpha = 1;
+    const progress = pulseStart === undefined || focused || reducedMotion.matches ? 1 : Math.max(0, (now - pulseStart) / 740);
+    let pulsing = false;
+    for (const { from, to, emphasis, arrow } of links) {
+      const a = from.getBoundingClientRect();
+      const b = to.getBoundingClientRect();
+      const x = a.left + a.width / 2 - bounds.left;
+      const y = a.top + a.height / 2 - bounds.top;
+      const u = b.left + b.width / 2 - bounds.left;
+      const v = b.top + b.height / 2 - bounds.top;
+      const dx = u - x, dy = v - y;
+      const loop = from === to;
+      if (!loop && Math.hypot(dx, dy) < 1) continue;
+      const cx = (x + u) / 2 - dy * .14;
+      const cy = (y + v) / 2 + dx * .14;
+      const angle = loop ? Math.atan2(25, -18) : Math.atan2(v - cy, u - cx);
+      const endX = loop ? x + 4 : u - Math.cos(angle) * 6;
+      const endY = loop ? y - 4 : v - Math.sin(angle) * 6;
+      const loopLeft = x - 24, loopRight = x + 22, loopTop = y - 29;
+      ctx.strokeStyle = emphasis ? (focused ? "#91eadc" : "#b6d5ff") : arrow ? "#7898c7" : "#4e6388";
+      ctx.lineWidth = emphasis ? 1.65 : 1.15;
+      ctx.beginPath();
+      ctx.moveTo(x, y);
+      if (loop) ctx.bezierCurveTo(loopLeft, loopTop, loopRight, loopTop, endX, endY);
+      else ctx.quadraticCurveTo(cx, cy, endX, endY);
+      if (arrow) {
+        ctx.lineTo(endX - 7 * Math.cos(angle - .45), endY - 7 * Math.sin(angle - .45));
+        ctx.moveTo(endX, endY);
+        ctx.lineTo(endX - 7 * Math.cos(angle + .45), endY - 7 * Math.sin(angle + .45));
+      }
+      ctx.stroke();
+      if (progress < 1 && emphasis && arrow) {
+        const start = 1 - progress;
+        const weights = loop ? [start ** 3, 3 * start ** 2 * progress, 3 * start * progress ** 2, progress ** 3] :
+          [start ** 2, 2 * start * progress, 0, progress ** 2];
+        const [fromWeight, firstControl, secondControl, toWeight] = weights;
+        const px = fromWeight * x + firstControl * (loop ? loopLeft : cx) + secondControl * loopRight + toWeight * endX;
+        const py = fromWeight * y + firstControl * (loop ? loopTop : cy) + secondControl * loopTop + toWeight * endY;
+        ctx.beginPath();
+        ctx.arc(px, py, 2.7, 0, Math.PI * 2);
+        ctx.fillStyle = "#f0f7ff";
+        ctx.globalAlpha = Math.sin(progress * Math.PI) * .82;
+        ctx.fill();
+        ctx.globalAlpha = 1;
+        pulsing = true;
+      }
+    }
+    if (!pulsing) pulseStart = undefined;
+    if (pulsing || movement) frame = requestAnimationFrame(draw);
+  }
+  const sceneSize = new ResizeObserver(applyCamera);
+  sceneSize.observe(stage);
+  zoomIn.addEventListener("click", () => zoom(1.3));
+  zoomOut.addEventListener("click", () => zoom(1 / 1.3));
+  get("reset-map-view").addEventListener("click", () => {
+    movement = undefined;
+    camera = fit(visiblePoints);
+    applyCamera();
+  });
+  stage.addEventListener("wheel", (event) => {
+    if (event.ctrlKey || event.metaKey || !event.deltaY) return;
+    event.preventDefault();
+    const rect = stage.getBoundingClientRect();
+    const anchor = { x: event.clientX - rect.left - stage.clientWidth / 2, y: event.clientY - rect.top - stage.clientHeight / 2 };
+    const units = event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 16 :
+      event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? stage.clientHeight : 1;
+    zoom(Math.exp(Math.max(-1, Math.min(1, -event.deltaY * units * .0015))), anchor);
+  }, { passive: false });
+  stage.addEventListener("keydown", (event) => {
+    if (event.target !== stage || event.ctrlKey || event.metaKey || event.altKey) return;
+    if (event.key === "+" || event.key === "=") zoom(1.3);
+    else if (event.key === "-") zoom(1 / 1.3);
+    else {
+      const offsets: Record<string, Point> = {
+        ArrowUp: { x: 0, y: 50 }, ArrowDown: { x: 0, y: -50 },
+        ArrowLeft: { x: 50, y: 0 }, ArrowRight: { x: -50, y: 0 },
+      };
+      const offset = offsets[event.key];
+      if (!offset) return;
+      movement = undefined;
+      const current = currentCamera();
+      camera = { x: current.x + offset.x, y: current.y + offset.y, scale: current.scale };
+      applyCamera();
+    }
+    event.preventDefault();
+  });
+  stage.addEventListener("pointerdown", (event) => {
+    if (drag || event.button !== 0 ||
+        (event.target instanceof Element && event.target.closest("button"))) return;
+    movement = undefined;
+    drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, camera: currentCamera() };
+    stage.setPointerCapture(event.pointerId);
+    stage.dataset.dragging = "true";
+  });
+  stage.addEventListener("pointermove", (event) => {
+    if (!drag || drag.pointer !== event.pointerId) return;
+    camera = { x: drag.camera.x + event.clientX - drag.x, y: drag.camera.y + event.clientY - drag.y, scale: drag.camera.scale };
+    applyCamera();
+  });
+  stage.addEventListener("lostpointercapture", (event) => {
+    if (drag?.pointer !== event.pointerId) return;
+    drag = undefined;
+    delete stage.dataset.dragging;
+  });
+  stage.addEventListener("focusin", (event) => {
+    if (movement || !(event.target instanceof HTMLButtonElement) || !event.target.matches(":focus-visible")) return;
+    const bounds = stage.getBoundingClientRect();
+    const button = event.target.getBoundingClientRect();
+    const offsetX = button.left < bounds.left ? bounds.left - button.left + 12 :
+      button.right > bounds.right ? bounds.right - button.right - 12 : 0;
+    const offsetY = button.top < bounds.top ? bounds.top - button.top + 12 :
+      button.bottom > bounds.bottom ? bounds.bottom - button.bottom - 12 : 0;
+    if (!offsetX && !offsetY) return;
+    const current = currentCamera();
+    camera = { x: current.x + offsetX, y: current.y + offsetY, scale: current.scale };
+    applyCamera();
+  });
+
+  function render(): void {
+    const active = document.activeElement;
+    const activeKey = active instanceof HTMLElement && layer.contains(active) ? active.dataset.point : undefined;
+    panel.hidden = !focused;
+    map.dataset.flowFocus = String(Boolean(focused));
+    map.dataset.hasMapFocus = String(Boolean(beforeFocus));
+    points = new Map();
+    const anchors = new Map<string, HTMLElement>();
+    links = [];
+    overviewPoints = [];
+    visiblePoints = [];
+    focusPoints = [];
+    const accessible: string[] = [];
+    const selected = selection;
+    const visibleRepositories = view.repositories.map(item =>
+      focused?.entry.repository.id === item.repository.id ? focused.entry : item);
+    const regions = visibleRepositories.map(({ repository, graph }) => {
+      const name = names.get(repository.id) ?? repository.path;
+      const cluster = document.createElement("section");
+      cluster.className = "map-cluster";
+      cluster.setAttribute("aria-label", name);
+      const layout = layoutFor(repository.id);
+      cluster.dataset.color = String(layout.color);
+      const title = document.createElement("h2");
+      const anchor = document.createElement("span");
+      anchor.className = "map-dot map-anchor";
+      anchor.setAttribute("aria-hidden", "true");
+      title.append(anchor, mapLabel(name));
+      anchors.set(repository.id, anchor);
+      cluster.append(title);
+      position(title, layout.center);
+      overviewPoints.push(layout.center);
+      visiblePoints.push(layout.center);
+      if (!graph) return cluster;
+      const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+      const focus = selected?.repository === repository.id ? selected.node : undefined;
+      const focusedPaths = new Set(focus ? focused?.result.files ?? [focus.path] : []);
+      const mapCalls = focus ? graph.relations.filter(relation => relation.kind === "calls" &&
+        (relation.from === focus.id || (!focused && relation.to === focus.id))) : [];
+      const visible = new Map<string, Map<string, CodeNode>>();
+      function add(node: CodeNode, representative = false): void {
+        const region = regionOf(node.path);
+        const markers = visible.get(region) ?? new Map();
+        if (!representative || markers.size < 4) markers.set(node.id, node);
+        visible.set(region, markers);
+      }
+      for (const id of overviewFiles.get(repository.id) ?? []) {
+        const node = nodes.get(id);
+        if (node?.kind === "file") add(node, true);
+      }
+      for (const node of graph.nodes) if (node.kind === "file") add(node, true);
+      const files = [...visible.values()].flatMap(markers => [...markers.values()]);
+      overviewFiles.set(repository.id, files.map(file => file.id));
+      for (const file of files) overviewPoints.push(filePoint(layout, file.path));
+      if (focus) {
+        for (const node of graph.nodes) if (node.kind === "file" && focusedPaths.has(node.path)) add(node);
+        add(focus);
+        if (focus.kind !== "function") {
+          const childIds = focus.kind === "type"
+            ? new Set(graph.relations.filter(relation => relation.kind === "contains" && relation.from === focus.id).map(relation => relation.to))
+            : undefined;
+          for (const node of graph.nodes.filter(node => node.kind === "function" &&
+            (childIds ? childIds.has(node.id) : node.path === focus.path)).slice(0, 12)) add(node);
+        }
+      }
+      for (const { from, to } of mapCalls) {
+        const source = nodes.get(from), target = nodes.get(to);
+        if (source && target && (!focused || focusedPaths.has(target.path))) { add(source); add(target); }
+      }
+      const visibleNodes = [...visible.values()].flatMap(markers => [...markers.values()]);
+      const shown = new Set(visibleNodes.map(node => node.id));
+      const highlighted = new Set(focus ? [focus.id] : []);
+      const callLinks = graph.relations.filter(relation => relation.kind === "calls" &&
+        shown.has(relation.from) && shown.has(relation.to));
+      for (const { from, to } of mapCalls) { highlighted.add(from); highlighted.add(to); }
+      const selectedFiles = new Map(visibleNodes.filter(node => node.kind === "file").map(node => [node.path, node.id]));
+      const parentByChild = new Map<string, string>();
+      for (const { kind, from, to } of graph.relations) {
+        if (kind === "contains" && shown.has(from) && shown.has(to)) parentByChild.set(to, from);
+      }
+      for (const node of visibleNodes) {
+        const parent = parentByChild.get(node.id) ?? selectedFiles.get(node.path);
+        if (focus && (parent === focus.id || (node.id === focus.id && parent))) {
+          highlighted.add(node.id);
+          if (parent) highlighted.add(parent);
+        }
+      }
+      for (const [path, markers] of visible) {
+        const region = document.createElement("div");
+        region.className = "map-region";
+        region.dataset.region = path;
+        region.dataset.selected = String(Boolean(focus && regionOf(focus.path) === path));
+        const markersList = document.createElement("div");
+        markersList.className = "map-points";
+        for (const node of markers.values()) {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "map-point";
+          button.dataset.point = pointKey(repository.id, node.id);
+          button.dataset.kind = node.kind;
+          button.setAttribute("aria-pressed", String(node.id === focus?.id));
+          button.setAttribute("aria-haspopup", "dialog");
+          button.title = `${node.label} / ${node.path}:${node.line}`;
+          const dot = document.createElement("span");
+          dot.className = "map-dot";
+          dot.setAttribute("aria-hidden", "true");
+          const label = mapLabel(node.label);
+          button.append(dot, label);
+          const file = filePoint(layout, node.path);
+          const point = node.kind === "file" ? file : symbolPoint(layout, node, file);
+          position(button, point, point.x < layout.center.x);
+          visiblePoints.push(point);
+          if (focus && (highlighted.has(node.id) || (focused && node.kind === "file" && focusedPaths.has(node.path)))) {
+            focusPoints.push(point);
+          }
+          button.dataset.dimmed = String(Boolean(selected && !highlighted.has(node.id) &&
+            !(focused && focusedPaths.has(node.path))));
+          button.addEventListener("click", () => select(repository.id, node.id));
+          markersList.append(button);
+          points.set(button.dataset.point, button);
+        }
+        region.append(markersList);
+        cluster.append(region);
+      }
+      const dotFor = (node: string) => points.get(pointKey(repository.id, node))?.querySelector<HTMLElement>(".map-dot");
+      for (const node of visibleNodes) {
+        const to = dotFor(node.id);
+        const parent = parentByChild.get(node.id) ?? selectedFiles.get(node.path);
+        const from = node.kind === "file" ? anchor : parent && dotFor(parent);
+        if (from && to) links.push({ from, to, emphasis: node.id === focus?.id ||
+          (node.kind !== "file" && parent === focus?.id), arrow: false });
+      }
+      for (const relation of callLinks) {
+        const from = dotFor(relation.from);
+        const to = dotFor(relation.to);
+        if (!from || !to) continue;
+        accessible.push(`${nodes.get(relation.from)?.label} → ${nodes.get(relation.to)?.label} (${relation.path}:${relation.line})`);
+        links.push({ from, to, emphasis: relation.from === focus?.id || relation.to === focus?.id, arrow: true });
+      }
+      return cluster;
+    });
+    for (const connection of view.connections) {
+      if (connection.ambiguous) continue;
+      const from = anchors.get(connection.from), to = anchors.get(connection.to);
+      if (!from || !to) continue;
+      accessible.push(`${names.get(connection.from)} → ${connection.method} ${connection.path} → ${names.get(connection.to)}`);
+      links.push({ from, to, emphasis: false, arrow: true });
+    }
+    relationList.replaceChildren(...accessible.map(label => {
+      const row = document.createElement("li");
+      row.textContent = label;
+      return row;
+    }));
+    layer.replaceChildren(...regions);
+    map.hidden = !view.repositories.some(item => item.graph);
+    if (!focused) {
+      const latestRepositories = repositoryLayoutKey();
+      if (latestRepositories !== overviewRepositories) {
+        overviewRepositories = latestRepositories;
+        automaticPoints = overviewPoints;
+      }
+    }
+    applyCamera();
+    if (activeKey) points.get(activeKey)?.focus({ preventScroll: true });
+    if (active instanceof HTMLElement && panel.contains(active) && !panel.hidden) active.focus({ preventScroll: true });
+  }
+
+  function rememberFocus(): void {
+    if (!beforeFocus) beforeFocus = { selection, camera, automatic: currentCamera(), repositories: overviewRepositories,
+      left: scroll.scrollLeft, top: scroll.scrollTop };
+  }
+
+  function select(repository: string, id: string): void {
+    const node = entry(repository)?.graph?.nodes.find(item => item.id === id);
+    if (!node) return;
+    movement = undefined;
+    if (focused?.result.repository !== repository || focused.result.node !== id) focused = undefined;
+    pulseStart = node.kind === "function" && !reducedMotion.matches ? performance.now() : undefined;
+    selection = { repository, node };
+    render();
+    onSelect(selection, true);
+    points.get(pointKey(repository, id))?.focus({ preventScroll: true });
+  }
+
+  return {
+    focusNode(repository: string, id: string): void {
+      const point = points.get(pointKey(repository, id));
+      const bounds = stage.getBoundingClientRect();
+      const target = point?.getBoundingClientRect();
+      const visible = point && target && target.left >= bounds.left && target.right <= bounds.right &&
+        target.top >= bounds.top && target.bottom <= bounds.bottom;
+      (visible ? point : stage).focus({ preventScroll: true });
+    },
+    reveal(repository: string, id: string): boolean {
+      const node = entry(repository)?.graph?.nodes.find(item => item.id === id);
+      if (!node) return false;
+      rememberFocus();
+      focused = undefined;
+      pulseStart = undefined;
+      selection = { repository, node };
+      render();
+      onSelect(selection);
+      moveToFocus();
+      return true;
+    },
+    showFlow(result: ProjectFlowView, reveal: boolean): boolean {
+      const repository = entry(result.repository);
+      const node = repository?.graph?.nodes.find(item => item.id === result.node);
+      if (!result.flow || !repository || repository.publication !== result.publication || !node) return false;
+      pulseStart = undefined;
+      rememberFocus();
+      focused = { result, entry: repository };
+      selection = { repository: repository.repository.id, node };
+      get("project-flow-steps").replaceChildren(drawKeyFlow(result.flow));
+      get("project-flow-note").textContent = incomplete(result.flow) ? "일부 흐름은 추가 확인이 필요합니다." :
+        result.flow.steps.length ? "" : "현재 소스에서 표시할 핵심 단계가 없습니다.";
+      render();
+      onSelect(selection);
+      if (reveal) moveToFocus();
+      return true;
+    },
+    clear(): void {
+      if (!selection && !beforeFocus) return;
+      pulseStart = undefined;
+      movement = undefined;
+      const prior = beforeFocus;
+      focused = undefined;
+      beforeFocus = undefined;
+      const old = prior?.selection;
+      const node = old && entry(old.repository)?.graph?.nodes.find(item => item.id === old.node.id);
+      selection = old && node ? { repository: old.repository, node } : undefined;
+      if (prior) camera = prior.camera ?? (prior.repositories === repositoryLayoutKey() ? undefined : prior.automatic);
+      render();
+      if (prior) {
+        const { x, y, scale } = currentCamera();
+        if (!visiblePoints.some(point => Math.abs(point.x * scale + x) < stage.clientWidth / 2 &&
+            Math.abs(point.y * scale + y) < stage.clientHeight / 2)) {
+          camera = fit(visiblePoints);
+          applyCamera();
+        }
+      }
+      onSelect(selection);
+      if (prior) scroll.scrollTo({ left: prior.left, top: prior.top, behavior: "instant" });
+    },
+    update(next: GroupView, nextNames: Map<string, string>): void {
+      const changed = next.connections !== view.connections || next.repositories.length !== view.repositories.length ||
+        next.repositories.some((item, i) => view.repositories[i]?.graph !== item.graph ||
+          view.repositories[i]?.repository.id !== item.repository.id || names.get(item.repository.id) !== nextNames.get(item.repository.id));
+      view = next;
+      names = nextNames;
+      for (const id of overviewFiles.keys()) if (!entry(id)) overviewFiles.delete(id);
+      for (const id of layouts.keys()) if (!entry(id)) layouts.delete(id);
+      if (selection && !focused) {
+        const node = entry(selection.repository)?.graph?.nodes.find(item => item.id === selection?.node.id);
+        if (node) selection.node = node;
+        else { selection = undefined; onSelect(); }
+      }
+      if (changed) render();
+    },
+  };
+}

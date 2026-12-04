@@ -1,0 +1,42 @@
+import type { IncomingMessage, ServerResponse } from "node:http";
+import type { ChatService } from "./chat.js";
+import { json, readJsonInput, RequestError } from "./local-http.js";
+import type { TaskCatalog } from "./tasks.js";
+
+export async function handleChatRequest(chats: ChatService, taskTarget: TaskCatalog["chatTarget"] | undefined,
+  url: URL, request: IncomingMessage, response: ServerResponse) {
+  const key = url.searchParams.get("task");
+  const id = url.searchParams.get("id");
+  const target = key && id ? taskTarget?.(key, id) : undefined;
+  if ((key !== null || id !== null) && !target) throw new RequestError(404, "진행 중 작업을 다시 선택해 주세요.");
+  if (request.method === "GET") {
+    if (url.searchParams.get("history") === "1") {
+      if (target) await chats.refreshHistory(target);
+      else await chats.open(undefined, "existing").catch(() => {});
+    }
+  } else {
+    const input = await readJsonInput(request);
+    try {
+      if (input.action === "open") await chats.open(target, "restore");
+      else if (input.action === "new") await chats.open(target, "new");
+      else if (input.action === "models") {
+        const models = await chats.models(target);
+        json(response, 200, { ...chats.view(target), models });
+        return;
+      } else if (input.action === "model" && typeof input.model === "string" &&
+          (input.effort === undefined || typeof input.effort === "string")) {
+        await chats.selectModel(target, input.model, input.effort);
+      } else if (input.action === "send" && typeof input.text === "string" && input.text.trim()) {
+        await chats.send(target, input.text.trim());
+      } else if (input.action === "answer" && typeof input.request === "string" &&
+          typeof input.choice === "number" && Number.isSafeInteger(input.choice)) {
+        chats.answer(target, input.request, input.choice);
+      } else throw new RequestError(400, "대화 요청과 입력을 확인해 주세요.");
+    } catch (error) {
+      if (error instanceof RequestError) throw error;
+      json(response, 409, { ...chats.view(target), error: (error as Error).message });
+      return;
+    }
+  }
+  json(response, 200, chats.view(target));
+}

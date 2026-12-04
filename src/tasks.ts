@@ -1,0 +1,315 @@
+import { createHash, randomUUID } from "node:crypto";
+import { once } from "node:events";
+import { lstat, mkdir, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { join, relative, resolve, sep } from "node:path";
+import { performance } from "node:perf_hooks";
+import { watch } from "chokidar";
+import { commonPlanName, composePreview, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
+import type { PhasePlan, PlanPreview, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
+import { isProtected, readSource } from "./sources.js";
+
+interface TaskEntry {
+  item: TaskItem;
+  plan?: TaskPlan;
+  phases: Map<string, PhasePlan | string>;
+  planVersion?: string;
+}
+
+export interface PreparationPlan {
+  key: string;
+  id: string;
+  folder: string;
+  planVersion: string;
+  targets: { id: string; repositoryId: string; path: string; baseCommit: string }[];
+}
+
+export interface TaskChatTarget {
+  id: string;
+  folder: string;
+  canCompareCurrent: boolean;
+}
+
+export interface TaskCatalog {
+  readonly root: string;
+  list(): TaskList;
+  preview(task: string, phase: string, listRevision: number): TaskPreview;
+  preparation(key: string, id: string): Promise<PreparationPlan>;
+  chatTarget(key: string, id: string): TaskChatTarget | undefined;
+  canCompareCurrent(task: string): boolean;
+  currentFlowStart(task: string, phase?: string): PlanPreview["currentFlowStart"];
+  workspace(task: string, workspace: string): { folder: string; path: string; repositoryId: string; flowBasis?: string } | undefined;
+  close(): Promise<void>;
+}
+
+async function readJson(root: string, file: string, collect?: (source: string) => void): Promise<unknown> {
+  let content;
+  try { content = await readSource(root, file); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") throw error;
+    throw new Error("파일 경로와 읽기 권한을 확인해 주세요.");
+  }
+  collect?.(content);
+  try { return JSON.parse(content); }
+  catch { throw new Error("JSON 형식을 확인해 주세요."); }
+}
+
+async function taskFolder(project: string, config: string, argv: string[]): Promise<string> {
+  const settings = join(config, "tasks-folder.json");
+  const flag = argv.indexOf("--tasks-dir");
+  if (flag !== -1) {
+    const value = argv[flag + 1];
+    if (!value?.trim() || value.startsWith("--") || argv.lastIndexOf("--tasks-dir") !== flag) {
+      throw new Error("--tasks-dir 뒤에 작업 폴더 경로 하나를 지정해 주세요.");
+    }
+    const path = await realpath(resolve(project, value)).catch(() => undefined);
+    if (!path || !(await lstat(path).catch(() => undefined))?.isDirectory()) {
+      throw new Error("진행 중 작업을 담은 폴더의 경로와 읽기 권한을 확인해 주세요.");
+    }
+    const temporary = join(config, `tasks-folder-${randomUUID()}.tmp`);
+    try {
+      await writeFile(temporary, JSON.stringify({ path }) + "\n", { mode: 0o600, flag: "wx" });
+      await rename(temporary, settings);
+    } finally {
+      await rm(temporary, { force: true });
+    }
+    return path;
+  }
+  try {
+    const stored = await readJson(config, settings) as { path?: unknown };
+    if (typeof stored?.path !== "string" || resolve(stored.path) !== stored.path) {
+      throw new Error("프로젝트에 저장한 작업 폴더 경로를 확인해 주세요.");
+    }
+    return stored.path;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+  const fallback = join(config, "tasks");
+  await mkdir(fallback, { recursive: true, mode: 0o700 });
+  return fallback;
+}
+
+function phaseSequence(plan: TaskPlan, phases: TaskEntry["phases"], chosen: string): PhasePlan[] {
+  return phaseOrder(plan, chosen).map(({ id, file }) => {
+    const phase = phases.get(id);
+    if (typeof phase === "string") throw new Error(phase);
+    if (!phase) throw new Error(`${file}을 확인할 수 없습니다.`);
+    return phase;
+  });
+}
+
+function legacyChangesExistingBehavior(plan: TaskPlan, phases: TaskEntry["phases"]): boolean {
+  const initialSteps = new Map(plan.initial.steps.map(step => [step.id, step]));
+  const initialLinks = new Map(plan.initial.links.map(link => [link.id, link]));
+  const candidates = new Set<string>();
+  for (const phase of phases.values()) {
+    if (typeof phase !== "string" && phase.changes.some(({ effects }) => effects.some(({ entity, id, operation }) =>
+      entity === "step" ? operation === "remove" && initialSteps.has(id) : operation !== "add" && initialLinks.has(id)))) {
+      candidates.add(phase.id);
+    }
+  }
+  return candidates.size > 0 && plan.phases.some(({ id }) => {
+    try {
+      const sequence = phaseSequence(plan, phases, id);
+      if (!sequence.some(phase => candidates.has(phase.id))) return false;
+      const preview = composePreview(plan, sequence);
+      const targets = new Map([plan.initial, ...sequence].flatMap(({ targets }) => targets.map(target => [target.id, target.kind] as const)));
+      const existingStep = (id: string) => {
+        const step = initialSteps.get(id);
+        return step && (!step.target || targets.get(step.target) === "existing");
+      };
+      const existingLink = (id: string) => {
+        const link = initialLinks.get(id);
+        return link && existingStep(link.from) && existingStep(link.to);
+      };
+      return preview.links.some(link => link.change === "modify" && existingLink(link.id)) ||
+        preview.removed.some(({ entity, id }) => entity === "step" ? existingStep(id) : existingLink(id));
+    } catch {
+      return false;
+    }
+  });
+}
+
+async function readTask(root: string, key: string, before?: TaskEntry): Promise<TaskEntry | undefined> {
+  const fallback = before?.item ?? { key, title: key, phases: [] };
+  const folder = join(root, key);
+  const digest = createHash("sha256");
+  const collect = (file: string) => (source: string) => { digest.update(JSON.stringify([file, source])); };
+  let plan: TaskPlan;
+  try {
+    const { dev, ino } = await lstat(folder);
+    digest.update(JSON.stringify([folder, dev, ino]));
+    plan = parseTaskPlan(await readJson(root, join(folder, commonPlanName), collect(commonPlanName)));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+    return { item: { ...fallback, canCompareCurrent: false, error: `${commonPlanName}의 ${(error as Error).message}` }, phases: new Map() };
+  }
+  const phases = new Map<string, PhasePlan | string>();
+  for (const { id, file } of plan.phases) {
+    try { phases.set(id, parsePhasePlan(await readJson(root, join(folder, file), collect(file)), id)); }
+    catch (error) {
+      phases.set(id, (error as NodeJS.ErrnoException).code === "ENOENT"
+        ? `${file}을 찾을 수 없습니다. 파일을 복원하거나 공통 계획의 참조를 수정해 주세요.`
+        : `${file}의 ${(error as Error).message}`);
+    }
+  }
+  const hasImplementation = Boolean(plan.implementation?.length);
+  return { plan, phases, planVersion: hasImplementation ? digest.digest("hex") : undefined, item: {
+    key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
+    repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
+    hasImplementation,
+    canCompareCurrent: plan.changesExistingBehavior ?? legacyChangesExistingBehavior(plan, phases),
+  } };
+}
+
+export async function openTaskCatalog(project: string, config: string, argv: string[], changed: () => void): Promise<TaskCatalog> {
+  return openTaskCatalogAt(await taskFolder(project, config, argv), changed);
+}
+
+export async function openTaskCatalogAt(root: string, changed: () => void): Promise<TaskCatalog> {
+  if (await realpath(root).catch(() => undefined) !== root || !(await lstat(root).catch(() => undefined))?.isDirectory()) {
+    throw new Error("작업 폴더의 실제 경로와 읽기 권한을 확인해 주세요.");
+  }
+  let entries = new Map<string, TaskEntry>();
+  let error: string | undefined;
+  let revision = 0;
+  let publishedRevision = 0;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let first: number | undefined;
+  let reading: Promise<void> = Promise.resolve();
+  let closed = false;
+
+  async function reload(number: number): Promise<void> {
+    try {
+      const folders = await readdir(root, { withFileTypes: true });
+      const next = new Map<string, TaskEntry>();
+      for (const folder of folders.sort((a, b) => a.name.localeCompare(b.name))) {
+        if (!folder.isDirectory() || isProtected(root, join(root, folder.name))) continue;
+        const entry = await readTask(root, folder.name, entries.get(folder.name));
+        if (entry) next.set(folder.name, entry);
+      }
+      const ids = new Map<string, TaskEntry>();
+      for (const entry of next.values()) {
+        if (!entry.plan) continue;
+        const duplicate = ids.get(entry.plan.id);
+        if (duplicate) {
+          entry.item.error = duplicate.item.error = `작업 ID ${entry.plan.id}가 중복됩니다.`;
+          entry.item.canCompareCurrent = duplicate.item.canCompareCurrent = false;
+        }
+        else ids.set(entry.plan.id, entry);
+      }
+      if (closed || number !== revision) return;
+      entries = next;
+      error = undefined;
+    } catch {
+      if (closed || number !== revision) return;
+      error = "작업 목록을 확인할 수 없습니다. 작업 폴더와 읽기 권한을 확인해 주세요.";
+    }
+    publishedRevision++;
+    changed();
+  }
+
+  const watcher = watch(root, {
+    depth: 1, ignoreInitial: true, followSymlinks: false,
+    ignored(path: string) {
+      const scoped = relative(root, path);
+      if (!scoped) return false;
+      const parts = scoped.split(sep);
+      if (parts[0] === ".." || isProtected(root, path) || parts.length > 2) return true;
+      return parts.length === 2 && parts[1] !== commonPlanName && !isPhaseFile(parts[1]);
+    },
+  });
+  watcher.on("all", () => {
+    const number = ++revision;
+    const now = performance.now();
+    first ??= now;
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      first = undefined;
+      reading = reading.then(() => reload(number));
+    }, Math.max(0, Math.min(300, first + 2_000 - now)));
+  });
+  watcher.on("error", () => {
+    revision++;
+    clearTimeout(timer);
+    first = undefined;
+    error = "작업 폴더의 변경을 확인할 수 없습니다. 경로와 권한을 확인한 뒤 World Map을 다시 실행해 주세요.";
+    publishedRevision++;
+    changed();
+  });
+  try {
+    await once(watcher, "ready");
+    reading = reload(revision);
+    await reading;
+  } catch (error) {
+    await watcher.close();
+    throw error;
+  }
+
+  return {
+    root,
+    list: () => ({ tasks: Array.from(entries.values(), ({ item }) => item), revision: publishedRevision, error }),
+    chatTarget(key, id) {
+      const entry = entries.get(key);
+      if (!error && entry?.plan?.id === id && !entry.item.error) {
+        return { id, folder: join(root, key), canCompareCurrent: entry.item.canCompareCurrent };
+      }
+    },
+    canCompareCurrent(task) {
+      return !error && Array.from(entries.values()).some(({ item, plan }) =>
+        plan?.id === task && !item.error && item.canCompareCurrent === true);
+    },
+    currentFlowStart(task, phase) {
+      if (error) return;
+      for (const entry of entries.values()) {
+        if (entry.plan?.id !== task || entry.item.error || !entry.item.canCompareCurrent) continue;
+        const selected = phase ?? entry.plan.phases[0].id;
+        const plan = entry.phases.get(selected);
+        if (!plan || typeof plan === "string" || !plan.currentFlowTarget) return;
+        try { return composePreview(entry.plan, phaseSequence(entry.plan, entry.phases, selected)).currentFlowStart; }
+        catch { return; }
+      }
+    },
+    workspace(task, workspace) {
+      if (error) return;
+      for (const [key, entry] of entries) {
+        if (entry.item.error || entry.plan?.id !== task || !entry.item.canCompareCurrent) continue;
+        const location = entry.plan.workspaces.find(({ id }) => id === workspace);
+        if (location) return { ...location, folder: join(root, key) };
+      }
+    },
+    preview(key, id, listRevision) {
+      if (listRevision !== publishedRevision) return { preview: null, stale: true };
+      const entry = entries.get(key);
+      if (!entry) return { preview: null, error: "해당 작업을 찾을 수 없습니다." };
+      if (entry.item.error || !entry.plan) return { preview: null, error: entry.item.error };
+      try {
+        const phases = phaseSequence(entry.plan, entry.phases, id);
+        return { preview: composePreview(entry.plan, phases), planVersion: entry.planVersion, error };
+      } catch (error) {
+        return { preview: null, error: (error as Error).message };
+      }
+    },
+    async preparation(key, id) {
+      if (error || entries.get(key)?.plan?.id !== id || entries.get(key)?.item.error) {
+        throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
+      }
+      const folder = join(root, key);
+      if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
+      const entry = await readTask(root, key);
+      if (entry?.plan?.id !== id || !entry.planVersion || !entry.plan.implementation?.length) {
+        throw new Error("공통 계획에 수정 대상과 기준 커밋을 지정한 뒤 다시 시도해 주세요.");
+      }
+      const { plan } = entry;
+      for (const phase of plan.phases) composePreview(plan, phaseSequence(plan, entry.phases, phase.id));
+      return { key, id, folder, planVersion: entry.planVersion, targets: entry.plan.implementation.map(target => ({
+        ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
+      })) };
+    },
+    async close() {
+      closed = true;
+      clearTimeout(timer);
+      await watcher.close();
+      await reading;
+    },
+  };
+}

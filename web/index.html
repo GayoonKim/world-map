@@ -1,0 +1,198 @@
+<!doctype html>
+<html lang="ko">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>World Map</title>
+  <link rel="stylesheet" href="/style.css">
+  <script type="module" src="/browser.js"></script>
+</head>
+<body>
+  <header class="masthead">
+    <button id="sidebar-toggle" class="panel-button" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="탐색" title="탐색"><span class="menu-icon" aria-hidden="true"></span></button>
+    <div class="brand"><span class="globe" aria-hidden="true"></span>World Map</div>
+    <button id="chat-toggle" class="panel-button" type="button" aria-controls="chat" aria-expanded="false" disabled>대화</button>
+  </header>
+  <main class="workspace" id="workspace" data-project="" data-chat-enabled="false" data-chat-independent="false">
+    <aside class="sidebar" id="sidebar" aria-label="프로젝트 탐색">
+      <header class="sidebar-heading panel-heading">
+        <div class="sidebar-tabs" role="tablist" aria-label="왼쪽 메뉴">
+          <button id="files-tab" role="tab" type="button" aria-selected="true" aria-controls="files-panel">파일 탐색기</button>
+          <button id="tasks-tab" role="tab" type="button" aria-selected="false" aria-controls="tasks-panel" tabindex="-1">진행 중 작업</button>
+        </div>
+      </header>
+      <button id="show-base-map" class="map-nav" type="button" hidden>전체 코드 지도</button>
+      <section id="files-panel" role="tabpanel" aria-labelledby="files-tab">
+        <ul id="directory-list" class="sidebar-tree"></ul>
+      </section>
+      <section id="tasks-panel" role="tabpanel" aria-labelledby="tasks-tab" hidden>
+        <p id="task-list-message" class="message" role="status"></p>
+        <ul id="task-list" class="sidebar-tree"></ul>
+      </section>
+    </aside>
+    <div id="sidebar-divider" class="panel-divider" role="separator" aria-orientation="vertical" aria-controls="sidebar" aria-label="탐색 패널 폭" aria-valuemin="0" title="가장자리로 끌어서 접기" tabindex="0"></div>
+    <section class="map" aria-labelledby="map-heading">
+      <p id="map-connection" class="message task-error" role="status" hidden>World Map에 연결할 수 없습니다. 터미널에서 World Map을 다시 실행해 주세요.</p>
+      <div id="base-map">
+      <h1 id="map-heading" class="visually-hidden">코드 지도</h1>
+      <p id="project-flow-status" class="message task-error" role="status"></p>
+      <span id="project-flow-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+      <div id="notice" class="map-notice" role="status">
+        <p id="notice-text">CLI에서 저장소를 추가하면 코드 관계가 표시됩니다.</p>
+        <div id="flight" class="flight" aria-hidden="true" hidden><span></span></div>
+        <button id="retry" type="button" hidden>다시 시도</button>
+      </div>
+      <form id="map-search" class="map-search" role="search" aria-label="저장소 기능 검색" hidden>
+        <label for="map-search-query" id="map-search-scope">파일 탐색기에서 저장소를 선택해 주세요.</label>
+        <div class="map-search-fields">
+          <input id="map-search-query" type="search" aria-label="기능 검색" placeholder="기능, 함수, 파일 이름" maxlength="120" required disabled>
+          <button type="submit" id="map-search-submit" disabled>검색</button>
+        </div>
+        <span id="map-search-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+        <p id="map-search-message" class="message" role="status" hidden></p>
+        <ul id="map-search-results" class="map-search-results" aria-label="기능 검색 결과" hidden></ul>
+      </form>
+      <section id="world-map" aria-label="코드 그래프" hidden>
+        <div class="map-toolbar">
+          <div id="map-view-controls" class="map-view-controls" role="group" aria-label="그래프 확대와 축소">
+            <button id="zoom-map-out" type="button" aria-label="축소">−</button>
+            <button id="zoom-map-in" type="button" aria-label="확대">+</button>
+            <button id="reset-map-view" type="button">전체 맞춤</button>
+          </div>
+          <button id="clear-map-focus" type="button" hidden>선택 해제</button>
+        </div>
+        <div id="map-viewport">
+          <div id="map-stage" role="group" aria-label="그래프 탐색" aria-describedby="map-keyboard" tabindex="0">
+            <p id="map-keyboard" class="visually-hidden">방향키로 이동하고 더하기와 빼기로 확대와 축소를 할 수 있습니다.</p>
+            <div id="map-nodes"></div>
+            <canvas id="map-edges" aria-hidden="true"></canvas>
+          </div>
+          <section id="node-source" class="node-source" role="dialog" aria-label="코드 원문" hidden>
+            <header id="node-source-header">
+              <button id="move-node-source" type="button" aria-label="코드 창 이동" aria-describedby="node-source-keyboard">⠿</button>
+              <div class="node-source-title">
+                <h2 id="node-source-name"></h2>
+                <p id="node-source-location"></p>
+              </div>
+              <button id="close-node-source" type="button" aria-label="코드 창 닫기">×</button>
+            </header>
+            <span id="node-source-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+            <p id="node-source-message" class="message" role="status"></p>
+            <div id="node-source-body" class="node-source-body" role="region" aria-label="소스 코드" tabindex="0" hidden>
+              <pre id="node-source-lines" class="node-source-lines" aria-hidden="true"></pre>
+              <pre><code id="node-source-code"></code></pre>
+            </div>
+            <button id="resize-node-source" type="button" aria-label="코드 창 크기 조절" aria-describedby="node-source-keyboard"></button>
+            <p id="node-source-keyboard" class="visually-hidden">방향키로 조절합니다.</p>
+          </section>
+        </div>
+        <ul id="map-relations" class="visually-hidden" aria-label="지도 연결"></ul>
+        <section id="project-flow" class="map-key-flow" aria-labelledby="project-flow-heading" hidden>
+          <h2 id="project-flow-heading">핵심 흐름</h2>
+          <div id="project-flow-steps"></div>
+          <p id="project-flow-note" class="message"></p>
+        </section>
+      </section>
+      <div id="map-overview">
+        <section id="http-group" class="http-group" aria-labelledby="http-heading" hidden>
+          <h2 id="http-heading">저장소 간 HTTP 연결</h2>
+          <p id="http-message" role="status"></p>
+          <ul id="http-connections" class="http-connections"></ul>
+        </section>
+        <section id="graph" aria-labelledby="call-heading" hidden>
+          <h2 id="call-heading">직접 호출</h2>
+          <div id="calls"></div>
+        </section>
+      </div>
+      </div>
+      <section id="task-map" aria-labelledby="task-title" hidden>
+        <h1 id="task-title" class="visually-hidden"></h1>
+        <section id="task-preparation" class="task-panel task-preparation" aria-labelledby="task-preparation-heading" hidden>
+          <h2 id="task-preparation-heading">구현 준비</h2>
+          <p class="message">이 작업의 전체 계획에 적용됩니다.</p>
+          <ul id="task-preparation-targets" aria-label="수정할 저장소와 기준 커밋"></ul>
+          <div class="task-preparation-actions">
+            <button id="approve-implementation" type="button" disabled>구현 승인</button>
+            <span id="task-preparation-spinner" class="task-spinner" role="progressbar" aria-label="작업 공간 준비" hidden></span>
+          </div>
+          <p id="task-preparation-status" class="message" role="status"></p>
+        </section>
+        <div id="task-flow-views" class="task-phases" role="group" aria-label="작업 흐름 보기" hidden>
+          <button id="show-planned-flow" type="button" aria-controls="task-planned-panel" aria-pressed="true">예정 흐름 보기</button>
+          <button id="show-current-flow" type="button" aria-controls="task-current-panel" aria-pressed="false">현재 구현 보기</button>
+          <span id="task-current-wait" class="task-spinner" aria-hidden="true" hidden></span>
+        </div>
+        <div id="task-phases" class="task-phases" role="group" aria-label="세부 계획"></div>
+        <p id="flow-location-error" class="message task-error" role="status"></p>
+        <section id="task-planned-panel" class="task-panel" aria-label="예정 흐름" tabindex="-1">
+          <p id="task-preview-error" class="message task-error" role="status"></p>
+          <p id="task-plan-basis" class="message task-error" role="status"></p>
+          <span id="task-plan-basis-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+          <span id="task-preview-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+          <div id="task-preview-content" hidden>
+            <div class="task-graph">
+              <canvas class="task-graph-lines" aria-hidden="true"></canvas>
+              <ol id="task-flow" class="task-diagram" aria-label="예정 처리 흐름"></ol>
+            </div>
+            <ul id="task-preview-removed" class="task-removed" aria-label="삭제 예정" hidden></ul>
+          </div>
+        </section>
+        <section id="task-current-panel" class="task-panel" aria-label="현재 구현" hidden>
+          <p id="task-current-error" class="message task-error" role="status"></p>
+          <span id="task-current-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+          <p id="task-current-message" class="message"></p>
+          <p id="task-current-summary" class="task-summary" hidden></p>
+          <div class="task-graph">
+            <canvas class="task-graph-lines" aria-hidden="true"></canvas>
+            <ol id="task-current-flow" class="task-diagram" aria-label="실제 코드 처리 흐름"></ol>
+          </div>
+        </section>
+      </section>
+    </section>
+    <div id="chat-divider" class="panel-divider" role="separator" aria-orientation="vertical" aria-controls="chat" aria-label="대화 패널 폭" aria-valuemin="0" title="가장자리로 끌어서 접기" tabindex="0" hidden></div>
+    <aside class="chat" id="chat" aria-labelledby="chat-title">
+      <header class="panel-heading">
+        <h2 id="chat-title">프로젝트 대화</h2>
+      </header>
+      <div class="chat-scroll" id="chat-scroll" tabindex="0" aria-label="대화 내역">
+        <ol class="chat-messages" id="chat-messages" aria-label="대화 메시지"></ol>
+        <div id="chat-approvals"></div>
+        <p id="chat-connection" class="chat-connection" role="status"></p>
+      </div>
+      <footer class="chat-footer">
+        <div class="chat-progress">
+          <span id="chat-working" hidden></span>
+          <button id="chat-awaiting" type="button" hidden>승인 대기</button>
+        </div>
+        <p id="chat-status" class="message task-error" role="status"></p>
+        <div class="chat-actions">
+          <button id="chat-new" type="button" hidden>새 대화 열기</button>
+        </div>
+        <form id="chat-form">
+          <textarea id="chat-input" name="message" rows="2" maxlength="4000" aria-label="메시지" aria-keyshortcuts="Enter" required></textarea>
+        </form>
+        <div class="chat-metadata">
+          <button id="chat-model" type="button" aria-haspopup="dialog"><span id="chat-model-label">모델 선택</span><span id="chat-next-model" hidden> / 다음 요청</span></button>
+          <span id="chat-context" lang="en" hidden></span>
+          <span id="chat-limits" lang="en" hidden></span>
+          <span id="chat-main-thread" lang="en" hidden>Main [default]</span>
+        </div>
+      </footer>
+    </aside>
+  </main>
+  <dialog id="chat-model-picker" aria-labelledby="chat-model-title">
+    <h2 id="chat-model-title">대화 모델</h2>
+    <form id="chat-model-form">
+      <label for="chat-model-options">모델</label>
+      <select id="chat-model-options" lang="en" required></select>
+      <label for="chat-effort">추론 강도</label>
+      <select id="chat-effort"></select>
+      <p id="chat-model-error" class="message task-error" role="status"></p>
+      <div class="model-actions">
+        <button id="chat-model-cancel" type="button">닫기</button>
+        <button id="chat-model-apply" type="submit">적용</button>
+      </div>
+    </form>
+  </dialog>
+</body>
+</html>

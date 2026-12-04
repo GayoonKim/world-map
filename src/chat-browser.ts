@@ -1,0 +1,544 @@
+import type { ChatView, ModelChoice } from "./chat.js";
+import type { TaskItem } from "./plan.js";
+
+const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
+const empty: ChatView = { messages: [], approvals: [], running: false };
+type Item = ChatView["messages"][number];
+type ChatRow = { items: Item[]; title?: string };
+type Approval = ChatView["approvals"][number];
+type Result = ChatView & { models?: ModelChoice[] };
+type ReadMode = "view" | "history" | "open";
+const retryDelays = [250, 500, 1_000, 2_000, 4_000];
+const retryLimit = retryDelays.length;
+const effortLabel = (effort: string): string => ({
+  none: "없음", minimal: "최소", low: "낮음", medium: "보통", high: "높음", xhigh: "매우 높음", max: "최대",
+})[effort] ?? effort;
+const duration = (ms: number): string => {
+  const seconds = Math.max(0, Math.floor(ms / 1_000));
+  if (seconds < 60) return `${seconds}초`;
+  return `${Math.floor(seconds / 60)}분 ${seconds % 60}초`;
+};
+const time = new Intl.DateTimeFormat("ko-KR", { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+const dateTime = new Intl.DateTimeFormat("ko-KR", { month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
+
+function isActivity(item?: Item): boolean {
+  return Boolean(item?.activity && item.activity !== "작업 진행");
+}
+
+function activityTitle(item: Item): { title: string; body: string } | undefined {
+  if (item.activity !== "작업 진행") return undefined;
+  const end = item.text.indexOf("\n");
+  const first = end === -1 ? item.text : item.text.slice(0, end);
+  const match = /^작업 제목[ \t]*:[ \t]*(.+)$/u.exec(first.trim());
+  const title = match?.[1].trim().replace(/\s+중$/u, "");
+  if (title) return { title, body: end === -1 ? "" : item.text.slice(end + 1).trimStart() };
+}
+
+function showMessage(element: HTMLLIElement, { items, title }: ChatRow, waiting: boolean): void {
+  const item = items[0];
+  const previous = element.dataset.kind;
+  const kind = item.timing ? "timing" : isActivity(item) ? "detail" : "message";
+  if (previous !== kind) {
+    element.dataset.kind = kind;
+    if (kind === "detail") {
+      const details = document.createElement("details");
+      const summary = document.createElement("summary");
+      const label = document.createElement("span");
+      const action = document.createElement("span");
+      action.textContent = "상세 보기";
+      summary.append(label, action);
+      details.addEventListener("toggle", () => { action.textContent = details.open ? "접기" : "상세 보기"; });
+      details.append(summary, document.createElement("pre"));
+      element.replaceChildren(details);
+    } else if (kind === "message") {
+      const speaker = document.createElement("span");
+      speaker.className = "visually-hidden";
+      element.replaceChildren(speaker, document.createElement("p"));
+    } else element.replaceChildren();
+  }
+  if (item.timing) {
+    const { status, duration: elapsed, endedAt } = item.timing;
+    element.className = "chat-timing";
+    element.textContent = [status === "completed" ? "작업 완료" : status === "interrupted" ? "작업 중단" : "작업 실패",
+      elapsed === undefined ? "" : `${duration(elapsed)} 소요`, endedAt === undefined ? "" : `${time.format(endedAt)} 종료`,
+    ].filter(Boolean).join(", ");
+    element.title = endedAt === undefined ? "" : dateTime.format(endedAt);
+    element.removeAttribute("aria-label");
+  } else if (kind === "detail") {
+    element.className = "chat-detail";
+    const active = items.filter(entry => entry.active).at(-1);
+    const status = active ? waiting ? "승인 대기" : "중" : "";
+    const label = title ? [title, status].filter(Boolean).join(" ") :
+      active ? [active.subject, active.activity, status].filter(Boolean).join(" ") :
+      Array.from(new Set(items.map(entry => entry.activity))).join(", ") +
+      (items.length > 1 ? ` ${items.length}건` : "");
+    element.querySelector("summary span")!.textContent = label;
+    element.querySelector("pre")!.textContent = items.map(entry =>
+      [entry.activity, entry.text].filter(Boolean).join("\n")).join("\n\n");
+    element.removeAttribute("aria-label");
+  } else {
+    element.className = `chat-message chat-message--${item.role}${item.activity ? " chat-progress-note" : ""}`;
+    element.firstElementChild!.textContent = item.role === "user" ? "사용자 메시지" : "Codex 메시지";
+    element.lastElementChild!.textContent = item.text;
+  }
+}
+
+function disclosure(label: string): HTMLDetailsElement {
+  const section = document.createElement("details");
+  const summary = document.createElement("summary");
+  summary.textContent = label;
+  section.append(summary);
+  return section;
+}
+
+function approvalCard(approval: Approval, answer: (choice: number) => void): HTMLElement {
+  const card = document.createElement("section");
+  card.className = "chat-approval";
+  card.dataset.id = approval.id;
+  card.tabIndex = -1;
+  const heading = document.createElement("h3");
+  heading.textContent = approval.title;
+  card.append(heading);
+  if (approval.reason) {
+    const reason = document.createElement("p");
+    reason.className = "chat-approval-reason";
+    reason.textContent = approval.reason;
+    card.append(reason);
+  }
+  if (approval.target) {
+    const target = document.createElement("p");
+    target.className = "chat-approval-target";
+    target.textContent = `${approval.target.label} ${approval.target.text}`;
+    card.append(target);
+  }
+  const actions = document.createElement("div");
+  actions.className = "chat-approval-actions";
+  const other = disclosure("다른 선택지");
+  const options = document.createElement("ul");
+  other.append(options);
+  approval.choices.forEach((label, choice) => {
+    const legacyRule = /^명령 허용 규칙 추가 \(([\s\S]*)\)$/u.exec(label);
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = legacyRule ? "명령 허용 규칙 추가" : label;
+    button.addEventListener("click", () => answer(choice));
+    if (label === "이번 요청 허용" || label === "허용") {
+      button.textContent = "허용";
+      button.dataset.primary = "true";
+      actions.prepend(button);
+    } else if (label === "거절") {
+      actions.append(button);
+    } else {
+      const option = document.createElement("li");
+      option.append(button);
+      const scope = approval.choiceScopes?.[choice] ?? legacyRule?.[1];
+      if (scope) {
+        const rule = document.createElement("pre");
+        rule.textContent = scope;
+        option.append(rule);
+      }
+      options.append(option);
+    }
+  });
+  if (approval.details.length) {
+    const details = disclosure("실행 명령과 권한 범위 보기");
+    const fields = document.createElement("dl");
+    for (const detail of approval.details) {
+      const { label, text } = typeof detail === "string" ? { label: "요청 세부 내용", text: detail } : detail;
+      const name = document.createElement("dt");
+      name.textContent = label;
+      const value = document.createElement("dd");
+      const source = document.createElement("pre");
+      source.textContent = text;
+      value.append(source);
+      fields.append(name, value);
+    }
+    details.append(fields);
+    card.append(details);
+  }
+  if (options.childElementCount) card.append(other);
+  if (actions.childElementCount) card.append(actions);
+  return card;
+}
+
+export function showChat(
+  graphEvents: EventTarget, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
+): (task?: TaskItem) => void {
+  const workspace = get("workspace");
+  if (workspace.dataset.chatEnabled !== "true") return () => {};
+  const independent = workspace.dataset.chatIndependent === "true";
+  const fetchChat = independent ? window.fetch.bind(window) : graphFetch;
+  let base = "";
+  const title = get("chat-title");
+  const form = get<HTMLFormElement>("chat-form");
+  const input = get<HTMLTextAreaElement>("chat-input");
+  const connection = get("chat-connection");
+  const fresh = get<HTMLButtonElement>("chat-new");
+  const status = get("chat-status");
+  const output = get("chat-messages");
+  const scroll = get("chat-scroll");
+  const approvals = get("chat-approvals");
+  const working = get("chat-working");
+  const awaiting = get<HTMLButtonElement>("chat-awaiting");
+  const modelButton = get<HTMLButtonElement>("chat-model");
+  const modelLabel = get("chat-model-label");
+  const nextModel = get("chat-next-model");
+  const context = get("chat-context");
+  const limits = get("chat-limits");
+  const mainThread = get("chat-main-thread");
+  const picker = get<HTMLDialogElement>("chat-model-picker");
+  const options = get<HTMLSelectElement>("chat-model-options");
+  const efforts = get<HTMLSelectElement>("chat-effort");
+  const modelError = get("chat-model-error");
+  const apply = get<HTMLButtonElement>("chat-model-apply");
+  const drafts = new Map<string, string>();
+  const messageState = new WeakMap<Element, string>();
+  let selected: TaskItem | undefined;
+  let scope = "";
+  let epoch = 0;
+  let read = 0;
+  let state = empty;
+  let posting = false;
+  let connected = false;
+  let streamAttempt = 0;
+  let chatAttempt = 0;
+  let retryTimer: number | undefined;
+  let syncing: Exclude<ReadMode, "view"> | undefined;
+  let pendingRefresh = false;
+  let fault = "";
+  let approvalSignature = "";
+  let models: ModelChoice[] = [];
+
+  function chatConnected(): boolean {
+    return connected && syncing !== "open" && !state.connectionLost && !state.resumeFailed
+      && (!chatAttempt || Boolean(state.mainThread));
+  }
+
+  function updateTime(): void {
+    working.hidden = !state.running || !connected || !awaiting.hidden;
+    working.textContent = state.startedAt === undefined ? "작업 중" : `작업 중 ${duration(Date.now() - state.startedAt)}`;
+  }
+  window.setInterval(updateTime, 500);
+
+  function route(history = false): string {
+    const params = new URLSearchParams();
+    if (selected && selected.id) { params.set("task", selected.key); params.set("id", selected.id); }
+    if (history) params.set("history", "1");
+    return `${base}/api/chat?${params}`;
+  }
+
+  function recoveryNotice(attempt: number): string {
+    if (!attempt) return "";
+    if (attempt <= retryLimit) return `재연결 중 (${attempt}/${retryLimit})`;
+    if (streamAttempt) return "연결할 수 없습니다. 네트워크 상태를 확인한 뒤 새로고침해 주세요.";
+    if (state.resumeFailed) return "저장된 Codex 대화를 재개할 수 없습니다.";
+    if (state.historyUnavailable && !state.connectionLost) {
+      return "Codex 대화 이력을 확인할 수 없습니다. 연결 상태를 확인한 뒤 새로고침해 주세요.";
+    }
+    return "Codex 대화에 연결할 수 없습니다. 연결 상태를 확인한 뒤 새로고침해 주세요.";
+  }
+
+  function draw(): void {
+    const nearEnd = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48;
+    const invalid = selected && (!selected.id || selected.error);
+    const attempt = streamAttempt || chatAttempt;
+    const canAct = chatConnected() && !posting;
+    const notice = invalid ? "" : recoveryNotice(attempt);
+    if (connection.textContent !== notice) connection.textContent = notice;
+    status.textContent = invalid ? "유효한 작업 계획을 확인한 뒤 대화를 열어 주세요."
+      : attempt ? "" : fault || state.error || "";
+    input.disabled = Boolean(invalid) || (independent && !base && streamAttempt === 0);
+    fresh.hidden = Boolean(invalid) || !connected || !state.resumeFailed || attempt <= retryLimit;
+    fresh.disabled = posting || state.running;
+    awaiting.hidden = !state.approvals.some(approval => !approval.answered);
+    updateTime();
+
+    const previous = new Map(Array.from(output.children, child => [(child as HTMLLIElement).dataset.id, child as HTMLLIElement]));
+    const pendingItems = new Set(state.approvals.filter(item => !item.answered).map(item => item.itemId));
+    const rows: ChatRow[] = [];
+    let group: ChatRow | undefined;
+    let title: string | undefined;
+    for (const item of state.messages) {
+      if (!item.text && !item.activity && !item.timing) continue;
+      if (isActivity(item)) {
+        if (!group) {
+          group = { items: [], title };
+          rows.push(group);
+        }
+        group.items.push(item);
+        continue;
+      }
+      group = undefined;
+      const progress = activityTitle(item);
+      title = progress?.title;
+      if (!progress) rows.push({ items: [item] });
+      else if (progress.body) rows.push({ items: [{ ...item, text: progress.body }] });
+    }
+    rows.forEach((row, index) => {
+      const { items } = row;
+      const { id } = items[0];
+      const element = previous.get(id) ?? document.createElement("li");
+      previous.delete(id);
+      element.dataset.id = id;
+      const activeItem = items.filter(item => item.active).at(-1);
+      const waiting = Boolean(activeItem && pendingItems.has(activeItem.id));
+      const content = JSON.stringify([row, waiting]);
+      if (messageState.get(element) !== content) {
+        showMessage(element, row, waiting);
+        messageState.set(element, content);
+      }
+      const current = output.children[index];
+      if (element !== current) output.insertBefore(element, current ?? null);
+    });
+    for (const element of previous.values()) element.remove();
+    const signature = JSON.stringify([canAct, state.approvals]);
+    if (signature !== approvalSignature) {
+      const priorCards = new Map(Array.from(approvals.children, element => [(element as HTMLElement).dataset.id, element as HTMLElement]));
+      state.approvals.forEach((approval, index) => {
+        const card = priorCards.get(approval.id) ??
+          approvalCard(approval, choice => void post({ action: "answer", request: approval.id, choice }));
+        priorCards.delete(approval.id);
+        card.dataset.pending = String(!approval.answered);
+        for (const button of card.querySelectorAll("button")) button.disabled = !canAct || Boolean(approval.answered);
+        const current = approvals.children[index];
+        if (card !== current) approvals.insertBefore(card, current ?? null);
+      });
+      for (const card of priorCards.values()) card.remove();
+      approvalSignature = signature;
+    }
+    const model = state.nextModel ?? state.model;
+    modelLabel.textContent = model
+      ? [model.name ?? model.model, model.effort].filter(Boolean).join(" ")
+      : "모델 선택";
+    modelLabel.lang = model ? "en" : "ko";
+    nextModel.hidden = !state.nextModel;
+    modelButton.disabled = Boolean(invalid) || !canAct;
+    context.hidden = state.contextRemaining === undefined;
+    context.textContent = state.contextRemaining === undefined ? "" : `Context ${100 - state.contextRemaining}% used`;
+    const weekly = state.rateWindows?.find(window => window.minutes === 10_080);
+    limits.hidden = !weekly;
+    limits.textContent = weekly ? `weekly ${100 - weekly.used}% left` : "";
+    limits.title = weekly?.resetsAt === undefined ? "" : `주간 한도 초기화 ${dateTime.format(weekly.resetsAt)}`;
+    mainThread.hidden = !state.mainThread || !connected || Boolean(invalid);
+    if (nearEnd) scroll.scrollTop = scroll.scrollHeight;
+  }
+
+  function resetRecovery(): void {
+    window.clearTimeout(retryTimer);
+    retryTimer = undefined;
+    chatAttempt = 0;
+    syncing = undefined;
+    pendingRefresh = false;
+  }
+
+  function retryRead(mode: ReadMode): void {
+    if (chatAttempt >= retryLimit) {
+      chatAttempt = retryLimit + 1;
+      return;
+    }
+    const delay = retryDelays[chatAttempt++];
+    retryTimer = window.setTimeout(() => {
+      retryTimer = undefined;
+      void refresh(mode);
+    }, delay);
+  }
+
+  async function refresh(mode: ReadMode = "view"): Promise<void> {
+    if (!connected || (selected && (!selected.id || selected.error))) return;
+    if (syncing || retryTimer !== undefined) {
+      pendingRefresh = true;
+      return;
+    }
+    syncing = mode === "view" ? undefined : mode;
+    if (syncing === "open") draw();
+    const version = epoch;
+    const number = ++read;
+    try {
+      const response = await fetchChat(route(mode === "history"), mode === "open"
+        ? { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "open" }) }
+        : undefined);
+      const next = await response.json();
+      if (epoch !== version || number !== read) return;
+      if (Array.isArray(next.messages)) state = next;
+      const reopen = next.connectionLost || next.resumeFailed || (mode === "open" && response.status === 409);
+      if (reopen || next.historyUnavailable || response.status >= 500) {
+        if (chatAttempt <= retryLimit) retryRead(reopen || mode === "open" ? "open" : "history");
+      } else {
+        chatAttempt = 0;
+        if (!response.ok && !Array.isArray(next.messages)) {
+          state = { ...state, error: next.error ?? "Codex 대화 연결을 확인해 주세요." };
+        }
+      }
+    } catch {
+      if (epoch !== version || number !== read) return;
+      if (chatAttempt <= retryLimit) retryRead(mode === "open" ? "open" : "history");
+    } finally {
+      if (epoch === version && number === read) {
+        syncing = undefined;
+        draw();
+        if (pendingRefresh && retryTimer === undefined) {
+          pendingRefresh = false;
+          void refresh();
+        }
+      }
+    }
+  }
+
+  async function post(body: object, accepted?: (result: Result) => void, rejected?: (message: string) => void): Promise<void> {
+    if (!connected || posting || (selected && (!selected.id || selected.error))) return;
+    const version = epoch;
+    posting = true;
+    fault = "";
+    draw();
+    try {
+      const response = await fetchChat(route(), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      const result = await response.json();
+      if (version !== epoch) {
+        if (response.ok && !rejected) accepted?.(result);
+        return;
+      }
+      if (!response.ok) {
+        if (Array.isArray(result.messages)) state = result;
+        throw new Error(result.error ?? "Codex 요청을 다시 확인해 주세요.");
+      }
+      accepted?.(result);
+    } catch (error) {
+      if (version === epoch) {
+        if (rejected) rejected((error as Error).message);
+        else fault = (error as Error).message;
+      }
+    } finally {
+      if (version === epoch) {
+        posting = false;
+        draw();
+        void refresh();
+      }
+    }
+  }
+
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const text = input.value;
+    const origin = scope;
+    if (!text.trim() || state.running || !chatConnected()) return;
+    void post({ action: "send", text }, () => {
+      if (origin === scope && input.value === text) input.value = "";
+      else if (drafts.get(origin) === text) drafts.delete(origin);
+    });
+  });
+  input.addEventListener("keydown", event => {
+    if (event.key !== "Enter" || event.shiftKey || event.isComposing || event.keyCode === 229) return;
+    event.preventDefault();
+    if (input.value.trim() && !event.repeat) form.requestSubmit();
+  });
+  awaiting.addEventListener("click", () => {
+    const card = approvals.querySelector<HTMLElement>(".chat-approval[data-pending='true']");
+    card?.scrollIntoView({ block: "start" });
+    card?.focus({ preventScroll: true });
+  });
+  function updateEfforts(selectedEffort?: string): void {
+    const selected = models.find(model => model.model === options.value);
+    efforts.replaceChildren(...(selected?.efforts ?? []).map(effort => new Option(effortLabel(effort), effort)));
+    efforts.disabled = !efforts.options.length;
+    const choice = selectedEffort && selected?.efforts.includes(selectedEffort) ? selectedEffort : selected?.defaultEffort;
+    if (choice) efforts.value = choice;
+  }
+  modelButton.addEventListener("click", () => {
+    modelError.textContent = "";
+    options.replaceChildren();
+    updateEfforts();
+    apply.disabled = true;
+    picker.showModal();
+    void post({ action: "models" }, (result) => {
+      models = result.models ?? [];
+      const current = result.nextModel ?? result.model;
+      options.replaceChildren(...models.map(model => new Option(model.name, model.model)));
+      if (current && models.some(model => model.model === current.model)) options.value = current.model;
+      updateEfforts(current?.model === options.value ? current?.effort : undefined);
+      apply.disabled = !models.length;
+      modelError.textContent = models.length ? "" : "선택할 수 있는 모델이 없습니다.";
+    }, message => { modelError.textContent = message; });
+  });
+  options.addEventListener("change", () => updateEfforts());
+  get("chat-model-cancel").addEventListener("click", () => picker.close());
+  get("chat-model-form").addEventListener("submit", event => {
+    event.preventDefault();
+    if (!options.value || posting) return;
+    apply.disabled = true;
+    modelError.textContent = "";
+    void post({ action: "model", model: options.value, effort: efforts.value || undefined }, () => picker.close(), message => {
+      apply.disabled = false;
+      modelError.textContent = message;
+    });
+  });
+  fresh.addEventListener("click", () => void post({ action: "new" }));
+  function observe(events: EventTarget): void {
+    events.addEventListener("open", () => {
+      if (streamAttempt > retryLimit) return;
+      const wasDisconnected = !connected;
+      connected = true;
+      streamAttempt = 0;
+      if (wasDisconnected) resetRecovery();
+      void refresh(wasDisconnected && selected && !state.mainThread ? "open" : "history");
+    });
+    events.addEventListener("chat", (event) => {
+      const data = JSON.parse((event as MessageEvent<string>).data);
+      if (data.all || data.taskId === (selected?.id ?? null)) void refresh();
+    });
+    events.addEventListener("error", () => {
+      if (streamAttempt > retryLimit) return;
+      connected = false;
+      read++;
+      resetRecovery();
+      // 첫 오류는 단절을 알리고 이후 오류는 브라우저가 실제 재접속에 실패할 때 도착한다.
+      const stream = events instanceof EventSource ? events : undefined;
+      streamAttempt = stream?.readyState === EventSource.CLOSED ? retryLimit + 1 : streamAttempt + 1;
+      if (streamAttempt > retryLimit) stream?.close();
+      draw();
+    });
+  }
+
+  async function connectIndependent(): Promise<void> {
+    try {
+      const response = await graphFetch("/api/chat-connection", { method: "POST" });
+      if (!response.ok) throw new Error();
+      const connection = await response.json();
+      if (typeof connection.base !== "string" || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}\/[a-f0-9]{64}$/.test(connection.base)) {
+        throw new Error();
+      }
+      base = connection.base;
+      const events = new EventSource(base + "/api/events");
+      observe(events);
+      window.addEventListener("pagehide", event => { if (!event.persisted) events.close(); });
+    } catch {
+      streamAttempt = retryLimit + 1;
+      draw();
+    }
+  }
+
+  draw();
+  if (independent) void connectIndependent();
+  else observe(graphEvents);
+  return (task) => {
+    const next = task ? JSON.stringify([task.key, task.id, Boolean(task.error)]) : "";
+    selected = task;
+    title.textContent = task?.title ?? "프로젝트 대화";
+    title.title = title.textContent;
+    if (scope === next) return;
+    drafts.set(scope, input.value);
+    scope = next;
+    input.value = drafts.get(scope) ?? "";
+    epoch++;
+    resetRecovery();
+    if (picker.open) picker.close();
+    state = empty;
+    fault = "";
+    posting = false;
+    output.replaceChildren();
+    approvals.replaceChildren();
+    approvalSignature = "";
+    draw();
+    if (task?.id && !task.error) void refresh("open");
+    else void refresh();
+  };
+}
