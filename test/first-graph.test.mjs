@@ -923,7 +923,6 @@ test("PR 연결을 갱신해도 이미 준비한 작업 공간을 유지한다",
   const currentRecord = join(records, planVersion + ".json");
   await rename(currentRecord, legacyRecord);
   assert.equal((await (await page.request.get(route)).json()).status, "ready");
-  await rename(legacyRecord, currentRecord);
 
   phase.changes[0].pullRequests = [{ repository: "apple/swift-algorithms", number: 202 }];
   const reordered = Object.fromEntries(Object.entries(phase).reverse());
@@ -932,6 +931,7 @@ test("PR 연결을 갱신해도 이미 준비한 작업 공간을 유지한다",
     planVersion, status: "ready",
     workspaces: [{ repository: basename(repository), path: task.workspaces[0].path, baseCommit }],
   });
+  assert.deepEqual(JSON.parse(await readFile(currentRecord, "utf8")), { status: "ready" });
   phase.changes[0].reason = "다른 변경이 필요합니다.";
   await atomicSave(join(folder, task.phases[0].file), JSON.stringify(phase, null, 2));
   const revised = await (await page.request.get(route)).json();
