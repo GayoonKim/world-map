@@ -1,12 +1,15 @@
 import { createHash, randomUUID } from "node:crypto";
 import { lstat, realpath, rename, rm, writeFile } from "node:fs/promises";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import { CodexPipe, RpcError, type Rpc } from "./codex.js";
 import { openStdio, type CodexTransport } from "./codex-transport.js";
 import { taskFlowRequestPath } from "./current-flow.js";
 import { commonPlanName, parseTaskPlan } from "./plan.js";
 import { readSource } from "./sources.js";
 import type { TaskChatTarget } from "./tasks.js";
+import { approvalRequest, type Approval } from "./chat-approvals.js";
+import { availablePermissionModes, currentPermissionMode, modeSettings, permissionMatches,
+  type PermissionMode, type PermissionProfile, type PermissionProfiles, type PermissionSettings } from "./chat-permissions.js";
 
 type Wire = Record<string, unknown>;
 type RequestId = string | number;
@@ -18,11 +21,7 @@ type Item = { id: string; role: "user" | "agent"; text: string; activity?: strin
 export type ModelChoice = { model: string; name: string; efforts: string[]; defaultEffort?: string };
 type ModelSelection = { model: string; name?: string; effort?: string };
 type RateWindow = { minutes: number; used: number; resetsAt?: number };
-type Choice = { label: string; value: unknown; scope?: string };
-type ApprovalField = { label: string; text: string };
-type Approval = { id: string; itemId?: string; title: string; reason?: string; target?: ApprovalField;
-  details: (ApprovalField | string)[]; choices: string[]; choiceScopes?: Record<number, string>; answered?: boolean };
-type Answer = { view: Approval; id: RequestId; choices: Choice[] };
+type Answer = { view: Approval; id: RequestId; responses: object[] };
 export interface ChatView {
   messages: Item[];
   running: boolean;
@@ -35,6 +34,9 @@ export interface ChatView {
   mainThread?: boolean;
   error?: string;
   resumeFailed?: boolean;
+  permissionProfile?: string;
+  permissionMode?: PermissionMode;
+  permissionNext?: boolean;
   connectionLost?: boolean;
   historyUnavailable?: boolean;
 }
@@ -54,6 +56,9 @@ type Session = {
   startedAt?: number;
   model?: ModelSelection;
   nextModel?: ModelSelection;
+  permissionSettings?: PermissionSettings;
+  permissionNext?: boolean;
+  permissionUpdate?: { observe?: (settings?: PermissionSettings) => void };
   provider?: string;
   contextRemaining?: number;
   running: boolean;
@@ -232,19 +237,33 @@ function rateWindows(result: Wire): RateWindow[] | undefined {
   });
 }
 
-function availableChoices(values: unknown[], kind: "command" | "file"): Choice[] {
-  const labels = new Map([
-    ["accept", "이번 요청 허용"], ["acceptForSession", "이 대화에서 같은 범위 허용"], ["decline", "거절"], ["cancel", "취소"],
-  ]);
-  return values.flatMap((value) => {
-    const label = labels.get(asText(value));
-    if (label) return [{ label, value }];
-    const amendment = asObject(asObject(value).acceptWithExecpolicyAmendment).execpolicy_amendment;
-    if (kind === "command" && Array.isArray(amendment) && amendment.every((part) => typeof part === "string")) {
-      return [{ label: "명령 허용 규칙 추가", value, scope: amendment.join(" ") }];
-    }
-    return [];
-  });
+const permissionUnavailable = "이 Codex 연결에서 대화 권한을 변경할 수 없습니다.";
+const profileId = (value: unknown): string | undefined => asText(asObject(value).id) || undefined;
+
+function permissionSettings(source: Wire): PermissionSettings {
+  const reviewer = asText(source.approvalsReviewer);
+  return { permissions: profileId(source.activePermissionProfile), approvalPolicy: asText(source.approvalPolicy) || undefined,
+    approvalsReviewer: reviewer === "guardian_subagent" ? "auto_review" : reviewer || undefined };
+}
+
+async function* settingsPages(connection: CodexPipe, method: string, params: Wire): AsyncGenerator<Wire> {
+  const cursors = new Set<string>();
+  let cursor: string | undefined;
+  do {
+    const result = asObject(await connection.request(method, { ...params, cursor }, false));
+    if (!Array.isArray(result.data)) throw new Error(permissionUnavailable);
+    for (const item of result.data) yield asObject(item);
+    cursor = asText(result.nextCursor) || undefined;
+    if (cursor && cursors.has(cursor)) throw new Error(permissionUnavailable);
+    if (cursor) cursors.add(cursor);
+  } while (cursor);
+}
+
+async function automaticReviewEnabled(connection: CodexPipe, threadId: string): Promise<boolean> {
+  for await (const feature of settingsPages(connection, "experimentalFeature/list", { threadId, limit: 200 })) {
+    if (feature.name === "guardian_approval") return feature.enabled === true;
+  }
+  return false;
 }
 
 export class ChatService {
@@ -278,6 +297,8 @@ export class ChatService {
     return { messages: [...state.items.values()], running: state.running,
       approvals: [...state.approvals.values()].map(({ view }) => view),
       startedAt: state.startedAt, model: state.model, nextModel: state.nextModel,
+      permissionProfile: state.permissionSettings?.permissions, permissionMode: currentPermissionMode(state.permissionSettings),
+      permissionNext: state.permissionNext,
       contextRemaining: state.contextRemaining, rateWindows: this.windows,
       mainThread: Boolean(state.id && state.connection && !state.connection.closed),
       error: state.error ?? state.historyError, resumeFailed: state.resumeFailed,
@@ -313,6 +334,9 @@ export class ChatService {
           state.error = connectionLost;
           state.approvals.clear();
           state.changes.clear();
+          state.permissionSettings = undefined;
+          state.permissionUpdate?.observe?.();
+          state.permissionNext = undefined;
           this.changed(state.target);
         }
         this.changed(undefined, true);
@@ -374,10 +398,20 @@ export class ChatService {
       for (const [key, approval] of state.approvals) {
         if (approval.id === params.requestId) state.approvals.delete(key);
       }
+    } else if (event.method === "thread/settings/updated") {
+      const settings = asObject(params.threadSettings);
+      if (!Object.hasOwn(settings, "activePermissionProfile")) return;
+      state.permissionSettings = permissionSettings(settings);
+      state.permissionUpdate?.observe?.(state.permissionSettings);
+    } else if (event.method === "warning") {
+      const message = asText(params.message);
+      if (!/^Failed to apply network policy amendment:/u.test(message)) return;
+      state.error = "네트워크 규칙을 저장하지 못했습니다. Codex의 규칙 설정을 확인해 주세요.";
     } else if (event.method === "turn/started") {
       state.turn = turnId;
       state.running = true;
       state.startedAt = timestamp(asObject(params.turn).startedAt) ?? Date.now();
+      state.permissionNext = undefined;
     } else {
       if (!state.running || (state.turn && turnId !== state.turn)) return;
       if (event.method === "item/agentMessage/delta" && validId(params.itemId)) {
@@ -427,46 +461,22 @@ export class ChatService {
   }
 
   private approval(state: Session, id: RequestId, method: string | undefined, params: Wire): boolean {
-    const command = method === "item/commandExecution/requestApproval";
-    const file = method === "item/fileChange/requestApproval";
-    if ((!command && !file) || !state.running || !validId(params.turnId) ||
-        (state.turn && params.turnId !== state.turn)) return false;
-    const network = asObject(params.networkApprovalContext);
-    let decisions: unknown[];
-    if (Array.isArray(params.availableDecisions)) decisions = params.availableDecisions;
-    else if (file) decisions = ["accept", "acceptForSession", "decline", "cancel"];
-    else if (!network.host && !params.proposedExecpolicyAmendment && !params.additionalPermissions) {
-      decisions = ["accept", "acceptForSession", "decline", "cancel"];
-    } else return false;
-    const choices = availableChoices(decisions, command ? "command" : "file");
-    if (!choices.length || choices.length !== decisions.length) return false;
-    const host = asText(network.host);
-    const title = file ? "파일 변경 승인" : host ? "네트워크 접근 승인" : "명령 실행 승인";
-    const reason = asText(params.reason);
-    const files = file ? state.changes.get(asText(params.itemId)) ?? [] : [];
-    const workingDirectory = { label: "작업 위치", text: asText(params.cwd) };
-    const grant = { label: "권한 범위", text: asText(params.grantRoot) };
-    const networkTarget = { label: "접속 대상", text: [asText(network.protocol), host].filter(Boolean).join(" ") };
-    const folder = files.length ? dirname(files[0]) : undefined;
-    const sharedFolder = folder && folder !== "." && files.every(file => dirname(file) === folder) ? folder : undefined;
-    const fileTarget = { label: "변경 대상", text: files.length === 1 ? files[0] :
-      [`파일 ${files.length}개`, sharedFolder].filter(Boolean).join(" / ") };
-    const permissions = asObject(params.additionalPermissions);
-    const details = [
-      { label: "요청 이유", text: reason },
-      { label: "실행 명령", text: command ? asText(params.command) : "" },
-      ...(host ? [networkTarget] : []),
-      workingDirectory, grant,
-      { label: "변경 파일", text: files.join("\n") },
-      { label: "추가 권한", text: Object.keys(permissions).length ? JSON.stringify(permissions, null, 2) : "" },
-    ].filter(field => field.text);
-    const target = host ? networkTarget : files.length ? fileTarget : grant.text ? grant : workingDirectory;
+    const turnId = method === "mcpServer/elicitation/request" && params.turnId == null ? state.turn : params.turnId;
+    if (!state.running || !validId(turnId) || (state.turn && turnId !== state.turn)) return false;
+    if ([...state.approvals.values()].some(entry => entry.id === id)) return true;
+    const itemId = asText(params.itemId) || undefined;
+    const approval = approvalRequest(method, params, itemId ? state.changes.get(itemId) ?? [] : []);
+    if (!approval) return false;
+    const { title, target, reason, details, choices } = approval;
     const key = randomUUID();
     const choiceScopes = Object.fromEntries(choices.flatMap((choice, index) =>
       choice.scope ? [[index, choice.scope]] : []));
-    const view = { id: key, itemId: asText(params.itemId) || undefined, title, reason, target: target.text ? target : undefined, details,
-      choices: choices.map(({ label }) => label), choiceScopes };
-    state.approvals.set(key, { id, view, choices });
+    const choiceDescriptions = Object.fromEntries(choices.flatMap((choice, index) =>
+      choice.description ? [[index, choice.description]] : []));
+    const view = { id: key, itemId, title, target: target?.text ? target : undefined, reason: reason || undefined,
+      details: details.filter(field => field.text),
+      choices: choices.map(({ label }) => label), choiceScopes, choiceDescriptions };
+    state.approvals.set(key, { id, view, responses: choices.map(({ response }) => response) });
     this.changed(state.target);
     return true;
   }
@@ -479,6 +489,7 @@ export class ChatService {
       if (mode !== "current" || state.connection) return;
     }
     if (state.running && fresh) throw new Error("현재 요청이 끝난 뒤 새 대화를 열어 주세요.");
+    if (state.permissionUpdate && fresh) throw new Error("권한 변경을 확인한 뒤 새 대화를 열어 주세요.");
     if (!fresh && state.connection && !state.connection.closed) {
       if (!state.historyError && !state.running) state.error = undefined;
       if (mode === "restore" || mode === "existing" || state.historyError) await this.refreshHistory(target);
@@ -527,6 +538,8 @@ export class ChatService {
       state.model = model ? { model, name: state.model?.model === model ? state.model.name : undefined,
         effort: asText(result.reasoningEffort) || undefined } : undefined;
       state.provider = asText(result.modelProvider) || undefined;
+      state.permissionSettings = permissionSettings(result);
+      state.permissionNext = undefined;
       state.id = thread.id;
       state.connection = pipe;
       this.byThread.set(thread.id, state);
@@ -655,6 +668,74 @@ export class ChatService {
     this.changed(target);
   }
 
+  async permissionProfiles(target?: Target): Promise<PermissionProfiles> {
+    await this.open(target);
+    const state = this.session(target);
+    const { connection, id: threadId } = state;
+    if (!connection || !threadId) throw new Error(permissionUnavailable);
+    const profiles = new Map<string, PermissionProfile>();
+    const requirements = connection.request("configRequirements/read", {}, false).then(value => {
+      const { requirements } = asObject(value);
+      return requirements === null || (requirements && typeof requirements === "object") ? asObject(requirements) : undefined;
+    }, () => undefined);
+    const automatic = automaticReviewEnabled(connection, threadId).catch(() => false);
+    try {
+      for await (const profile of settingsPages(connection, "permissionProfile/list", { cwd: target?.folder ?? this.project })) {
+        const id = profileId(profile);
+        if (id && typeof profile.allowed === "boolean") {
+          profiles.set(id, { id, description: asText(profile.description) || undefined, allowed: profile.allowed });
+        }
+      }
+    } catch {
+      throw new Error(permissionUnavailable);
+    }
+    const modes = availablePermissionModes(profiles, await requirements, await automatic);
+    if (state.connection !== connection || state.id !== threadId) throw new Error(connectionLost);
+    return { threadId, profiles: [...profiles.values()], modes, current: state.permissionSettings?.permissions,
+      currentMode: currentPermissionMode(state.permissionSettings), next: state.permissionNext };
+  }
+
+  async selectPermissions(target: Target | undefined, threadId: string, choice: { profile: string } | { mode: string }): Promise<void> {
+    const state = this.session(target);
+    if (!state.connection || state.id !== threadId || state.permissionUpdate) {
+      throw new Error("현재 대화의 권한 메뉴를 다시 열어 주세요.");
+    }
+    const updating: NonNullable<Session["permissionUpdate"]> = {};
+    state.permissionUpdate = updating;
+    const connection = state.connection;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const list = await this.permissionProfiles(target);
+      const requested = "mode" in choice ? list.modes.some(mode => mode.id === choice.mode && mode.allowed) && modeSettings(choice.mode) :
+        list.profiles.some(profile => profile.id === choice.profile && profile.allowed) && { permissions: choice.profile };
+      if (list.threadId !== threadId || !requested) {
+        throw new Error("이 대화에서 사용할 수 있는 권한을 선택해 주세요.");
+      }
+      const confirmation = new Promise<boolean>(resolve => {
+        updating.observe = settings => {
+          if (!settings || permissionMatches(settings, requested)) resolve(Boolean(settings));
+        };
+      });
+      try { await connection.request("thread/settings/update", { threadId, ...requested }); }
+      catch (error) {
+        if (error instanceof RpcError && error.code === -32601) throw new Error(permissionUnavailable);
+        throw new Error("대화 권한을 변경하지 못했습니다. 권한 메뉴를 다시 열어 주세요.");
+      }
+      const confirmed = await Promise.race([confirmation, new Promise<boolean>(resolve => {
+        timer = setTimeout(() => resolve(false), 4_000);
+      })]);
+      if (state.connection !== connection || state.id !== threadId) throw new Error(connectionLost);
+      if (!confirmed || !permissionMatches(state.permissionSettings, requested)) {
+        throw new Error("Codex가 확인한 권한을 받지 못했습니다. 권한 메뉴를 다시 열어 주세요.");
+      }
+      state.permissionNext = true;
+      this.changed(target);
+    } finally {
+      clearTimeout(timer);
+      if (state.permissionUpdate === updating) state.permissionUpdate = undefined;
+    }
+  }
+
   async send(target: Target | undefined, text: string): Promise<void> {
     const state = this.session(target);
     if (state.running) throw new Error("Codex가 이 대화의 요청을 처리하고 있습니다.");
@@ -662,6 +743,7 @@ export class ChatService {
     const task = target && await checkTask(target);
     const { connection, id: threadId } = state;
     if (state.running || !connection || !threadId) throw new Error("현재 대화에서 전송할 수 없습니다.");
+    if (state.permissionUpdate) throw new Error("권한 변경을 확인한 뒤 메시지를 보내 주세요.");
     state.running = true;
     state.error = undefined;
     const id = randomUUID();
@@ -720,10 +802,10 @@ export class ChatService {
   answer(target: Target | undefined, id: string, choice: number): void {
     const state = this.session(target);
     const entry = state.approvals.get(id);
-    if (!entry || entry.view.answered || !entry.choices[choice] || !state.connection || !state.running) {
+    if (!entry || entry.view.answered || !entry.responses[choice] || !state.connection || !state.running) {
       throw new Error("이 승인 요청은 더 이상 응답할 수 없습니다. 현재 대화의 상태를 확인해 주세요.");
     }
-    state.connection.answer(entry.id, { decision: entry.choices[choice].value });
+    state.connection.answer(entry.id, entry.responses[choice]);
     entry.view.answered = true;
     this.changed(target);
   }

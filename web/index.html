@@ -173,6 +173,7 @@
         </form>
         <div class="chat-metadata">
           <button id="chat-model" type="button" aria-haspopup="dialog"><span id="chat-model-label">모델 선택</span><span id="chat-next-model" hidden> / 다음 요청</span></button>
+          <button id="chat-permission" type="button" aria-haspopup="dialog">권한</button>
           <span id="chat-context" lang="en" hidden></span>
           <span id="chat-limits" lang="en" hidden></span>
           <span id="chat-main-thread" lang="en" hidden>Main [default]</span>
@@ -191,6 +192,21 @@
       <div class="model-actions">
         <button id="chat-model-cancel" type="button">닫기</button>
         <button id="chat-model-apply" type="submit">적용</button>
+      </div>
+    </form>
+  </dialog>
+  <dialog id="chat-permission-picker" aria-labelledby="chat-permission-title">
+    <header class="chat-permission-header">
+      <h2 id="chat-permission-title">대화 권한</h2>
+      <a href="https://learn.chatgpt.com/docs/permission-modes" target="_blank" rel="noreferrer">권한 모드 안내</a>
+    </header>
+    <form id="chat-permission-form">
+      <fieldset id="chat-permission-options" aria-label="권한 모드" hidden></fieldset>
+      <span id="chat-permission-next" role="status" hidden>다음 요청부터 적용</span>
+      <p id="chat-permission-error" class="message task-error" role="status"></p>
+      <div class="model-actions">
+        <button id="chat-permission-close" type="button">닫기</button>
+        <button id="chat-permission-apply" type="submit" disabled>적용</button>
       </div>
     </form>
   </dialog>

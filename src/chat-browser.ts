@@ -1,4 +1,5 @@
 import type { ChatView, ModelChoice } from "./chat.js";
+import type { PermissionMode, PermissionProfiles } from "./chat-permissions.js";
 import type { TaskItem } from "./plan.js";
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -6,8 +7,15 @@ const empty: ChatView = { messages: [], approvals: [], running: false };
 type Item = ChatView["messages"][number];
 type ChatRow = { items: Item[]; title?: string };
 type Approval = ChatView["approvals"][number];
-type Result = ChatView & { models?: ModelChoice[] };
+type Result = ChatView & { models?: ModelChoice[]; permissions?: PermissionProfiles };
 type ReadMode = "view" | "history" | "open";
+const permissionModes: Record<PermissionMode, readonly [string, string]> = {
+  ask: ["승인 요청", "외부 파일 수정이나 인터넷 사용에 승인이 필요하면 직접 확인합니다."],
+  automatic: ["나 대신 승인", "승인이 필요한 작업을 Codex가 먼저 검토합니다."],
+  full: ["전체 권한", "파일과 인터넷을 확인 없이 사용할 수 있습니다."],
+};
+const appliedPermission = (list: PermissionProfiles | undefined): string | undefined =>
+  list?.currentMode ? `mode:${list.currentMode}` : list?.current ? `profile:${list.current}` : undefined;
 const retryDelays = [250, 500, 1_000, 2_000, 4_000];
 const retryLimit = retryDelays.length;
 const effortLabel = (effort: string): string => ({
@@ -99,23 +107,30 @@ function approvalCard(approval: Approval, answer: (choice: number) => void): HTM
   const heading = document.createElement("h3");
   heading.textContent = approval.title;
   card.append(heading);
-  if (approval.reason) {
-    const reason = document.createElement("p");
-    reason.className = "chat-approval-reason";
-    reason.textContent = approval.reason;
-    card.append(reason);
-  }
   if (approval.target) {
     const target = document.createElement("p");
     target.className = "chat-approval-target";
     target.textContent = `${approval.target.label} ${approval.target.text}`;
+    target.title = target.textContent;
     card.append(target);
+  }
+  const details = approval.details.filter(detail => typeof detail === "string" || detail.label !== "요청 이유");
+  const legacyReason = approval.details.find(detail => typeof detail !== "string" && detail.label === "요청 이유");
+  const reason = approval.reason || (typeof legacyReason === "object" ? legacyReason.text : "");
+  if (reason.trim()) {
+    const paragraph = document.createElement("p");
+    paragraph.className = "chat-approval-reason";
+    paragraph.textContent = reason.trim();
+    card.append(paragraph);
   }
   const actions = document.createElement("div");
   actions.className = "chat-approval-actions";
   const other = disclosure("다른 선택지");
+  const disclosures = document.createElement("div");
+  disclosures.className = "chat-approval-disclosures";
   const options = document.createElement("ul");
   other.append(options);
+  const hasDecline = approval.choices.includes("거절");
   approval.choices.forEach((label, choice) => {
     const legacyRule = /^명령 허용 규칙 추가 \(([\s\S]*)\)$/u.exec(label);
     const button = document.createElement("button");
@@ -126,24 +141,34 @@ function approvalCard(approval: Approval, answer: (choice: number) => void): HTM
       button.textContent = "허용";
       button.dataset.primary = "true";
       actions.prepend(button);
-    } else if (label === "거절") {
+    } else if (label === "거절" || (label === "취소" && !hasDecline)) {
+      button.textContent = "거절";
+      if (label === "취소") button.title = "이 승인 요청을 취소합니다.";
       actions.append(button);
     } else {
       const option = document.createElement("li");
       option.append(button);
+      const description = approval.choiceDescriptions?.[choice];
+      if (description) {
+        const note = document.createElement("small");
+        note.textContent = description;
+        option.append(note);
+      }
       const scope = approval.choiceScopes?.[choice] ?? legacyRule?.[1];
       if (scope) {
+        const ruleDetails = disclosure("규칙 보기");
         const rule = document.createElement("pre");
         rule.textContent = scope;
-        option.append(rule);
+        ruleDetails.append(rule);
+        option.append(ruleDetails);
       }
       options.append(option);
     }
   });
-  if (approval.details.length) {
-    const details = disclosure("실행 명령과 권한 범위 보기");
+  if (details.length) {
+    const section = disclosure("상세 보기");
     const fields = document.createElement("dl");
-    for (const detail of approval.details) {
+    for (const detail of details) {
       const { label, text } = typeof detail === "string" ? { label: "요청 세부 내용", text: detail } : detail;
       const name = document.createElement("dt");
       name.textContent = label;
@@ -153,10 +178,11 @@ function approvalCard(approval: Approval, answer: (choice: number) => void): HTM
       value.append(source);
       fields.append(name, value);
     }
-    details.append(fields);
-    card.append(details);
+    section.append(fields);
+    disclosures.append(section);
   }
-  if (options.childElementCount) card.append(other);
+  if (options.childElementCount) disclosures.append(other);
+  if (disclosures.childElementCount) card.append(disclosures);
   if (actions.childElementCount) card.append(actions);
   return card;
 }
@@ -191,6 +217,13 @@ export function showChat(
   const efforts = get<HTMLSelectElement>("chat-effort");
   const modelError = get("chat-model-error");
   const apply = get<HTMLButtonElement>("chat-model-apply");
+  const permissionButton = get<HTMLButtonElement>("chat-permission");
+  const permissionPicker = get<HTMLDialogElement>("chat-permission-picker");
+  const permissionForm = get<HTMLFormElement>("chat-permission-form");
+  const permissionOptions = get<HTMLFieldSetElement>("chat-permission-options");
+  const permissionError = get("chat-permission-error");
+  const permissionNext = get("chat-permission-next");
+  const permissionApply = get<HTMLButtonElement>("chat-permission-apply");
   const drafts = new Map<string, string>();
   const messageState = new WeakMap<Element, string>();
   let selected: TaskItem | undefined;
@@ -208,6 +241,7 @@ export function showChat(
   let fault = "";
   let approvalSignature = "";
   let models: ModelChoice[] = [];
+  let permissionList: PermissionProfiles | undefined;
 
   function chatConnected(): boolean {
     return connected && syncing !== "open" && !state.connectionLost && !state.resumeFailed
@@ -313,6 +347,11 @@ export function showChat(
     modelLabel.lang = model ? "en" : "ko";
     nextModel.hidden = !state.nextModel;
     modelButton.disabled = Boolean(invalid) || !canAct;
+    permissionButton.disabled = Boolean(invalid) || !canAct;
+    if (permissionPicker.open) {
+      const chosen = new FormData(permissionForm).get("permission");
+      permissionApply.disabled = !canAct || typeof chosen !== "string" || chosen === appliedPermission(permissionList);
+    }
     context.hidden = state.contextRemaining === undefined;
     context.textContent = state.contextRemaining === undefined ? "" : `Context ${100 - state.contextRemaining}% used`;
     const weekly = state.rateWindows?.find(window => window.minutes === 10_080);
@@ -471,6 +510,94 @@ export function showChat(
       modelError.textContent = message;
     });
   });
+  function showPermissionProfiles(list: PermissionProfiles): void {
+    permissionList = list;
+    const current = appliedPermission(list);
+    const builtIns = new Map<string, readonly [string, string]>([
+      [":read-only", ["읽기 전용", "파일을 읽을 수 있습니다."]],
+      [":workspace", ["작업 폴더 수정 허용", "현재 작업 폴더의 파일을 수정할 수 있습니다."]],
+      [":danger-full-access", ["전체 접근", "파일과 인터넷에 제한 없이 접근할 수 있습니다."]],
+    ]);
+    let index = 0;
+    function option(value: string, name: string, description: string | undefined, allowed: boolean): HTMLElement {
+      index++;
+      const label = document.createElement("label");
+      label.className = "chat-permission-option";
+      if (value === "mode:full") label.dataset.broad = "true";
+      const radio = document.createElement("input");
+      radio.type = "radio";
+      radio.name = "permission";
+      radio.value = value;
+      radio.checked = value === current;
+      radio.disabled = !allowed;
+      const copy = document.createElement("span");
+      const title = document.createElement("strong");
+      title.id = `chat-permission-name-${index}`;
+      title.textContent = name;
+      radio.setAttribute("aria-labelledby", title.id);
+      copy.append(title);
+      const note = document.createElement("small");
+      note.id = `chat-permission-description-${index}`;
+      note.textContent = [description, !allowed && "이 대화에서 사용할 수 없습니다."].filter(Boolean).join(" ");
+      if (note.textContent) {
+        radio.setAttribute("aria-describedby", note.id);
+        copy.append(note);
+      }
+      label.append(radio, copy);
+      if (radio.checked) {
+        const applied = document.createElement("span");
+        applied.className = "chat-permission-current";
+        applied.setAttribute("role", "img");
+        applied.setAttribute("aria-label", "현재 권한");
+        applied.textContent = "✓";
+        label.append(applied);
+      }
+      return label;
+    }
+    const modeRows = (list.modes ?? []).map(mode => option(`mode:${mode.id}`, ...permissionModes[mode.id], mode.allowed));
+    const others = list.profiles.filter(profile => profile.id !== ":workspace" && profile.id !== ":danger-full-access" ||
+      !modeRows.length || (!list.currentMode && profile.id === list.current));
+    permissionOptions.replaceChildren(...modeRows);
+    if (others.length) {
+      const alternatives = disclosure("다른 권한 프로필");
+      alternatives.className = "chat-permission-alternatives";
+      alternatives.open = !modeRows.length || (!list.currentMode && others.some(profile => profile.id === list.current));
+      for (const profile of others) {
+        const [name, description] = builtIns.get(profile.id) ?? [profile.id, profile.description] as const;
+        alternatives.append(option(`profile:${profile.id}`, name, description, profile.allowed));
+      }
+      permissionOptions.append(alternatives);
+    }
+    permissionOptions.hidden = !modeRows.length && !others.length;
+    permissionNext.hidden = !list.next;
+    if (permissionOptions.hidden) permissionError.textContent = "선택할 수 있는 권한이 없습니다.";
+  }
+
+  permissionButton.addEventListener("click", () => {
+    permissionList = undefined;
+    permissionOptions.replaceChildren();
+    permissionOptions.hidden = permissionNext.hidden = true;
+    permissionError.textContent = "";
+    permissionApply.disabled = true;
+    permissionPicker.showModal();
+    void post({ action: "permission-profiles" }, result => {
+      if (result.permissions) showPermissionProfiles(result.permissions);
+    }, message => { permissionError.textContent = message; });
+  });
+  permissionOptions.addEventListener("change", draw);
+  get("chat-permission-close").addEventListener("click", () => permissionPicker.close());
+  permissionForm.addEventListener("submit", event => {
+    event.preventDefault();
+    const selection = new FormData(permissionForm).get("permission");
+    if (!permissionList || typeof selection !== "string" || permissionApply.disabled) return;
+    const list = permissionList;
+    const change = selection.startsWith("mode:") ? { action: "permission-mode", mode: selection.slice(5) } :
+      { action: "permission-profile", profile: selection.slice(8) };
+    permissionError.textContent = "";
+    void post({ ...change, threadId: list.threadId }, result => {
+      showPermissionProfiles({ ...list, current: result.permissionProfile, currentMode: result.permissionMode, next: result.permissionNext });
+    }, message => { permissionError.textContent = message; });
+  });
   fresh.addEventListener("click", () => void post({ action: "new" }));
   function observe(events: EventTarget): void {
     events.addEventListener("open", () => {
@@ -531,6 +658,7 @@ export function showChat(
     epoch++;
     resetRecovery();
     if (picker.open) picker.close();
+    if (permissionPicker.open) permissionPicker.close();
     state = empty;
     fault = "";
     posting = false;

@@ -26,6 +26,14 @@ export async function handleChatRequest(chats: ChatService, taskTarget: TaskCata
       } else if (input.action === "model" && typeof input.model === "string" &&
           (input.effort === undefined || typeof input.effort === "string")) {
         await chats.selectModel(target, input.model, input.effort);
+      } else if (input.action === "permission-profiles") {
+        const permissions = await chats.permissionProfiles(target);
+        json(response, 200, { ...chats.view(target), permissions });
+        return;
+      } else if (input.action === "permission-profile" && typeof input.threadId === "string" && typeof input.profile === "string") {
+        await chats.selectPermissions(target, input.threadId, { profile: input.profile });
+      } else if (input.action === "permission-mode" && typeof input.threadId === "string" && typeof input.mode === "string") {
+        await chats.selectPermissions(target, input.threadId, { mode: input.mode });
       } else if (input.action === "send" && typeof input.text === "string" && input.text.trim()) {
         await chats.send(target, input.text.trim());
       } else if (input.action === "answer" && typeof input.request === "string" &&

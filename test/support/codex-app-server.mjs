@@ -95,8 +95,16 @@ async function handle(line, client) {
   } else {
     assert.equal(client.initialized, true);
     if (!method && approvals.has(id)) {
-      const { thread, turn, writePlan } = approvals.get(id);
+      const { thread, turn, writePlan, scenario } = approvals.get(id);
       approvals.delete(id);
+      if (scenario) {
+        await record({ method: "approval-scenario", threadId: thread.id, result: request.result });
+        assert.deepEqual(request.result, scenario.response);
+        notify("serverRequest/resolved", { threadId: thread.id, requestId: id });
+        if (scenario.failedRule) notify("warning", { threadId: thread.id, message: "Failed to apply network policy amendment: fixture" });
+        await complete(thread, turn, "합성 승인 응답을 확인했습니다.");
+        return;
+      }
       await record({ method: "approval", threadId: thread.id, decision: request.result.decision });
       notify("serverRequest/resolved", { threadId: thread.id, requestId: id });
       assert.equal(request.result.decision, "accept");
@@ -126,7 +134,9 @@ async function handle(line, client) {
         }
       }
       respond({ thread: { id: thread.id, cwd: thread.cwd, status: { type: running ? "active" : "idle" } }, modelProvider: "openai",
-        model: thread.model ?? "gpt-6-luna", reasoningEffort: thread.effort ?? "medium" });
+        model: thread.model ?? "gpt-6-luna", reasoningEffort: thread.effort ?? "medium",
+        ...(await control("permission-fixture") ? { activePermissionProfile: { id: thread.profile ?? ":workspace" },
+          approvalPolicy: thread.approvalPolicy ?? "on-request", approvalsReviewer: thread.approvalsReviewer ?? "user" } : {}) });
     } else if (method === "account/rateLimits/read") {
       respond({ rateLimits: { limitId: "codex",
         primary: { windowDurationMins: 300, usedPercent: 23, resetsAt: 1_900_000_000 },
@@ -140,6 +150,39 @@ async function handle(line, client) {
           supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "xhigh" }] },
         { model: "hidden", hidden: true },
       ], nextCursor: null });
+    } else if (method === "configRequirements/read") {
+      respond({ requirements: await control("restrict-permission-modes") ?
+        { allowedApprovalPolicies: ["on-request"], allowedApprovalsReviewers: ["user"] } : null });
+    } else if (method === "experimentalFeature/list") {
+      assert.ok(threads[params.threadId]);
+      respond(params.cursor ? { data: [{ name: "guardian_approval", enabled: true }], nextCursor: null } :
+        { data: [], nextCursor: "guardian" });
+    } else if (method === "permissionProfile/list") {
+      if (!await control("permission-fixture")) {
+        send({ id, error: { code: -32601, message: "검증용 권한 프로필 미지원" } });
+        return;
+      }
+      assert.ok(Object.values(threads).some(thread => thread.cwd === params.cwd));
+      respond(params.cursor ? { data: [{ id: "managed-blocked", description: null, allowed: false }], nextCursor: null }
+        : { data: [{ id: ":workspace", description: null, allowed: true }, { id: ":danger-full-access", description: null, allowed: true },
+          { id: ":read-only", description: null, allowed: true }], nextCursor: "other" });
+    } else if (method === "thread/settings/update") {
+      const thread = threads[params.threadId];
+      assert.ok(thread);
+      assert.ok([":read-only", ":workspace", ":danger-full-access"].includes(params.permissions));
+      await record({ method, ...params });
+      if (await control("reject-permission-update")) {
+        send({ id, error: { code: -32602, message: "검증용 정책 거절" } });
+        return;
+      }
+      respond({});
+      while (await control("hold-permission-update")) await wait(10);
+      thread.profile = params.permissions;
+      thread.approvalPolicy = params.approvalPolicy ?? thread.approvalPolicy ?? "on-request";
+      thread.approvalsReviewer = params.approvalsReviewer ?? thread.approvalsReviewer ?? "user";
+      await writeFile(storage, JSON.stringify(threads));
+      notify("thread/settings/updated", { threadId: thread.id, threadSettings: { activePermissionProfile: { id: thread.profile },
+        approvalPolicy: thread.approvalPolicy, approvalsReviewer: thread.approvalsReviewer } });
     } else if (method === "thread/loaded/list") {
       respond({ data: Object.keys(threads) });
     } else if (method === "thread/read") {
@@ -212,6 +255,22 @@ async function handle(line, client) {
       turn.items.push(user);
       notify("item/completed", { ...turnParams, item: user });
       notify("thread/tokenUsage/updated", { ...turnParams, tokenUsage: { modelContextWindow: 1_000, last: { totalTokens: 250 } } });
+      if (text.startsWith("검증 승인 ")) {
+        const scenarios = JSON.parse(await readFile(join(root, "approval-scenarios.json"), "utf8"));
+        const scenario = scenarios[text.slice("검증 승인 ".length)];
+        assert.ok(scenario);
+        const requestId = randomUUID();
+        const approval = { id: requestId, method: scenario.method, params: {
+          ...turnParams, itemId: `${turn.id}-approval`, cwd: thread.cwd, ...scenario.params,
+        } };
+        approvals.set(requestId, { thread, turn, request: approval, scenario });
+        send(approval);
+        return;
+      }
+      if (text === "검증 현재 권한") {
+        await complete(thread, turn, `요청에 적용한 권한 ${thread.profile ?? ":workspace"} ${thread.approvalPolicy ?? "on-request"} ${thread.approvalsReviewer ?? "user"}`);
+        return;
+      }
       const projectFlowQuestion = text === "사진 업로드 흐름을 그래프로 보여 줘." || text === "사진 업로드는 어떻게 동작해?";
       if (thread.cwd === project && text === "다음 승인 요청을 확인해 줘.") {
         const requestId = 101;

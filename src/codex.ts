@@ -49,7 +49,8 @@ export class CodexPipe {
   }
 
   async initialize(): Promise<void> {
-    await this.request("initialize", { clientInfo: { name: "world_map", title: "World Map", version: "0.1.0" } });
+    await this.request("initialize", { clientInfo: { name: "world_map", title: "World Map", version: "0.1.0" },
+      capabilities: { experimentalApi: true } });
     this.write({ method: "initialized" });
   }
 

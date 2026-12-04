@@ -614,11 +614,13 @@ test("긴 대화에서 이전 내용을 읽는 위치와 펼친 상세를 보존
   await page.getByRole("button", { name: "승인 대기", exact: true }).click();
   assert.equal(await page.evaluate(() => document.activeElement.querySelector("h3")?.textContent), "남은 승인");
   const legacyCard = page.locator(".chat-approval[data-pending='true']");
-  await legacyCard.getByText("실행 명령과 권한 범위 보기", { exact: true }).click();
+  await legacyCard.locator("summary").getByText("상세 보기", { exact: true }).click();
   await legacyCard.getByText("기존 서버가 보낸 합성 명령", { exact: true }).waitFor();
   await legacyCard.getByText("기존 서버가 보낸 작업 위치", { exact: true }).waitFor();
   await legacyCard.getByText("다른 선택지", { exact: true }).click();
   await legacyCard.getByRole("button", { name: "명령 허용 규칙 추가", exact: true }).waitFor();
+  assert.equal(await legacyCard.getByText("node 합성 요청", { exact: true }).isVisible(), false);
+  await legacyCard.getByText("규칙 보기", { exact: true }).click();
   await legacyCard.getByText("node 합성 요청", { exact: true }).waitFor();
   await legacyCard.getByRole("button", { name: "허용", exact: true }).waitFor();
   messages.push({ id: "untitled", role: "agent", activity: "파일 검색", text: "제목 없는 다음 활동", active: true });
@@ -626,6 +628,204 @@ test("긴 대화에서 이전 내용을 읽는 위치와 펼친 상세를 보존
   await details.last().locator("summary").getByText("파일 검색 중", { exact: true }).waitFor();
   assert.equal(await details.first().locator("summary > span").first().textContent(), "사진 업로드 기준 확인");
   t.diagnostic(JSON.stringify({ ...bounds, oldPosition: 120, followedBottom: true, retainedOpenDetails: true }));
+});
+
+test("추가 접근, 네트워크 규칙, 연결 앱 승인을 원래 Codex 요청의 범위로 응답한다", { timeout: 40_000 }, async (t) => {
+  const { root, project, after } = await makeWorkspace(t);
+  const { environment, protocol } = await setupCodexFixture(root, after);
+  const permissions = { fileSystem: { read: ["/tmp/synthetic/photo.txt"], write: ["/tmp/synthetic/report.json"] } };
+  const network = { host: "photos.example.invalid", protocol: "https" };
+  const amend = action => ({ applyNetworkPolicyAmendment: { network_policy_amendment: { host: network.host, action } } });
+  const scenarios = {};
+  for (const [name, scope, strictAutoReview] of [["이번", "turn", false], ["엄격", "turn", true], ["세션", "session", false], ["거절", "turn", false]]) {
+    scenarios[name] = { method: "item/permissions/requestApproval",
+      params: { permissions: { ...permissions, network: null }, reason: "합성 파일만 사용" },
+      response: { permissions: name === "거절" ? {} : permissions, scope, strictAutoReview } };
+  }
+  for (const action of ["allow", "deny"]) {
+    scenarios[action] = { method: "item/commandExecution/requestApproval", failedRule: action === "deny",
+      params: { networkApprovalContext: network, availableDecisions: ["acceptForSession", amend(action), "accept", "decline"] },
+      response: { decision: amend(action) } };
+  }
+  scenarios["도구"] = { method: "mcpServer/elicitation/request",
+    params: { mode: "form", serverName: "fixture", message: "합성 도구 호출", requestedSchema: { type: "object", properties: {} },
+      _meta: { codex_approval_kind: "mcp_tool_call", connector_name: "합성 앱", tool_title: "사진 설명 작성", persist: ["session"] } },
+    response: { action: "accept", content: null, _meta: { persist: "session" } } };
+  scenarios["도구거절"] = { ...scenarios["도구"],
+    response: { action: "cancel", content: null, _meta: { codex_approval_cancellation_reason: "user" } } };
+  await writeFile(join(root, "approval-scenarios.json"), JSON.stringify(scenarios));
+  const server = await startServer(project, environment, ["--codex-chat"]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(server.url);
+  const endpoint = await chatEndpoint(server, page);
+  const composer = page.getByRole("textbox", { name: "메시지" });
+  await page.getByRole("button", { name: "권한", exact: true }).waitFor();
+  const cases = [
+    ["이번", "허용"], ["엄격", "이번 요청 허용 및 엄격한 자동 검토"], ["세션", "이 세션 동안 허용"], ["거절", "거절"],
+    ["allow", "이 호스트의 이후 접속 허용"], ["deny", "이 호스트의 이후 접속 차단"], ["도구", "이 세션 동안 허용"],
+    ["도구거절", "거절"],
+  ];
+  for (const [name, choice] of cases) {
+    await composer.fill(`검증 승인 ${name}`);
+    await composer.press("Enter");
+    const card = page.locator(".chat-approval[data-pending='true']");
+    await card.waitFor();
+    assert.equal(await card.locator("details[open]").count(), 0);
+    assert.deepEqual(await card.locator(".chat-approval-actions button").allTextContents(), ["허용", "거절"]);
+    if (name === "이번") {
+      const reason = card.getByText("합성 파일만 사용", { exact: true });
+      assert.equal(await reason.isVisible(), true);
+      assert.equal(await card.locator("details").getByText("합성 파일만 사용", { exact: true }).count(), 0);
+      assert.equal(await card.getByText("/tmp/synthetic/photo.txt", { exact: true }).isVisible(), false);
+      await card.locator("summary").getByText("상세 보기", { exact: true }).click();
+      await card.getByText("/tmp/synthetic/photo.txt", { exact: true }).waitFor();
+      const response = await page.request.get(endpoint.base + "/api/chat", { headers: { Origin: endpoint.origin } });
+      const approval = (await response.json()).approvals[0];
+      const wrong = await page.request.post(endpoint.base + "/api/chat", { headers: { Origin: endpoint.origin },
+        data: { action: "answer", request: approval.id, choice: 99 } });
+      assert.equal(wrong.status(), 409);
+      assert.equal(await card.count(), 1);
+    }
+    if (choice !== "허용" && choice !== "거절") await card.getByText("다른 선택지", { exact: true }).click();
+    if (name === "allow" || name === "deny") {
+      const rule = card.locator("li details pre");
+      assert.equal(await rule.isVisible(), false);
+      await card.getByText("규칙 보기", { exact: true }).click();
+      await rule.waitFor();
+      assert.equal(await rule.textContent(), "HTTPS photos.example.invalid");
+    }
+    if (name === "도구") {
+      assert.equal(await card.getByText("합성 도구 호출", { exact: true }).isVisible(), true);
+      assert.equal(await card.getByRole("button", { name: "이후에도 이 도구 허용" }).count(), 0);
+    }
+    if (name === "거절") {
+      const headers = { Origin: endpoint.origin };
+      const request = await card.getAttribute("data-id");
+      const respond = () => page.request.post(endpoint.base + "/api/chat", { headers,
+        data: { action: "answer", request, choice: 3 } });
+      const results = await Promise.all([respond(), respond()]);
+      assert.deepEqual(results.map(response => response.status()).sort(), [200, 409]);
+    } else await card.getByRole("button", { name: choice, exact: true }).click();
+    await card.waitFor({ state: "hidden" });
+    await page.getByText("합성 승인 응답을 확인했습니다.", { exact: true }).last().waitFor();
+    if (name === "deny") await page.getByText("네트워크 규칙을 저장하지 못했습니다. Codex의 규칙 설정을 확인해 주세요.").waitFor();
+  }
+  assert.deepEqual((await protocol()).filter(event => event.method === "approval-scenario").map(event => event.result),
+    cases.map(([name]) => scenarios[name].response));
+});
+
+test("세 권한 모드는 Codex가 확인한 같은 대화의 다음 요청에 적용한다", { timeout: 35_000 }, async (t) => {
+  const { root, project, after } = await makeWorkspace(t);
+  const tasks = join(root, "tasks");
+  const folder = join(tasks, "photo");
+  await mkdir(folder, { recursive: true });
+  await writeFile(join(folder, "worldmap-task.json"), JSON.stringify({
+    schemaVersion: 1, id: "photo-permissions", title: "권한 검사 작업", workspaces: [],
+    initial: { entry: "start", steps: [{ id: "start", label: "시작" }] },
+    phases: [{ id: "check", title: "확인", file: "worldmap-plan-check.json", dependsOn: [] }],
+  }));
+  await writeFile(join(folder, "worldmap-plan-check.json"), JSON.stringify({ id: "check", summary: "권한 확인", changes: [] }));
+  await writeFile(join(root, "permission-fixture"), "");
+  const { environment, protocol } = await setupCodexFixture(root, after);
+  const server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(server.url);
+  const endpoint = await chatEndpoint(server, page);
+  const permission = page.getByRole("button", { name: "권한", exact: true });
+  const menu = page.getByRole("dialog", { name: "대화 권한" });
+  const workspace = menu.getByRole("radio", { name: "승인 요청", exact: true });
+  const automatic = menu.getByRole("radio", { name: "나 대신 승인" });
+  const full = menu.getByRole("radio", { name: "전체 권한" });
+  const apply = menu.getByRole("button", { name: "적용", exact: true });
+  const close = menu.getByRole("button", { name: "닫기" });
+  const restricted = join(root, "restrict-permission-modes");
+  await writeFile(restricted, "");
+  await permission.click();
+  await workspace.waitFor();
+  assert.equal(await workspace.isChecked(), true);
+  const applied = menu.getByRole("img", { name: "현재 권한" });
+  assert.equal(await workspace.locator("..").getByRole("img", { name: "현재 권한" }).isVisible(), true);
+  assert.equal(await applied.count(), 1);
+  assert.equal(await automatic.isDisabled(), true);
+  assert.equal(await full.isDisabled(), true);
+  await menu.getByText("다른 권한 프로필", { exact: true }).click();
+  assert.equal(await menu.getByRole("radio", { name: "읽기 전용" }).isEnabled(), true);
+  assert.equal(await menu.getByRole("radio", { name: "managed-blocked" }).isDisabled(), true);
+  const base = { headers: { Origin: endpoint.origin } };
+  const denied = await page.request.post(endpoint.base + "/api/chat", { ...base,
+    data: { action: "permission-mode", threadId: "thread-1", mode: "automatic" } });
+  assert.equal(denied.status(), 409);
+  assert.equal((await protocol()).filter(event => event.method === "thread/settings/update").length, 0);
+  await close.click();
+  await rm(restricted);
+  await permission.click();
+  await automatic.waitFor();
+  const held = join(root, "hold-permission-update");
+  await writeFile(held, "");
+  await automatic.check();
+  assert.equal(await automatic.locator("..").getByRole("img", { name: "현재 권한" }).count(), 0);
+  await apply.click();
+  try {
+    const deadline = performance.now() + 3_000;
+    while (!(await protocol()).some(event => event.method === "thread/settings/update")) {
+      assert.ok(performance.now() < deadline, "권한 변경 요청 수신");
+      await wait(10);
+    }
+    const premature = await page.request.post(endpoint.base + "/api/chat", { ...base,
+      data: { action: "send", text: "검증 현재 권한" } });
+    assert.equal(premature.status(), 409);
+    assert.equal((await protocol()).some(event => event.method === "turn/start"), false);
+  } finally {
+    await rm(held);
+  }
+  await menu.getByText("다음 요청부터 적용", { exact: true }).waitFor();
+  assert.equal(await automatic.isChecked(), true);
+  assert.equal(await automatic.locator("..").getByRole("img", { name: "현재 권한" }).isVisible(), true);
+  await close.click();
+  assert.equal(await page.getByText("다음 요청부터 적용", { exact: true }).isVisible(), false);
+  const composer = page.getByRole("textbox", { name: "메시지" });
+  await composer.fill("검증 현재 권한");
+  await composer.press("Enter");
+  await page.getByText("요청에 적용한 권한 :workspace on-request auto_review", { exact: true }).waitFor();
+  await showTasks(page);
+  await page.getByRole("button", { name: "권한 검사 작업", exact: true }).click();
+  await permission.click();
+  await workspace.waitFor();
+  assert.equal(await workspace.isChecked(), true);
+  await close.click();
+  await page.getByRole("button", { name: "전체 코드 지도", exact: true }).click();
+  await permission.click();
+  await automatic.waitFor();
+  assert.equal(await automatic.isChecked(), true);
+  assert.equal(await menu.getByText("다음 요청부터 적용").isVisible(), false);
+  await full.check();
+  await apply.click();
+  await full.locator("..").getByRole("img", { name: "현재 권한" }).waitFor();
+  await close.click();
+  await composer.fill("검증 현재 권한");
+  await composer.press("Enter");
+  await page.getByText("요청에 적용한 권한 :danger-full-access never auto_review", { exact: true }).waitFor();
+  await permission.click();
+  await full.waitFor();
+  await writeFile(join(root, "reject-permission-update"), "");
+  await workspace.check();
+  await apply.click();
+  await menu.getByText("대화 권한을 변경하지 못했습니다. 권한 메뉴를 다시 열어 주세요.").waitFor();
+  await close.click();
+  await page.reload();
+  await permission.click();
+  await full.waitFor();
+  assert.equal(await full.isChecked(), true);
+  assert.deepEqual((await protocol()).filter(event => event.method === "thread/settings/update")
+    .map(({ threadId, permissions, approvalPolicy, approvalsReviewer }) => [threadId, permissions, approvalPolicy, approvalsReviewer]),
+  [["thread-1", ":workspace", "on-request", "auto_review"], ["thread-1", ":danger-full-access", "never", undefined],
+    ["thread-1", ":workspace", "on-request", "user"]]);
 });
 
 async function chatEndpoint(server, page) {
@@ -820,10 +1020,11 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   assert.equal(await page.getByRole("button", { name: /이 대화에서 같은 범위/ }).count(), 0);
   const firstCard = page.locator(".chat-approval[data-pending='true']");
   assert.deepEqual(await firstCard.locator(".chat-approval-actions button").allTextContents(), ["허용", "거절"]);
+  assert.equal(await firstCard.locator(".chat-approval-reason").evaluate(reason => reason.scrollHeight > reason.clientHeight), true);
   await firstCard.getByText("변경 대상 파일 2개 / " + join(tasks, "photo"), { exact: true }).waitFor();
   const filePaths = firstCard.locator("pre").filter({ hasText: /photo\/worldmap-plan-check\.json/u });
   assert.equal(await filePaths.isVisible(), false);
-  await firstCard.getByText("실행 명령과 권한 범위 보기", { exact: true }).click();
+  await firstCard.locator("summary").getByText("상세 보기", { exact: true }).click();
   await filePaths.waitFor();
   assert.match(await filePaths.textContent(), /photo\/worldmap-task\.json/u);
   const chat = () => chatRequest(page);
@@ -880,8 +1081,13 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
     const { top, height } = element.getBoundingClientRect();
     return top + height / 2;
   }));
-  assert.equal(statusRows.length, 4);
-  assert.ok(Math.max(...statusRows) - Math.min(...statusRows) < 1);
+  assert.equal(statusRows.length, 5);
+  assert.ok(Math.max(...statusRows) - Math.min(...statusRows) < 1,
+    JSON.stringify(await page.locator(".chat-metadata").evaluate(row => ({
+      width: row.clientWidth, items: [...row.children].filter(item => !item.hidden).map(item => ({
+        id: item.id, width: item.getBoundingClientRect().width,
+      })),
+    }))));
   const activity = page.locator(".chat-detail summary").filter({ hasText: "사진 크기 검사 계획 확인" });
   await activity.waitFor();
   const detail = activity.locator("..");
@@ -956,18 +1162,22 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   await page.getByRole("heading", { name: "명령 실행 승인" }).waitFor();
   await page.locator("#chat-messages").getByText("명령 실행 승인 대기", { exact: true }).waitFor();
   const secondCard = page.locator(".chat-approval[data-pending='true']");
-  assert.deepEqual(await secondCard.locator(":scope > details > summary").allTextContents(), [
-    "실행 명령과 권한 범위 보기", "다른 선택지",
+  assert.deepEqual(await secondCard.locator(".chat-approval-disclosures > details > summary").allTextContents(), [
+    "상세 보기", "다른 선택지",
   ]);
-  assert.equal(await secondCard.locator(":scope > details[open]").count(), 0);
+  assert.equal(await secondCard.locator(".chat-approval-disclosures details[open]").count(), 0);
   assert.deepEqual(await secondCard.locator(":scope > :last-child button").allTextContents(), ["허용", "거절"]);
   const longCommand = secondCard.locator("pre").filter({ hasText: "합성 계획 JSON 항목" });
   assert.equal(await longCommand.isVisible(), false);
   assert.equal(await secondCard.getByRole("button", { name: "명령 허용 규칙 추가", exact: true }).isVisible(), false);
   await secondCard.getByText("다른 선택지", { exact: true }).click();
   await secondCard.getByRole("button", { name: "이 대화에서 같은 범위 허용", exact: true }).waitFor();
-  await secondCard.getByText("node 합성 경로 보정", { exact: true }).waitFor();
-  await secondCard.getByText("실행 명령과 권한 범위 보기", { exact: true }).click();
+  const rawRule = secondCard.locator("li details pre");
+  assert.equal(await rawRule.isVisible(), false);
+  await secondCard.getByText("규칙 보기", { exact: true }).click();
+  await rawRule.waitFor();
+  assert.deepEqual(JSON.parse(await rawRule.textContent()), ["node", "합성 경로 보정"]);
+  await secondCard.locator("summary").getByText("상세 보기", { exact: true }).click();
   assert.ok(await longCommand.evaluate(command => command.scrollHeight > command.clientHeight));
   const secondApproval = (await chat()).approvals[0].id;
   assert.notEqual(secondApproval, firstApproval);
