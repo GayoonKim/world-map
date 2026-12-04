@@ -1172,7 +1172,9 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
       const notices = [];
       const observer = new MutationObserver(() => {
         const text = element.textContent;
-        if (text && text !== notices.at(-1) && element.getClientRects().length) notices.push(text);
+        if (!text || text === notices.at(-1)) return;
+        const { width, height } = element.getBoundingClientRect();
+        if (width > 0 && height > 0 && getComputedStyle(element).visibility === "visible") notices.push(text);
       });
       observer.observe(element, { childList: true, characterData: true, subtree: true });
       return { notices, observer };
