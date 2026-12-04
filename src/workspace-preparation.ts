@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { RequestError } from "./local-http.js";
 import type { WorkspacePreparationView } from "./plan.js";
@@ -42,8 +42,7 @@ export function workspacePreparation(
   const running = new Map<string, Promise<void>>();
   const statePath = (plan: PreparationPlan) => join(directory, plan.planVersion + ".json");
 
-  async function state(plan: PreparationPlan, value?: PreparationRecord): Promise<PreparationRecord | undefined> {
-    const path = statePath(plan);
+  async function state(path: string, value?: PreparationRecord, preserveCurrent = false): Promise<PreparationRecord | undefined> {
     if (!value && !await missing(directory)) return;
     if (value) await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
       if (error.code !== "EEXIST") throw error;
@@ -58,7 +57,11 @@ export function workspacePreparation(
     const temporary = join(directory, randomUUID() + ".tmp");
     try {
       await writeFile(temporary, JSON.stringify(value) + "\n", { mode: 0o600, flag: "wx" });
-      await rename(temporary, path);
+      if (preserveCurrent) {
+        await link(temporary, path).catch((error: NodeJS.ErrnoException) => {
+          if (error.code !== "EEXIST") throw error;
+        });
+      } else await rename(temporary, path);
     } finally {
       await rm(temporary, { force: true });
     }
@@ -154,13 +157,19 @@ export function workspacePreparation(
     }));
     const result = (status: Status, error?: string) => ({ planVersion: plan.planVersion, workspaces, status, error });
     if (running.has(plan.folder)) return result("preparing");
-    const record = await state(plan);
+    const path = statePath(plan);
+    const current = await state(path);
+    const legacy = !current && plan.legacyPlanVersion && plan.legacyPlanVersion !== plan.planVersion
+      ? await state(join(directory, plan.legacyPlanVersion + ".json")) : undefined;
+    const record = current ?? legacy;
     if (!record) return result("review");
     try {
       const candidates = await resolve(plan);
       for (const target of candidates) if (!await started(target) || !await owns(target)) {
         return result("failed", record.error ?? "준비가 끝나지 않은 작업 공간이 있습니다. 작업을 다시 이어 주세요.");
       }
+      if (legacy) await state(path, { status: "ready" }, true);
+      if (running.has(plan.folder)) return result("preparing");
       return result("ready");
     } catch {
       return result("failed", record.error ?? "작업 공간의 위치와 Git 등록을 확인한 뒤 다시 시도해 주세요.");
@@ -169,13 +178,14 @@ export function workspacePreparation(
 
   async function approve(plan: PreparationPlan, getPlan: () => Promise<PreparationPlan>) {
     if (running.has(plan.folder)) return view(plan);
+    const path = statePath(plan);
     const currentPlan = async () => {
       if ((await getPlan()).planVersion !== plan.planVersion) {
         throw new Error("검토한 뒤 계획이 바뀌었습니다. 최신 계획을 확인하고 다시 승인해 주세요.");
       }
     };
     const preparation = async () => {
-      await state(plan, { status: "preparing" });
+      await state(path, { status: "preparing" });
       await currentPlan();
       const candidates = await resolve(plan);
       // 모든 기준과 경로를 확인한 뒤 저장소에 첫 변경을 만든다.
@@ -211,11 +221,11 @@ export function workspacePreparation(
         }
       }
       await currentPlan();
-      await state(plan, { status: "ready" });
+      await state(path, { status: "ready" });
     };
     const job = preparation().catch(async error => {
       const detail = error instanceof Error && !("code" in error) ? error.message : "작업 공간 준비 기록과 경로의 쓰기 권한을 확인해 주세요.";
-      await state(plan, { status: "failed", error: detail });
+      await state(path, { status: "failed", error: detail });
     }).catch(() => { console.error("작업 공간 준비 상태를 저장할 수 없습니다."); }).finally(() => {
       running.delete(plan.folder);
       changed(plan.id);

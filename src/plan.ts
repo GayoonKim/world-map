@@ -17,7 +17,8 @@ export type PlanEffectReference = { entity: "step" | "link"; id: string };
 type Effect = (PlanEffectReference & { operation: "add" | "remove" }) |
   { operation: "modify"; entity: "step"; id: string; label?: string; detailFlow?: string; removeDetailFlow?: true } |
   { operation: "modify"; entity: "link"; id: string; condition: string | undefined };
-type Change = { id: string; reason: string; effects: Effect[] };
+type PullRequestReference = { repository: string; number: number };
+type Change = { id: string; reason: string; effects: Effect[]; pullRequests?: PullRequestReference[] };
 type PhaseRef = { id: string; title: string; file: string; dependsOn: string[] };
 type Definitions = { steps: Step[]; links: Link[]; targets: Target[]; detailFlows?: DetailFlow[] };
 
@@ -53,6 +54,13 @@ export interface PlanPreview {
   removed: (PlanEffectReference & { label: string })[];
 }
 
+export interface TaskSummary {
+  changes: string[];
+  locations: { name: string; file: string }[];
+}
+
+export type CompletedTask = Pick<TaskItem, "key" | "title" | "summary">;
+
 export interface TaskItem {
   key: string;
   id?: string;
@@ -61,6 +69,7 @@ export interface TaskItem {
   repositoryIds?: string[];
   canCompareCurrent: boolean;
   hasImplementation?: boolean;
+  summary?: TaskSummary;
   error?: string;
 }
 
@@ -247,7 +256,16 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
   if (data.id !== id) throw new Error(`세부 계획 ID가 공통 계획의 ${id}와 일치해야 합니다.`);
   const changes = list(data.changes, "변경", (value, at) => {
     const item = object(value, at);
+    const pullRequests = item.pullRequests === undefined ? undefined : list(item.pullRequests, `${at}.pullRequests`, (value, at) => {
+      const reference = object(value, at);
+      const repository = text(reference.repository, `${at}.repository`);
+      if (!/^[a-z\d-]+\/(?!\.{1,2}$)[a-z\d_.-]+$/i.test(repository)) {
+        throw new Error(`${at}.repository에 owner/repo 형식의 GitHub 저장소명을 지정해 주세요.`);
+      }
+      return { repository, number: count(reference.number, `${at}.number`, 1) };
+    });
     return { id: text(item.id, `${at}.id`), reason: text(item.reason, `${at}.reason`),
+      ...(pullRequests === undefined ? {} : { pullRequests }),
       effects: list<Effect>(item.effects, `${at}.effects`, (value, at) => {
         const effect = object(value, at);
         if (effect.entity !== "step" && effect.entity !== "link") throw new Error(`${at}.entity를 지원하지 않습니다.`);

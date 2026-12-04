@@ -1,6 +1,6 @@
 import type { ChatView, ModelChoice } from "./chat.js";
 import type { PermissionMode, PermissionProfiles } from "./chat-permissions.js";
-import type { TaskItem } from "./plan.js";
+import type { CompletedTask, TaskItem } from "./plan.js";
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const empty: ChatView = { messages: [], approvals: [], running: false };
@@ -225,6 +225,7 @@ export function showChat(
   const permissionNext = get("chat-permission-next");
   const permissionApply = get<HTMLButtonElement>("chat-permission-apply");
   const drafts = new Map<string, string>();
+  const completions = new Map<string, { task: CompletedTask; id: string; sending: boolean }>();
   const messageState = new WeakMap<Element, string>();
   let selected: TaskItem | undefined;
   let scope = "";
@@ -455,14 +456,41 @@ export function showChat(
     }
   }
 
+  async function checkCompletion(request: string): Promise<void> {
+    const entry = completions.get(request);
+    if (!entry || entry.sending) return;
+    const path = `${base}/api/chat?completion=${request}`;
+    try {
+      const response = await fetchChat(path);
+      if (response.status === 404) {
+        completions.delete(request);
+        return;
+      }
+      if (!response.ok || (await response.json()).status !== "completed" || completions.get(request) !== entry) return;
+      completions.delete(request);
+      graphEvents.dispatchEvent(new CustomEvent<CompletedTask>("task-completed", { detail: entry.task }));
+      void fetchChat(path, { method: "POST" }).catch(() => {});
+    } catch {}
+  }
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const text = input.value;
     const origin = scope;
-    if (!text.trim() || state.running || !chatConnected()) return;
-    void post({ action: "send", text }, () => {
+    if (!text.trim() || state.running || posting || !chatConnected() || (selected && (!selected.id || selected.error))) return;
+    const completion = selected?.id ? crypto.randomUUID() : undefined;
+    if (completion && selected?.id) {
+      const { id, key, title, summary } = selected;
+      completions.set(completion, { task: { key, title, summary }, id, sending: true });
+    }
+    void post({ action: "send", text, completion }, () => {
       if (origin === scope && input.value === text) input.value = "";
       else if (drafts.get(origin) === text) drafts.delete(origin);
+    }).then(() => {
+      if (!completion) return;
+      const entry = completions.get(completion);
+      if (entry) entry.sending = false;
+      void checkCompletion(completion);
     });
   });
   input.addEventListener("keydown", event => {
@@ -607,10 +635,14 @@ export function showChat(
       streamAttempt = 0;
       if (wasDisconnected) resetRecovery();
       void refresh(wasDisconnected && selected && !state.mainThread ? "open" : "history");
+      for (const request of completions.keys()) void checkCompletion(request);
     });
     events.addEventListener("chat", (event) => {
       const data = JSON.parse((event as MessageEvent<string>).data);
       if (data.all || data.taskId === (selected?.id ?? null)) void refresh();
+      if (data.completion) {
+        for (const [request, entry] of completions) if (entry.id === data.taskId) void checkCompletion(request);
+      }
     });
     events.addEventListener("error", () => {
       if (streamAttempt > retryLimit) return;

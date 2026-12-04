@@ -203,7 +203,7 @@ function emit(state: RepositoryState): void {
 const chatEnabled = process.argv.slice(2).includes("--codex-chat");
 const independentChat = chatEnabled && independentCodexSupported;
 const chats = chatEnabled && !independentChat
-  ? new ChatService(project, (target, all) => emitEvent("chat", { taskId: target?.id ?? null, all })) : undefined;
+  ? new ChatService(project, (target, all, completion) => emitEvent("chat", { taskId: target?.id ?? null, all, completion })) : undefined;
 let tasks: TaskCatalog | undefined;
 let tasksError: string | undefined;
 let currentFlow: Awaited<ReturnType<typeof openCurrentFlow>> | undefined;

@@ -1,10 +1,23 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
-import type { ChatService } from "./chat.js";
+import { validCompletionRequest, type ChatService } from "./chat.js";
 import { json, readJsonInput, RequestError } from "./local-http.js";
 import type { TaskCatalog } from "./tasks.js";
 
 export async function handleChatRequest(chats: ChatService, taskTarget: TaskCatalog["chatTarget"] | undefined,
   url: URL, request: IncomingMessage, response: ServerResponse) {
+  const completion = url.searchParams.get("completion");
+  if (completion !== null) {
+    if (!validCompletionRequest(completion)) throw new RequestError(400, "완료 요청을 확인해 주세요.");
+    if (request.method === "POST") {
+      chats.forgetCompletion(completion);
+      json(response, 200, {});
+      return;
+    }
+    const status = chats.completionStatus(completion);
+    if (!status) throw new RequestError(404, "완료 요청을 찾을 수 없습니다.");
+    json(response, 200, { status });
+    return;
+  }
   const key = url.searchParams.get("task");
   const id = url.searchParams.get("id");
   const target = key && id ? taskTarget?.(key, id) : undefined;
@@ -35,7 +48,10 @@ export async function handleChatRequest(chats: ChatService, taskTarget: TaskCata
       } else if (input.action === "permission-mode" && typeof input.threadId === "string" && typeof input.mode === "string") {
         await chats.selectPermissions(target, input.threadId, { mode: input.mode });
       } else if (input.action === "send" && typeof input.text === "string" && input.text.trim()) {
-        await chats.send(target, input.text.trim());
+        if (input.completion !== undefined && (!target || !validCompletionRequest(input.completion))) {
+          throw new RequestError(400, "작업과 완료 요청을 확인해 주세요.");
+        }
+        await chats.send(target, input.text.trim(), input.completion);
       } else if (input.action === "answer" && typeof input.request === "string" &&
           typeof input.choice === "number" && Number.isSafeInteger(input.choice)) {
         chats.answer(target, input.request, input.choice);
