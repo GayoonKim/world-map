@@ -2729,6 +2729,114 @@ test("TypeScript 호출 지도에서 검색과 원문을 열고 저장과 삭제
   t.diagnostic("별칭과 동명 선언, 이름 가림, 기본 매개변수, 타입 전용 import 및 export, 제외 및 저장소 밖 파일, Swift 변경 보존, 갱신과 삭제를 확인");
 });
 
+test("TypeScript 객체 메서드의 호출 대상을 찾아 검색과 저장을 같은 탭에서 반영한다", { timeout: 40_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "method-map");
+  await mkdir(repository);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  const factory = [
+    "interface Completion { start(): number; resume(): number; }",
+    "export function remoteCompletion(): Completion {",
+    "  return {",
+    "    start() { return 10; },",
+    "    resume() { return 20; },",
+    "  };",
+    "}",
+    "",
+  ].join("\n");
+  const caller = [
+    'import { remoteCompletion } from "./remote-completion.js";',
+    'import type { remoteCompletion as typeOnly } from "./remote-completion.js";',
+    'import { remoteCompletion as escaped } from "../worldmap/remote-completion";',
+    'const completion = remoteCompletion();',
+    'const decoy: { start(): number } = { start() { return 999; } };',
+    'const fromType = typeOnly();',
+    'const fromOutside = escaped();',
+    'const asserted = {} as typeof completion;',
+    'const changed = remoteCompletion();',
+    'const alias = changed;',
+    'alias.start = () => 40;',
+    'function* generatorFactory() { return { next() { return 41; } }; }',
+    'async function asyncFactory() { return { catch() { return 42; } }; }',
+    'const iterator = generatorFactory();',
+    'const promise = asyncFactory();',
+    'export function route() { return completion.start(); }',
+    'export function unrelated() { return decoy.start(); }',
+    'export function unsupported(key: "start") { fromType.start(); fromOutside.start(); asserted.start(); completion[key](); changed.start(); iterator.next(); promise.catch(); }',
+    '',
+  ].join("\n");
+  await writeFile(join(repository, "remote-completion.ts"), factory);
+  await writeFile(join(repository, "server.ts"), caller);
+
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(8_000);
+  let navigations = 0;
+  const errors = [];
+  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(server.url);
+  const map = page.locator("#world-map");
+  await map.getByRole("button", { name: "remote-completion.ts", exact: true }).waitFor();
+
+  async function graph() {
+    const response = await page.request.get("/api/group");
+    assert.ok(response.ok());
+    return (await response.json()).repositories[0].graph;
+  }
+  const initial = await graph();
+  function findNode({ nodes }, label, path) {
+    const node = nodes.find(node => node.label === label && node.path === path && node.kind === "function");
+    assert.ok(node, "노드를 찾을 수 없습니다. " + path + " " + label);
+    return node;
+  }
+  const callerNode = findNode(initial, "route", "server.ts");
+  const start = findNode(initial, "remoteCompletion.start", "remote-completion.ts");
+  const resume = findNode(initial, "remoteCompletion.resume", "remote-completion.ts");
+  const decoy = findNode(initial, "decoy.start", "server.ts");
+  const unrelated = findNode(initial, "unrelated", "server.ts");
+  const unsupported = findNode(initial, "unsupported", "server.ts");
+  const calls = (graph, node) => graph.relations.filter(edge => edge.kind === "calls" && edge.from === node.id);
+  const routeLine = caller.split("\n").findIndex(line => line.includes("function route")) + 1;
+  assert.deepEqual(calls(initial, callerNode).map(edge => [edge.to, edge.path, edge.line]), [[start.id, "server.ts", routeLine]]);
+  assert.deepEqual(calls(initial, unrelated).map(edge => edge.to), [decoy.id]);
+  assert.deepEqual(calls(initial, unsupported), []);
+
+  await page.locator("[data-search-repository]").filter({ hasText: "method-map" }).click();
+  const search = page.getByRole("searchbox", { name: "기능 검색" });
+  const results = page.getByRole("list", { name: "기능 검색 결과" });
+  async function openMethod(label) {
+    await search.fill(label);
+    await search.press("Enter");
+    await results.getByRole("button").filter({ hasText: label }).click();
+    await map.getByRole("button", { name: label, exact: true, pressed: true }).waitFor();
+  }
+  await openMethod("remoteCompletion.start");
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const code = dialog.locator("#node-source-code");
+  await code.getByText("start() { return 10; }", { exact: true }).waitFor();
+
+  await atomicSave(join(repository, "server.ts"), caller.replace("return completion.start()", "return completion.resume()"));
+  const deadline = performance.now() + 8_000;
+  let changed = await graph();
+  while (calls(changed, callerNode)[0]?.to !== resume.id && performance.now() < deadline) {
+    await wait(60);
+    changed = await graph();
+  }
+  assert.deepEqual(calls(changed, callerNode).map(edge => edge.to), [resume.id]);
+  assert.deepEqual(calls(changed, unrelated).map(edge => edge.to), [decoy.id]);
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  await openMethod("remoteCompletion.resume");
+  await code.getByText("resume() { return 20; }", { exact: true }).waitFor();
+  assert.equal(navigations, 1);
+  assert.deepEqual(errors, []);
+  t.diagnostic("팩터리 반환 객체와 동명 메서드를 구별하고 타입 전용, 범위 밖, 타입 단언, 속성 덮어쓰기, 동적 키, 비동기 및 제너레이터 래퍼를 연결에서 제외하고 명시한 인터페이스의 실제 구현에 연결");
+});
+
 test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 때 같은 탭을 함께 갱신한다", { timeout: 55_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const web = join(root, "사진 웹");
