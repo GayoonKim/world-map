@@ -8,7 +8,7 @@ World Map 코드의 라이선스는 [Apache-2.0](LICENSE)입니다. 아래 구�
 
 | 구성요소 | 버전 | 라이선스 | 원본 고지 |
 | --- | --- | --- | --- |
-| `@ladybugdb/core` | 0.23.1 | MIT | [`LICENSE`](https://github.com/LadybugDB/ladybug/blob/v0.23.1/LICENSE) |
+| `@ladybugdb/core-<플랫폼>-<아키텍처>` | 0.23.1 | MIT | [`LICENSE`](https://github.com/LadybugDB/ladybug/blob/v0.23.1/LICENSE) |
 | `chokidar` | 4.0.3 | MIT | `LICENSE` |
 | `ignore` | 7.0.5 | MIT | `LICENSE-MIT` |
 | `koffi` | 3.3.8 | MIT | `LICENSE.txt` |
@@ -18,9 +18,7 @@ World Map 코드의 라이선스는 [Apache-2.0](LICENSE)입니다. 아래 구�
 | `web-tree-sitter` | 0.25.10 | MIT | `LICENSE` |
 | `ws` | 8.23.1 | MIT | `LICENSE` |
 
-LadybugDB가 의존하는 `apache-arrow` 21.2.0은 Apache-2.0이며 배포 패키지에 `LICENSE.txt`와 `NOTICE.txt`가 있습니다. Apache Arrow가 사용하는 `flatbuffers`에도 Apache-2.0 라이선스가 적용됩니다. [Apache Arrow JS 21.2.0 배포본](https://github.com/apache/arrow-js/releases/tag/v21.2.0)
-
-전이 의존성에는 `tar`와 `minipass` 등 BlueOak-1.0.0 구성요소도 있습니다. 이를 재배포할 경우 라이선스 원문이나 아래 공식 링크를 함께 제공하세요. 그 밖의 전이 및 플랫폼별 선택 의존성은 소스 저장소의 `package-lock.json`에 기록되어 있고, 각 고지 원문은 해당 패키지의 배포본에서 확인할 수 있습니다. [Blue Oak Model License 1.0.0](https://blueoakcouncil.org/license/1.0.0)
+전이 및 플랫폼별 선택 의존성은 소스 저장소의 `package-lock.json`에 기록되어 있고, 각 고지 원문은 해당 패키지의 배포본에서 확인할 수 있습니다.
 
 ## npm 포장과 설치 시 받는 바이너리
 
@@ -28,7 +26,7 @@ World Map의 npm 압축 파일에는 빌드한 JavaScript, 웹 화면, 실행 �
 
 | 설치된 파일 | 배포 출처와 라이선스 |
 | --- | --- |
-| `lbugjs.node` | `@ladybugdb/core-darwin-arm64` 0.23.1의 MIT 배포본입니다. World Map은 이미 준비된 `@ladybugdb/core` 모듈이 있으면 사용하고, 새 설치에서는 플랫폼용 패키지의 바이너리를 직접 읽습니다. 두 패키지에 `LICENSE`가 있습니다. [LadybugDB 라이선스](https://github.com/LadybugDB/ladybug/blob/v0.23.1/LICENSE) |
+| `lbugjs.node` | `@ladybugdb/core-darwin-arm64` 0.23.1의 MIT 배포본입니다. World Map은 Node.js의 운영체제와 아키텍처에 맞는 공식 패키지에서 바이너리를 직접 읽습니다. 각 패키지에 `LICENSE`가 있습니다. [LadybugDB 라이선스](https://github.com/LadybugDB/ladybug/blob/v0.23.1/LICENSE) |
 | `koffi.node` | `@koromix/koffi-darwin-arm64` 3.3.8의 사전 빌드입니다. 함께 설치되는 `koffi` 3.3.8이 MIT 원문 `LICENSE.txt`를 제공합니다. [Koffi 라이선스](https://github.com/Koromix/koffi#license) |
 | `tree-sitter.node`와 `tree-sitter-swift.node` | `tree-sitter` 0.22.4와 `tree-sitter-swift` 0.7.1의 MIT 사전 빌드입니다. 패키지의 `LICENSE`와 `tree-sitter`에 포함된 `vendor/tree-sitter/lib/src/unicode/LICENSE`에서 원래 고지를 확인할 수 있습니다. [Tree-sitter Node 릴리스](https://github.com/tree-sitter/node-tree-sitter/releases/tag/v0.22.4), [Swift 문법 라이선스 원문](licenses/tree-sitter-swift-0.7.1.txt) |
 | `tree-sitter.wasm` | `web-tree-sitter` 0.25.10에 포함된 WASM입니다. 이 패키지에 MIT `LICENSE`가 있습니다. [Tree-sitter 라이선스](https://github.com/tree-sitter/tree-sitter/blob/v0.25.10/LICENSE) |

@@ -29,7 +29,6 @@
     "test": "npm run build && node --test test/check-staged.test.mjs test/first-graph.test.mjs test/npm-pack.test.mjs"
   },
   "dependencies": {
-    "@ladybugdb/core": "0.23.1",
     "chokidar": "4.0.3",
     "ignore": "7.0.5",
     "koffi": "3.3.8",
@@ -38,6 +37,13 @@
     "typescript": "5.9.3",
     "web-tree-sitter": "0.25.10",
     "ws": "8.23.1"
+  },
+  "optionalDependencies": {
+    "@ladybugdb/core-darwin-arm64": "0.23.1",
+    "@ladybugdb/core-darwin-x64": "0.23.1",
+    "@ladybugdb/core-linux-arm64": "0.23.1",
+    "@ladybugdb/core-linux-x64": "0.23.1",
+    "@ladybugdb/core-win32-x64": "0.23.1"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",

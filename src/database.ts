@@ -1,8 +1,5 @@
-import { existsSync } from "node:fs";
 import { stat } from "node:fs/promises";
 import { createRequire } from "node:module";
-import { dirname, join } from "node:path";
-import type { Connection, LbugValue, QueryResult } from "@ladybugdb/core";
 import type { CodeNode, CodeRelation, FlowDiagram, Graph, ProjectFlowLocation } from "./graph.js";
 import type { HttpFileFacts } from "./http.js";
 import { indexCode, rankCode, type SearchPosting } from "./search.js";
@@ -10,20 +7,32 @@ import type { SwiftFileFacts, SwiftSnapshot } from "./swift.js";
 import { isHttpSource, isSwiftSource } from "./sources.js";
 
 const requireFromWorldMap = createRequire(import.meta.url);
-const coreEntry = requireFromWorldMap.resolve("@ladybugdb/core");
-const requireFromCore = createRequire(coreEntry);
 
-function loadLadybug(): typeof import("@ladybugdb/core") {
-  if (existsSync(join(dirname(coreEntry), "lbugjs.node"))) return requireFromWorldMap(coreEntry);
+type QueryParameters = Record<string, string | number | number[]>;
+type QueryResult = { getAll(): Promise<Record<string, unknown>[]>; close(): void };
+type PreparedStatement = { isSuccess(): boolean };
+type DatabaseHandle = { close(): Promise<void> };
+type Connection = {
+  query(statement: string): Promise<QueryResult | QueryResult[]>;
+  prepare(statement: string): Promise<PreparedStatement>;
+  execute(statement: PreparedStatement, parameters: QueryParameters): Promise<QueryResult | QueryResult[]>;
+};
+type LadybugModule = {
+  Database: new (path: string, bufferPoolSize?: number, enableCompression?: boolean, readOnly?: boolean) => DatabaseHandle;
+  Connection: new (database: DatabaseHandle) => Connection;
+};
+
+function loadLadybug(): LadybugModule {
+  const platform = `${process.platform}-${process.arch}`;
 
   let prebuilt: string;
   try {
-    prebuilt = requireFromCore.resolve(`@ladybugdb/core-${process.platform}-${process.arch}`);
+    prebuilt = requireFromWorldMap.resolve(`@ladybugdb/core-${platform}`);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "MODULE_NOT_FOUND") throw error;
-    return requireFromWorldMap(coreEntry);
+    throw new Error(`${platform}용 LadybugDB 공식 바이너리를 찾을 수 없습니다. 지원 환경을 확인하고 npm 선택 의존성을 포함해 다시 설치해 주세요.`, { cause: error });
   }
-  return requireFromCore(prebuilt);
+  return requireFromWorldMap(prebuilt) as LadybugModule;
 }
 
 const { Connection: DatabaseConnection, Database } = loadLadybug();
@@ -108,7 +117,7 @@ export async function writeGraph(
   const db = new Database(path);
   const connection = new DatabaseConnection(db);
   const statements = new Map<string, Awaited<ReturnType<Connection["prepare"]>>>();
-  async function execute(query: string, fields: Record<string, LbugValue>): Promise<void> {
+  async function execute(query: string, fields: QueryParameters): Promise<void> {
     let prepared = statements.get(query);
     if (!prepared) {
       prepared = await connection.prepare(query);
