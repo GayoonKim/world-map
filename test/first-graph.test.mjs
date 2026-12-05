@@ -2610,6 +2610,125 @@ test("정적 HTTP 대응은 지원 구문과 저장소 경계를 확인하고 �
   ]), [{ from: "web", to: "api", method: "POST", path: "/photos", ambiguous: false }]);
 });
 
+test("TypeScript 호출 지도에서 검색과 원문을 열고 저장과 삭제를 같은 탭에서 반영한다", { timeout: 40_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "checkout");
+  await mkdir(repository);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  const caller = [
+    'import { validateOrder as validate, validationTypeOnly } from "./validate.js";',
+    'import type { validateOrder as typeOnly } from "./validate.js";',
+    'import { outside } from "../outside";',
+    'import { validateOrder as escaped } from "../worldmap/validate";',
+    'import { ignored } from "./ignored";',
+    'export function checkout() { sanity(); return validate(); }',
+    'function sanity() { return true; }',
+    'export function defaults(order = validate()) { return order; }',
+    'export function typed(value: { [validate()]: number }) { return value; }',
+    'export function blocked(validate: () => number) { validate(); typeOnly(); validationTypeOnly(); outside(); ignored(); escaped(); }',
+    '',
+  ].join("\n");
+  const target = [
+    "export function validateOrder() { return 10; }",
+    "export type { validateOrder as validationTypeOnly };",
+    "",
+  ].join("\n");
+  const files = [
+    ["checkout.ts", caller],
+    ["validate.ts", target],
+    ["decoy.ts", target.replace("10", "999")],
+    ["ignored.ts", "export function ignored() { return -1; }\n"],
+    [".worldmapignore", "/ignored.ts\n"],
+    ["Local.swift", "enum Local { static func local() -> Int { return 1 } }\n"],
+  ];
+  await Promise.all(files.map(([path, source]) => writeFile(join(repository, path), source)));
+  await writeFile(join(root, "outside.ts"), "export function outside() { return -2; }\n");
+
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(8_000);
+  let navigations = 0;
+  const errors = [];
+  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(server.url);
+  const map = page.locator("#world-map");
+  await map.getByRole("button", { name: "validate.ts", exact: true }).waitFor();
+
+  async function entry() {
+    const response = await page.request.get("/api/group");
+    assert.ok(response.ok());
+    return (await response.json()).repositories[0];
+  }
+  const initial = await entry();
+  const node = (path, label) => {
+    const found = initial.graph.nodes.find(item => item.path === path && item.label === label && item.kind === "function");
+    assert.ok(found, `함수 노드를 찾을 수 없습니다. ${path} ${label}`);
+    return found;
+  };
+  const callerNode = node("checkout.ts", "checkout");
+  const targetNode = node("validate.ts", "validateOrder");
+  const helperNode = node("checkout.ts", "sanity");
+  const defaultsNode = node("checkout.ts", "defaults");
+  node("decoy.ts", "validateOrder");
+  assert.equal(initial.graph.nodes.filter(item => item.path === "checkout.ts" && item.kind === "file").length, 1);
+  assert.ok(initial.graph.nodes.every(item => item.path !== "ignored.ts" && !item.path.includes("outside")));
+  const tsCalls = graph => graph.relations.filter(relation => relation.kind === "calls" && relation.path === "checkout.ts");
+  assert.deepEqual(tsCalls(initial.graph).map(edge => [edge.from, edge.to, edge.line]).sort(), [
+    [callerNode.id, targetNode.id, 6],
+    [callerNode.id, helperNode.id, 6],
+    [defaultsNode.id, targetNode.id, 8],
+  ].sort());
+
+  await page.locator("[data-search-repository]").filter({ hasText: "checkout" }).click();
+  const search = page.getByRole("searchbox", { name: "기능 검색" });
+  const results = page.getByRole("list", { name: "기능 검색 결과" });
+  const choice = results.getByRole("button").filter({ hasText: "validate.ts:1" });
+  await search.fill("validateOrder");
+  await search.press("Enter");
+  await choice.click();
+  await map.getByRole("button", { name: "validateOrder", exact: true, pressed: true }).waitFor();
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const code = dialog.locator("#node-source-code");
+  await code.getByText("export function validateOrder() { return 10; }", { exact: true }).waitFor();
+
+  await atomicSave(join(repository, "Local.swift"), "enum Local { static func newerLocal() -> Int { return 2 } }\n");
+  const hasUpdatedSwift = ({ graph }) => graph.nodes.some(node => node.path === "Local.swift" && node.label === "newerLocal()");
+  let mixed = await entry();
+  const deadline = performance.now() + 8_000;
+  while (!hasUpdatedSwift(mixed) && performance.now() < deadline) {
+    await wait(60);
+    mixed = await entry();
+  }
+  assert.ok(hasUpdatedSwift(mixed), JSON.stringify(mixed.repository));
+  assert.deepEqual(tsCalls(mixed.graph), tsCalls(initial.graph));
+  assert.equal(mixed.graph.unresolvedCalls, initial.graph.unresolvedCalls);
+
+  await atomicSave(join(repository, "validate.ts"), target.replace("10", "20"));
+  await code.getByText("export function validateOrder() { return 20; }", { exact: true }).waitFor();
+  const changed = await entry();
+  assert.notEqual(changed.publication, initial.publication);
+  assert.deepEqual(tsCalls(changed.graph), tsCalls(initial.graph));
+  const oldSource = new URLSearchParams({ repository: initial.repository.id, publication: initial.publication, node: targetNode.id });
+  assert.equal((await page.request.get(`/api/node-source?${oldSource}`)).status(), 409);
+
+  await rm(join(repository, "validate.ts"));
+  await dialog.waitFor({ state: "hidden" });
+  await map.getByRole("button", { name: "validate.ts", exact: true }).waitFor({ state: "detached" });
+  const deleted = await entry();
+  assert.deepEqual(tsCalls(deleted.graph).map(edge => edge.to), [helperNode.id]);
+  await search.press("Enter");
+  await results.getByRole("button").filter({ hasText: "decoy.ts:1" }).waitFor();
+  assert.equal(await choice.count(), 0);
+  assert.equal(navigations, 1);
+  assert.deepEqual(errors, []);
+  t.diagnostic("별칭과 동명 선언, 이름 가림, 기본 매개변수, 타입 전용 import 및 export, 제외 및 저장소 밖 파일, Swift 변경 보존, 갱신과 삭제를 확인");
+});
+
 test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 때 같은 탭을 함께 갱신한다", { timeout: 55_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const web = join(root, "사진 웹");
