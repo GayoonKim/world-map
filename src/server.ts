@@ -8,7 +8,7 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { watch } from "chokidar";
-import { ChatService } from "./chat.js";
+import { ChatService, validCompletionRequest } from "./chat.js";
 import { handleChatRequest } from "./chat-http.js";
 import { connectChatServer, independentCodexSupported } from "./codex-transport.js";
 import { json, readJsonInput, RequestError } from "./local-http.js";
@@ -23,6 +23,8 @@ import { isAnalyzedSource, isProtected } from "./sources.js";
 import { openTaskCatalog } from "./tasks.js";
 import type { TaskCatalog } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
+import { remoteCompletion } from "./remote-completion.js";
+import { cleanBranch, git, githubRepository, includesCommit, syncRemote, validBranch, validRepository, type RemoteBranch } from "./remote-sync.js";
 
 const project = await realpath(process.cwd());
 const registerCurrentRepository = process.argv.slice(2).includes("--register-current-repository");
@@ -58,6 +60,7 @@ const staticFiles = new Map([
 ] as const);
 
 interface PublishedDatabase {
+  commit?: string;
   publication: string;
   flowBasis: string;
   path: string;
@@ -72,6 +75,8 @@ interface ChangeBatch {
 }
 
 interface Entry {
+  remote?: RemoteBranch;
+  syncing?: Promise<{ tip: string; publication: string }>;
   state: RepositoryState;
   watcher?: { close(): Promise<void> };
   watcherClosing?: Promise<void>;
@@ -113,7 +118,12 @@ async function loadRegistration(): Promise<void> {
       for (const item of list) {
         if (typeof item?.id !== "string" || !item.id || typeof item.path !== "string" || !item.path ||
             repositories.has(item.id) || paths.has(item.path)) throw new Error("형식 오류");
-        repositories.set(item.id, repositoryEntry({ id: item.id, path: item.path, status: "pending" }));
+        const entry = repositoryEntry({ id: item.id, path: item.path, status: "pending" });
+        if (item.remote !== undefined) {
+          if (!validRepository(item.remote?.repository) || !validBranch(item.remote?.branch)) throw new Error("원격 브랜치 형식 오류");
+          entry.remote = { repository: item.remote.repository.toLowerCase(), branch: item.remote.branch };
+        }
+        repositories.set(item.id, entry);
         paths.add(item.path);
       }
     } finally {
@@ -164,11 +174,13 @@ async function verifyWorktree(worktree: string, repository: string): Promise<{ d
   }
 }
 
-async function persist(state: RepositoryState): Promise<void> {
+async function persist(repository: Entry): Promise<void> {
   const temporary = join(config, `repository-${randomUUID()}.tmp`);
   try {
-    const entries = [...Array.from(repositories.values(), (item) => item.state), state].map(({ id, path }) => ({ id, path }));
-    const registration = entries.length === 1 ? entries[0] : { repositories: entries };
+    const entries = [...repositories.values()].filter(item => item.state.id !== repository.state.id);
+    entries.push(repository);
+    const records = entries.map(({ state: { id, path }, remote }) => ({ id, path, remote }));
+    const registration = records.length === 1 ? records[0] : { repositories: records };
     await writeFile(temporary, JSON.stringify(registration) + "\n", { flag: "wx", mode: 0o600 });
     await rename(temporary, registrationPath);
   } finally {
@@ -176,15 +188,26 @@ async function persist(state: RepositoryState): Promise<void> {
   }
 }
 
-async function registerRepository(input: string): Promise<{ repository: Entry; existing: boolean }> {
+async function registerRepository(input: string, branch?: string): Promise<{ repository: Entry; existing: boolean }> {
   const path = await repositoryRoot(input);
-  const registered = Array.from(repositories.values()).find((item) => item.state.path === path);
-  if (registered) return { repository: registered, existing: true };
+  const registered = Array.from(repositories.values()).find(item => item.state.path === path);
+  if (registered && !branch) return { repository: registered, existing: true };
 
-  const state: RepositoryState = { id: randomUUID(), path, status: "pending" };
-  await persist(state);
-  const repository = repositoryEntry(state);
-  repositories.set(state.id, repository);
+  const repository = registered ?? repositoryEntry({ id: randomUUID(), path, status: "pending" });
+  if (branch) {
+    if (repository.syncing) throw new RequestError(409, "현재 저장소의 갱신이 끝난 뒤 기준 브랜치를 지정해 주세요.");
+    const url = await git(path, "config", "--get", "remote.origin.url").catch(() => "");
+    const name = githubRepository(url);
+    if (!name) throw new RequestError(400, "지도용 폴더의 origin에 GitHub 저장소를 지정해 주세요.");
+    const updated = { ...repository, remote: { repository: name, branch } };
+    await persist(updated);
+    repository.remote = updated.remote;
+    if (registered) {
+      void refreshRemote(repository).catch(error => setRemoteError(repository, error));
+      return { repository, existing: true };
+    }
+  } else await persist(repository);
+  repositories.set(repository.state.id, repository);
   currentFlow?.catalogChanged();
   return { repository, existing: false };
 }
@@ -217,6 +240,18 @@ const preparation = workspacePreparation(config, id => repositories.get(id)?.sta
   });
   return stdout.trim();
 }, verifyWorktree, task => emitEvent("task-preparation", { task }));
+const completion = remoteCompletion(config, () => tasks, {
+  remote: id => repositories.get(id)?.remote,
+  sync: refreshForCompletion,
+  current: async (id, published) => {
+    const entry = repositories.get(id);
+    return !!entry?.remote && entry.database?.publication === published.publication &&
+      entry.database?.commit === published.tip && await cleanBranch(entry.state.path, entry.remote).catch(() => "") === published.tip;
+  },
+  cleanup: preparation.inspectCleanup,
+  remove: preparation.removePrepared,
+  changed: (key, id) => emitEvent("remote-completion", { key, id }),
+});
 
 const quietMilliseconds = 300;
 const maximumCollectionMilliseconds = 2_000;
@@ -226,7 +261,7 @@ const watchUnavailable = "저장소 파일 감시에 오류가 발생했습니�
 
 function schedule(repository: Entry): void {
   clearTimeout(repository.timer);
-  if (repository.active || stopping) return;
+  if (repository.active || repository.syncing || stopping) return;
   if (repository.state.watch?.status === "interrupted") {
     if (repository.state.status !== "failed") {
       repository.timer = setTimeout(() => begin(repository), watchRetryDelays[repository.watchAttempts]);
@@ -434,8 +469,8 @@ function analyzeInChild(request: AnalysisRequest, signal: AbortSignal): Promise<
   });
 }
 
-function begin(repository: Entry, batch?: ChangeBatch): void {
-  if (repository.active || stopping) return;
+function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
+  if (repository.active || (repository.syncing && !commit) || stopping) return;
   const paths = new Set([...repository.unapplied, ...(batch?.paths ?? [])]);
   repository.unapplied.clear();
   const generation = repository.watchGeneration;
@@ -456,7 +491,7 @@ function begin(repository: Entry, batch?: ChangeBatch): void {
       const databasePath = join(dir, "graph.lbug");
       const target = { analysisId, sourcePath: repository.state.path, databasePath };
       let request: Exclude<AnalysisRequest, { mode: "implementation" | "source" }> = { ...target, mode: "initial" };
-      if (previous) request = recovering
+      if (previous) request = recovering || commit
         ? { ...target, mode: "recover", baseDatabasePath: previous.path }
         : { ...target, mode: "update", baseDatabasePath: previous.path, changedPaths: [...paths] };
       const result = await runAnalysis(request);
@@ -465,6 +500,9 @@ function begin(repository: Entry, batch?: ChangeBatch): void {
       if (!canPublish()) {
         await rm(dir, { recursive: true, force: true });
         return;
+      }
+      if (commit && (!repository.remote || await cleanBranch(repository.state.path, repository.remote) !== commit)) {
+        throw new Error("지도 분석 중 로컬 코드가 바뀌었습니다. 다음 갱신에서 다시 확인합니다.");
       }
       if (ruleRevision !== repository.ruleRevision) {
         // 규칙 변경 뒤에는 기존 승인 범위로 만든 결과의 공개를 보류한다.
@@ -477,7 +515,7 @@ function begin(repository: Entry, batch?: ChangeBatch): void {
         const nextConnections = matchHttp(Array.from(repositories.values(), (item) => ({
           id: item.state.id, facts: item === repository ? http : item.database?.http ?? [],
         })));
-        repository.database = { publication: analysisId, flowBasis: result.flowBasis, path: databasePath, http, requests: Promise.resolve() };
+        repository.database = { publication: analysisId, commit, flowBasis: result.flowBasis, path: databasePath, http, requests: Promise.resolve() };
         connections = nextConnections;
         if (previous) retire(previous);
       } else {
@@ -503,6 +541,82 @@ function begin(repository: Entry, batch?: ChangeBatch): void {
     repository.active = undefined;
     schedule(repository);
   });
+}
+
+const remoteInterval = setInterval(() => {
+  for (const repository of repositories.values()) {
+    if (repository.remote) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
+  }
+}, 10 * 60_000).unref();
+
+function setRemoteError(repository: Entry, error: unknown) {
+  const message = error instanceof Error && !("code" in error) ? error.message :
+    "원격 브랜치 갱신에 실패했습니다. 지도용 폴더와 Git 연결을 확인해 주세요.";
+  if (repository.state.remoteError === message) return;
+  repository.state = { ...repository.state, remoteError: message };
+  emit(repository.state);
+}
+
+function refreshRemote(repository: Entry): Promise<{ tip: string; publication: string }> {
+  if (repository.syncing) return repository.syncing;
+  const remote = repository.remote;
+  if (!remote || stopping) return Promise.reject(new Error("지도용 원격 브랜치를 지정해 주세요."));
+  const refresh = async () => {
+    try {
+      await repository.active;
+      if (stopping || await repositoryRoot(repository.state.path) !== repository.state.path) {
+        throw new Error("지도용 저장소 폴더의 위치를 확인해 주세요.");
+      }
+      const identity = await watchRootIdentity(repository.state.path);
+      if (repository.rootIdentity && !sameRoot(identity, repository.rootIdentity)) {
+        throw new Error("지도용 저장소 폴더가 바뀌었습니다. 등록한 경로를 확인해 주세요.");
+      }
+      const tip = await syncRemote(repository.state.path, remote);
+      if (stopping) throw new Error("World Map을 다시 실행해 주세요.");
+      if (repository.database?.commit !== tip || repository.state.status !== "ready") {
+        clearTimeout(repository.timer);
+        const pending = repository.pending;
+        repository.pending = undefined;
+        begin(repository, pending, tip);
+        await repository.active;
+      }
+      const database = repository.database;
+      if (database?.commit !== tip || repository.state.status !== "ready") {
+        throw new Error(repository.state.error ?? "병합된 코드의 지도와 검색 결과를 공개하지 못했습니다.");
+      }
+      if (repository.state.remoteError) {
+        repository.state = { ...repository.state, remoteError: undefined };
+        emit(repository.state);
+      }
+      return { tip, publication: database.publication };
+    } catch (error) {
+      setRemoteError(repository, error);
+      throw error;
+    }
+  };
+  repository.syncing = refresh().finally(() => {
+    repository.syncing = undefined;
+    schedule(repository);
+  });
+  return repository.syncing;
+}
+
+async function refreshForCompletion(id: string, commits: string[]) {
+  const repository = repositories.get(id);
+  if (!repository?.remote) throw new Error("지도용 저장소에서 자동 갱신할 브랜치를 지정해 주세요.");
+  const covers = async (tip: string) => (await Promise.all(commits.map(sha => includesCommit(repository.state.path, sha, tip)))).every(Boolean);
+  const current = repository.database;
+  if (!repository.active && !repository.syncing && repository.state.status === "ready" && current?.commit &&
+      await cleanBranch(repository.state.path, repository.remote).catch(() => "") === current.commit &&
+      await covers(current.commit)) return { tip: current.commit, publication: current.publication };
+  const joined = Boolean(repository.syncing);
+  const result = await refreshRemote(repository);
+  if (await covers(result.tip)) return result;
+  if (joined) {
+    const next = await refreshRemote(repository);
+    if (await covers(next.tip)) return next;
+  }
+  throw new Error("지도용 기준 브랜치에서 확인된 PR 병합 커밋을 찾지 못했습니다.");
 }
 
 function readPublished<T>(database: PublishedDatabase, read: (path: string) => Promise<T>): Promise<T> {
@@ -537,12 +651,15 @@ async function readGroup(): Promise<GroupView> {
   return { repositories: await Promise.all(reads), connections: currentConnections };
 }
 
-async function readInput(request: IncomingMessage): Promise<{ path: string }> {
+async function readInput(request: IncomingMessage): Promise<{ path: string; syncBranch?: string }> {
   const data = await readJsonInput(request);
   if (typeof data?.path !== "string" || !data.path.trim() || data.path.includes("\0")) {
     throw new RequestError(400, "로컬 Git 저장소의 경로를 입력해 주세요.");
   }
-  return { path: data.path.trim() };
+  if (data.syncBranch !== undefined && !validBranch(data.syncBranch)) {
+    throw new RequestError(400, "자동 갱신에 사용할 기준 브랜치 이름을 확인해 주세요.");
+  }
+  return { path: data.path.trim(), syncBranch: data.syncBranch };
 }
 
 async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
@@ -561,6 +678,30 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   const route = url.pathname;
   const repositoryId = url.searchParams.get("repository");
   const entry = repositoryId === null ? repositories.values().next().value : repositories.get(repositoryId);
+  if (route === "/api/task-completion" && (request.method === "GET" || request.method === "POST")) {
+    const key = url.searchParams.get("task");
+    const id = url.searchParams.get("id");
+    const token = url.searchParams.get("request");
+    if (!key || !id || !validCompletionRequest(token) || !chatEnabled) {
+      throw new RequestError(400, "마무리할 작업과 요청을 확인해 주세요.");
+    }
+    if (request.method === "GET") {
+      const state = await completion.view(key, id, token);
+      json(response, state ? 200 : 404, state ?? {});
+    } else {
+      const { action, remote } = await readJsonInput(request);
+      if (action === "prepare") completion.prepare(key, id, token);
+      else if (action === "cancel") completion.cancel(key, id, token);
+      else if (action === "start") completion.start(key, id, token);
+      else if (action === "finish" && typeof remote === "boolean") await completion.arm(key, id, token, remote);
+      else if (action === "resume") {
+        json(response, 200, { request: await completion.resume(key, id, token) });
+        return;
+      } else throw new RequestError(400, "작업 마무리 요청을 확인해 주세요.");
+      json(response, 200, {});
+    }
+    return;
+  }
   if (route === "/api/task-preparation" && (request.method === "GET" || request.method === "POST")) {
     const key = url.searchParams.get("task");
     const id = url.searchParams.get("id");
@@ -776,9 +917,12 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     registering = true;
     try {
       const input = await readInput(request);
-      const { repository, existing } = await registerRepository(input.path);
+      const { repository, existing } = await registerRepository(input.path, input.syncBranch);
       json(response, existing ? 200 : 201, { repository: repository.state, existing });
-      if (!existing) setImmediate(() => begin(repository));
+      if (!existing) setImmediate(() => {
+        begin(repository);
+        if (repository.remote) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
+      });
     } finally {
       registering = false;
     }
@@ -886,6 +1030,7 @@ function listen(port: number): Promise<number> {
 async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
+  clearInterval(remoteInterval);
   for (const repository of repositories.values()) clearTimeout(repository.timer);
   shutdown.abort();
   chats?.close();
@@ -898,7 +1043,7 @@ async function stop(): Promise<void> {
   }, 60_000);
   timer.unref();
   try {
-    await preparation.close();
+    await Promise.all([preparation.close(), completion.close(), ...Array.from(repositories.values(), repository => repository.syncing?.catch(() => {}))]);
     await Promise.all([tasks?.close(), currentFlow?.close(), projectFlow?.close(),
       ...Array.from(repositories.values(), (repository) => repository.active)]);
   } finally {
@@ -932,7 +1077,10 @@ async function start(): Promise<void> {
   }
   if (!stopping) {
     console.log(`World Map ${origin}`);
-    for (const repository of repositories.values()) begin(repository);
+    for (const repository of repositories.values()) {
+      begin(repository);
+      if (repository.remote) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
+    }
     if (registerCurrentRepository) {
       const [program, args] = process.platform === "darwin" ? ["open", [origin]]
         : process.platform === "win32" ? ["rundll32.exe", ["url.dll,FileProtocolHandler", origin]]

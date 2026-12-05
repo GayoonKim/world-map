@@ -72,6 +72,7 @@ export interface RepositoryState {
   status: "pending" | "analyzing" | "ready" | "failed";
   error?: string;
   watch?: { status: "interrupted"; reason: string } | { status: "recovering" };
+  remoteError?: string;
 }
 
 interface AnalysisTarget {

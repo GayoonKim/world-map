@@ -873,7 +873,10 @@ export function showTaskPreviews(
       for (const task of tasks) {
         const item = document.createElement("li");
         const row = button(task.title, JSON.stringify([repository, task.key]), task.key === selected?.key,
-          () => open(task, lastPhaseFor.get(taskViewKey(task))));
+          () => {
+            open(task, lastPhaseFor.get(taskViewKey(task)));
+            events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
+          });
         row.className = "sidebar-tree-item";
         row.title = task.title;
         item.append(row);

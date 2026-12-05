@@ -495,7 +495,8 @@ function showAnalysis(repository: RepositoryState | null, hasGraph: boolean): vo
     message = `파일 감시를 복구했습니다. ${stale}${status === "failed" ? failure : "현재 소스를 다시 분석하고 있습니다."}`;
   } else if (status === "failed") {
     message = hasGraph ? `저장한 변경이 그래프에 반영되지 않았습니다. ${failure}` : failure;
-  } else if (status === "analyzing" && !hasGraph) message = "분석 중";
+  } else if (repository.remoteError) message = repository.remoteError;
+  else if (status === "analyzing" && !hasGraph) message = "분석 중";
   get("notice-text").textContent = message;
   get("flight").hidden = hasGraph || status !== "analyzing";
   retry.hidden = status !== "failed";
@@ -718,7 +719,7 @@ async function refreshProjectFlow(openNew: boolean): Promise<void> {
 }
 
 function currentRepository(): GroupView["repositories"][number] | undefined {
-  return view.repositories.find(({ repository }) => repository.status === "failed" || repository.watch) ??
+  return view.repositories.find(({ repository }) => repository.status === "failed" || repository.watch || repository.remoteError) ??
     view.repositories.find(({ graph }) => graph) ?? view.repositories[0];
 }
 
@@ -823,7 +824,7 @@ function connectGraph(events: EventTarget, flowView: string): void {
       previousRun = run;
       events.dispatchEvent(new CustomEvent("open", { detail: { restarted, reconnected } }));
     });
-    for (const name of ["repository", "tasks", "task-preparation", "current-flow", "project-flow", "chat"]) {
+    for (const name of ["repository", "tasks", "task-preparation", "current-flow", "project-flow", "chat", "remote-completion"]) {
       stream.addEventListener(name, (event: MessageEvent<string>) => {
         if (source === stream && verified) events.dispatchEvent(new MessageEvent(name, { data: event.data }));
       });
