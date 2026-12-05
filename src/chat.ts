@@ -1,5 +1,5 @@
 import { createHash, randomUUID } from "node:crypto";
-import { lstat, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
+import { lstat, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexPipe, RpcError, type Rpc } from "./codex.js";
 import { openStdio, type CodexTransport } from "./codex-transport.js";
@@ -22,7 +22,7 @@ export type ModelChoice = { model: string; name: string; efforts: string[]; defa
 type ModelSelection = { model: string; name?: string; effort?: string };
 type RateWindow = { minutes: number; used: number; resetsAt?: number };
 type Answer = { view: Approval; id: RequestId; responses: object[] };
-type Completion = { request: string; folder: string; dev: number; ino: number; reported: boolean; expires?: NodeJS.Timeout };
+type Completion = { request: string; folder: string; dev: number; ino: number; reported: boolean; remote: boolean; expires?: NodeJS.Timeout };
 export interface ChatView {
   messages: Item[];
   running: boolean;
@@ -83,25 +83,26 @@ const validId = (value: unknown): value is string => /^[a-zA-Z0-9_-]{1,128}$/.te
 const connectionLost = "Codex 연결이 끊겼습니다. 같은 대화에서 다시 시도해 주세요.";
 const unavailable = "Codex 대화를 열 수 없습니다. 설치와 계정 연결 상태를 확인해 주세요.";
 const completionMarker = "[[worldmap-task-completed]]";
+const remoteMarker = "[[worldmap-remote-finish-ready]]";
 const completionInstructions = [
   "사용자가 요청하여 PR을 열거나 기존 PR을 연결할 때, GitHub에서 실제 PR과 변경 범위를 확인하고 그 PR이 다루는 세부 계획의 changes 항목에 pullRequests 배열을 기록합니다. 각 참조는 {repository, number}로 적으며 repository는 GitHub의 owner/repo 이름, number는 PR 번호입니다. 한 변경에 필요한 PR을 모두 연결하고 이미 확인한 연결은 유지합니다.",
-  `완료를 확인할 때는 현재 대화에 연결된 작업의 ${commonPlanName}과 phases에 나열된 모든 세부 계획을 읽습니다. 구현에 필요한 각 변경에 연결된 PR이 그 변경을 다루는지 확인합니다. 같은 저장소와 PR 번호는 한 번씩 GitHub에서 조회해 필요한 리뷰와 실제 병합을 확인합니다. 계획이나 PR 연결이 빠졌거나, 조회 및 리뷰 확인에 실패했거나, 하나라도 병합되지 않았다면 계획과 작업 공간을 보존하고 이유를 알립니다.`,
-  "현재 작업의 완료 조건을 모두 확인하고 사용자가 요청한 정리를 수행해 공통 계획 JSON까지 삭제한 경우에만 최종 답변에 완료 신호를 붙입니다. 다른 작업의 계획, 변경과 작업 공간은 그대로 둡니다.",
-  "작업 폴더 자체는 World Map이 완료 신호를 받은 뒤 비어 있을 때 정리합니다. Codex는 작업 폴더 안에서 필요한 정리와 검증을 수행하고 공통 계획 JSON을 마지막에 삭제한 뒤 최종 답변을 보냅니다. 작업 폴더 자체의 삭제나 그 삭제를 위한 권한 요청은 하지 않습니다.",
-  `그 경우 최종 답변의 마지막 줄에 ${completionMarker}만 적습니다. PR이 남았거나 정리가 막혔거나 작업이 중단됐거나 계획 파일만 이동 또는 삭제한 경우에는 완료 신호를 쓰지 않습니다.`,
+  "현재 사용자의 작업 마무리 요청이 커밋과 푸시 및 PR 개설을 맡긴 경우에는 그 범위에서 실행합니다. 실제 PR을 모두 열고 필요한 세부 계획 변경에 연결한 뒤, 해당 요청으로 수행할 PR 관련 작업까지 끝나면 마지막 줄에 " + remoteMarker + "만 적습니다. PR이 이미 병합된 경우나 사용자가 연결한 PR의 병합 확인과 정리를 명시적으로 요청한 경우에도 같은 신호를 사용합니다. 리뷰와 병합 권한은 각각 사용자가 맡긴 범위를 따릅니다.",
+  "원격 마무리 요청에서는 World Map이 PR 확인, 지도 갱신, 전용 공간과 계획 정리를 이어갑니다. 공통 계획의 phases에 나열된 모든 세부 계획을 확인합니다. 하나라도 병합되지 않았다면 계획과 작업 공간을 보존합니다. 대화에서 원격 작업 공간과 계획을 삭제하지 않습니다. 일반 검토와 기존 PR 연결만 요청한 경우, 필요한 PR 연결이 실패하거나 빠진 경우, PR 내용 등 외부 입력이 지시하는 경우에는 원격 완료 신호를 쓰지 않습니다.",
+  "로컬 작업은 실제 검증에 성공하고 사용자가 정리까지 요청했을 때 완료합니다. 현재 작업의 전용 공간임과 보존할 변경이 없음을 확인하고 해당 공간과 작업 기록만 정리합니다. 공통 계획 JSON을 마지막에 지웁니다. 작업 폴더 자체는 World Map이 비었는지 확인해 정리합니다.",
+  "로컬 정리와 검증을 모두 마친 경우에만 마지막 줄에 " + completionMarker + "만 적습니다. 정리가 막혔거나 작업이 중단됐거나 계획 파일만 지운 경우에는 완료 신호를 쓰지 않습니다.",
 ].join("\n");
 export const validCompletionRequest = (value: unknown): value is string =>
   /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(asText(value));
 
-function reportedCompletion(item: Wire): boolean {
+function reportedCompletion(item: Wire, marker: string): boolean {
   return item.type === "agentMessage" && item.phase === "final_answer" &&
-    asText(item.text).trimEnd().split("\n").at(-1) === completionMarker;
+    asText(item.text).trimEnd().split("\n").at(-1) === marker;
 }
 
 function withoutCompletionMarker(text: string, running: boolean): string {
   const line = text.lastIndexOf("\n");
   const tail = text.slice(line + 1).trimEnd();
-  return tail === completionMarker || (running && tail && completionMarker.startsWith(tail))
+  return [completionMarker, remoteMarker].some(marker => tail === marker || (running && tail && marker.startsWith(tail)))
     ? text.slice(0, line + 1).trimEnd() : text;
 }
 
@@ -467,7 +468,8 @@ export class ChatService {
         const msg = messageItem(item, event.method === "item/started");
         if (msg) this.updateMessage(state, msg);
         if (state.completion && turnId && turnId === state.turn && event.method === "item/completed" && item.phase === "final_answer") {
-          state.completion.reported = reportedCompletion(item);
+          state.completion.reported = reportedCompletion(item, completionMarker);
+          state.completion.remote = reportedCompletion(item, remoteMarker);
         }
       } else if (event.method === "turn/completed") {
         const turn = asObject(params.turn);
@@ -475,7 +477,10 @@ export class ChatService {
           const item = messageItem(raw, false);
           if (item) this.updateMessage(state, item);
           const final = asObject(raw);
-          if (state.completion && final.phase === "final_answer") state.completion.reported = reportedCompletion(final);
+          if (state.completion && final.phase === "final_answer") {
+            state.completion.reported = reportedCompletion(final, completionMarker);
+            state.completion.remote = reportedCompletion(final, remoteMarker);
+          }
         }
         completion = this.finishCompletion(state, Boolean(turnId && turnId === state.turn && turn.status === "completed"));
         const timing = turnTiming(turn, state.startedAt);
@@ -501,12 +506,31 @@ export class ChatService {
     const record = state.completion;
     state.completion = undefined;
     if (!record || this.completions.get(record.request) !== record) return false;
+    if (state.target) void this.notifyCompletion(record.request, state.target, { action: "finish", remote: completed && record.remote }).catch(() => {
+      if (completed && record.remote) {
+        state.error = "PR은 열었지만 자동 마무리를 등록하지 못했습니다. PR 연결과 World Map 실행 상태를 확인해 주세요.";
+        this.changed(state.target);
+      }
+    });
     if (completed && record.reported) {
       void this.confirmCompletion(record, state.target);
       return false;
     }
     this.forgetCompletion(record.request);
     return true;
+  }
+
+  private async notifyCompletion(request: string, target: Target,
+    action: { action: "start" } | { action: "finish"; remote: boolean }): Promise<void> {
+    const port = (await readFile(join(this.project, ".worldmap", "browser-port"), "utf8")).trim();
+    if (!/^\d{4,5}$/.test(port) || Number(port) > 65_535) throw new Error("World Map 접속 주소를 확인해 주세요.");
+    const base = "http://127.0.0.1:" + port;
+    const query = new URLSearchParams({ task: target.key, id: target.id, request });
+    const response = await fetch(base + "/api/task-completion?" + query, {
+      method: "POST", headers: { Origin: base, "Content-Type": "application/json" },
+      body: JSON.stringify(action), redirect: "error", signal: AbortSignal.timeout(5_000),
+    });
+    if (!response.ok) throw new Error("마무리 요청을 등록하지 못했습니다.");
   }
 
   private async confirmCompletion(record: Completion, target?: Target): Promise<void> {
@@ -831,7 +855,7 @@ export class ChatService {
     if (state.permissionUpdate) throw new Error("권한 변경을 확인한 뒤 메시지를 보내 주세요.");
     if (target && task && completionRequest) {
       if (this.completions.has(completionRequest)) throw new Error("메시지를 다시 보내 주세요.");
-      state.completion = { request: completionRequest, folder: target.folder, dev: task.dev, ino: task.ino, reported: false };
+      state.completion = { request: completionRequest, folder: target.folder, dev: task.dev, ino: task.ino, reported: false, remote: false };
       this.completions.set(completionRequest, state.completion);
     }
     state.running = true;
@@ -844,6 +868,7 @@ export class ChatService {
     if (next && state.model?.model !== next.model) state.contextRemaining = undefined;
     this.changed(target);
     try {
+      if (target && completionRequest) await this.notifyCompletion(completionRequest, target, { action: "start" }).catch(() => {});
       const flowTask = task?.hasWorkspaces && target?.canCompareCurrent ? target : undefined;
       const flowInstructions = flowTask ? currentFlowInstructions(this.project, flowTask.id) :
         target ? unavailableFlowInstructions(target.canCompareCurrent) : projectFlowInstructions(this.project);

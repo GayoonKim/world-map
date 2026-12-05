@@ -1,0 +1,338 @@
+import { createHash, randomUUID } from "node:crypto";
+import { constants } from "node:fs";
+import { lstat, mkdir, open, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { basename, dirname, join } from "node:path";
+import { validCompletionRequest } from "./chat.js";
+import { RequestError } from "./local-http.js";
+import { commonPlanName, type CompletedTask } from "./plan.js";
+import { mergedPull, type MergedPull, type RemoteBranch } from "./remote-sync.js";
+import { readSource } from "./sources.js";
+import type { CompletionPlan, TaskCatalog } from "./tasks.js";
+import type { CleanupTarget } from "./workspace-preparation.js";
+
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+type Ticket = { key: string; id: string; planVersion: string; expires?: number };
+type Published = { tip: string; publication: string };
+type Removal = { targets: CleanupTarget[]; files: { name: string; digest: string }[];
+  groups: { id: string; merges: string[] }[];
+};
+type Record = {
+  key: string; id: string; request: string; version: string; summary: CompletedTask;
+  state: "waiting" | "cleaning" | "files" | "completed"; removal?: Removal; folder: string; dev: number; ino: number;
+};
+type Job = { record: Record; work?: Promise<void>; error?: string; merged?: number };
+
+const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
+const identityFile = (id: string) => "worldmap-codex-" + digest(id) + ".json";
+const pollingMilliseconds = 10_000;
+
+export function remoteCompletion(config: string, catalog: () => TaskCatalog | undefined, dependencies: {
+  remote(id: string): RemoteBranch | undefined;
+  sync(id: string, commits: string[]): Promise<Published>;
+  current(id: string, published: Published): Promise<boolean>;
+  cleanup(plan: CompletionPlan, refs?: ReadonlyMap<string, { tip: string; heads: string[] }>): Promise<CleanupTarget[]>;
+  remove(plan: CompletionPlan, targets: CleanupTarget[], recheck: () => Promise<void>): Promise<void>;
+  changed(key: string, id: string): void;
+}) {
+  const directory = join(config, "remote-completion");
+  const tickets = new Map<string, Ticket>();
+  const active = new Map<string, Job>();
+  const resuming = new Set<string>();
+  let closed = false;
+  const slot = (key: string, id: string) => digest(JSON.stringify([key, id]));
+  const path = (key: string, id: string) => join(directory, slot(key, id) + ".json");
+  const busy = (job: Job) => [...tickets.values()].some(ticket => (ticket.expires === undefined || ticket.expires > Date.now()) &&
+    ticket.key === job.record.key && ticket.id === job.record.id);
+
+  async function folder(create = false) {
+    if (create) await mkdir(directory, { mode: 0o700 }).catch(error => {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    });
+    const info = await lstat(directory).catch(error => {
+      if (!missing(error)) throw error;
+    });
+    if (!info) return false;
+    if (!info.isDirectory() || await realpath(directory) !== directory) throw new Error("마무리 기록의 저장 경로를 확인해 주세요.");
+    return true;
+  }
+
+  async function load(key: string, id: string): Promise<Record | undefined> {
+    if (!await folder()) return;
+    const handle = await open(path(key, id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+      if (!missing(error)) throw error;
+    });
+    if (!handle) return;
+    try {
+      const info = await handle.stat();
+      if (!info.isFile() || info.size > 1_048_576) throw new Error("마무리 기록을 확인해 주세요.");
+      const record = JSON.parse(await handle.readFile("utf8")) as Record;
+      if (record.key !== key || record.id !== id || !validCompletionRequest(record.request) ||
+          !["waiting", "cleaning", "files", "completed"].includes(record.state)) {
+        throw new Error("마무리 기록을 확인해 주세요.");
+      }
+      // 공통 계획이 남아 있으면 임시 종료 전 저장된 완료 기록에서 정리를 재개한다.
+      if (record.state === "completed" && await sameFolder(record) &&
+          await fileDigest(record.folder, commonPlanName) !== undefined) record.state = "files";
+      return record;
+    } finally { await handle.close(); }
+  }
+
+  async function save(record: Record) {
+    await folder(true);
+    const temporary = join(directory, randomUUID() + ".tmp");
+    try {
+      await writeFile(temporary, JSON.stringify(record) + "\n", { flag: "wx", mode: 0o600 });
+      await rename(temporary, path(record.key, record.id));
+    } finally { await rm(temporary, { force: true }); }
+  }
+
+  async function sameFolder(record: Record) {
+    if (dirname(record.folder) !== catalog()?.root || basename(record.folder) !== record.key) return false;
+    const info = await lstat(record.folder).catch(error => {
+      if (!missing(error)) throw error;
+    });
+    return Boolean(info?.isDirectory() && info.dev === record.dev && info.ino === record.ino &&
+      await realpath(record.folder) === record.folder);
+  }
+
+  async function checkFolder(record: Record) {
+    if (!await sameFolder(record)) throw new Error("마무리 요청 당시의 작업 폴더를 확인해 주세요.");
+  }
+
+  async function readPlan(record: Record): Promise<CompletionPlan> {
+    await checkFolder(record);
+    const plan = await catalog()?.completion(record.key, record.id);
+    if (!plan || plan.folder !== record.folder || plan.completionVersion !== record.version) {
+      throw new Error("마무리 요청 이후 계획이 바뀌었습니다. 최신 계획에 연결된 PR을 확인하고 다시 요청해 주세요.");
+    }
+    return plan;
+  }
+
+  async function fileDigest(work: string, name: string): Promise<string | undefined> {
+    const file = join(work, name);
+    const content = await readSource(work, file).catch(error => {
+      if (!missing(error)) throw error;
+    });
+    return content === undefined ? undefined : digest(content);
+  }
+
+  async function filesToRemove(plan: CompletionPlan) {
+    const files = [];
+    for (const name of new Set([identityFile(plan.id), ...plan.files, commonPlanName])) {
+      const value = await fileDigest(plan.folder, name);
+      if (value) files.push({ name, digest: value });
+      else if (name !== identityFile(plan.id)) throw new Error("마무리할 계획 파일을 확인해 주세요.");
+    }
+    return files;
+  }
+
+  async function verifyFiles(record: Record) {
+    await checkFolder(record);
+    for (const item of record.removal!.files) {
+      if (item.name !== commonPlanName && item.name !== identityFile(record.id) &&
+          !/^worldmap-plan-[a-zA-Z0-9_-]+\.json$/.test(item.name)) throw new Error("정리할 계획 파일을 확인해 주세요.");
+      const now = await fileDigest(record.folder, item.name);
+      if (now && now !== item.digest) throw new Error("정리 중 작업 기록이 바뀌었습니다. 현재 작업의 계획과 대화를 확인해 주세요.");
+    }
+  }
+
+  async function finishFiles(record: Record) {
+    await verifyFiles(record);
+    await save({ ...record, state: "completed" });
+    for (const item of record.removal!.files) {
+      const now = await fileDigest(record.folder, item.name);
+      if (!now) continue;
+      if (now !== item.digest) throw new Error("삭제 직전에 작업 기록이 바뀌었습니다.");
+      await unlink(join(record.folder, item.name)).catch(error => { if (!missing(error)) throw error; });
+    }
+    record.state = "completed";
+    await rmdir(record.folder).catch(() => {});
+  }
+
+  async function process(job: Job, queries: Map<string, Promise<MergedPull | undefined>>) {
+    const record = job.record;
+    if (closed || busy(job)) return;
+    if (record.state === "files") {
+      await Promise.all(record.removal!.groups.map(group => dependencies.sync(group.id, group.merges)));
+      if (closed) return;
+      await finishFiles(record);
+      job.error = undefined;
+      dependencies.changed(record.key, record.id);
+      return;
+    }
+    const plan = await readPlan(record);
+    const targets = new Map(plan.targets.map(target => {
+      const remote = dependencies.remote(target.repositoryId);
+      if (!remote) throw new Error("수정한 저장소의 지도용 폴더와 자동 갱신 기준 브랜치를 지정해 주세요.");
+      return [remote.repository, { id: target.repositoryId, remote }] as const;
+    }));
+    if (plan.references.some(ref => !targets.has(ref.repository)) ||
+        [...targets.keys()].some(repository => !plan.references.some(ref => ref.repository === repository))) {
+      throw new Error("계획의 수정 저장소와 연결된 PR의 저장소를 대조해 주세요.");
+    }
+    const prs = await Promise.all(plan.references.map(ref => {
+      const branch = targets.get(ref.repository)!.remote.branch;
+      const key = JSON.stringify([ref.repository, ref.number, branch]);
+      let query = queries.get(key);
+      if (!query) {
+        query = mergedPull(record.folder, ref, branch);
+        queries.set(key, query);
+      }
+      return query;
+    }));
+    const merged = prs.filter(Boolean).length;
+    if (merged !== job.merged || job.error) {
+      job.merged = merged;
+      job.error = undefined;
+      dependencies.changed(record.key, record.id);
+    }
+    if (!prs.every((pr): pr is MergedPull => Boolean(pr)) || closed || busy(job)) return;
+
+    // PR에 반영된 head는 정리 준비와 대조한다. 실제 삭제는 검색 공개 뒤 다시 검사한다.
+    const groups = [...targets].map(([repository, entry]) => {
+      const pulls = prs.filter(pr => pr.repository === repository);
+      return { id: entry.id, merges: pulls.map(pr => pr.merge), heads: pulls.map(pr => pr.head) };
+    });
+    const published = new Map<string, Published>();
+    const prepare = record.removal ? Promise.resolve(record.removal) : Promise.all([
+      dependencies.cleanup(plan),
+      filesToRemove(plan),
+    ]).then(([targets, files]) => ({ targets, files, groups: groups.map(({ id, merges }) => ({ id, merges })) }));
+    const syncing = Promise.all(groups.map(async group => {
+      published.set(group.id, await dependencies.sync(group.id, group.merges));
+    }));
+    const [prepared, mapped] = await Promise.allSettled([prepare, syncing]);
+    if (mapped.status === "rejected") throw mapped.reason;
+    if (prepared.status === "rejected") throw prepared.reason;
+
+    const recheck = async () => {
+      if (closed || busy(job) || !(await Promise.all([...published].map(([id, result]) => dependencies.current(id, result)))).every(Boolean)) {
+        throw new Error("작업을 사용 중이거나 지도 공개본이 바뀌었습니다. 다음 확인에서 다시 점검합니다.");
+      }
+      await readPlan(record);
+    };
+    await recheck();
+    if (!record.removal) {
+      const confirmed = await dependencies.cleanup(plan, new Map(groups.map(group => [
+        group.id, { tip: published.get(group.id)!.tip, heads: group.heads },
+      ])));
+      if (confirmed.some(target => prepared.value.targets.find(item => item.id === target.id)?.tip !== target.tip)) {
+        throw new Error("정리 준비 이후 전용 작업 공간이 바뀌었습니다.");
+      }
+      await save({ ...record, state: "cleaning", removal: { ...prepared.value, targets: confirmed } });
+      record.state = "cleaning";
+      record.removal = { ...prepared.value, targets: confirmed };
+    }
+    await verifyFiles(record);
+    await dependencies.remove(plan, record.removal.targets, recheck);
+    await recheck();
+    await save({ ...record, state: "files" });
+    record.state = "files";
+    await finishFiles(record);
+    job.error = undefined;
+    dependencies.changed(record.key, record.id);
+  }
+
+  function run(job: Job, queries = new Map<string, Promise<MergedPull | undefined>>()) {
+    if (closed || job.work || job.record.state === "completed") return;
+    job.work = process(job, queries).catch(error => {
+      const message = error instanceof RequestError || error instanceof Error && !("code" in error)
+        ? error.message : "작업 마무리를 이어가지 못했습니다. 작업 폴더와 접근 권한을 확인해 주세요.";
+      if (message !== job.error) {
+        job.error = message;
+        dependencies.changed(job.record.key, job.record.id);
+      }
+    }).finally(() => { job.work = undefined; });
+  }
+
+  const timer = setInterval(() => {
+    for (const [request, ticket] of tickets) {
+      if (ticket.expires !== undefined && ticket.expires <= Date.now()) tickets.delete(request);
+    }
+    const queries = new Map<string, Promise<MergedPull | undefined>>();
+    for (const job of active.values()) run(job, queries);
+  }, pollingMilliseconds).unref();
+
+  return {
+    prepare(key: string, id: string, request: string) {
+      const target = catalog()?.chatTarget(key, id);
+      if (!target || !target.planVersion) return;
+      if (["cleaning", "files"].includes(active.get(slot(key, id))?.record.state ?? "")) {
+        throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
+      }
+      tickets.set(request, { key, id, planVersion: target.planVersion, expires: Date.now() + 30 * 60_000 });
+    },
+    cancel(key: string, id: string, request: string) {
+      const ticket = tickets.get(request);
+      if (ticket?.key === key && ticket.id === id) {
+        tickets.delete(request);
+        dependencies.changed(key, id);
+      }
+    },
+    start(key: string, id: string, request: string) {
+      const ticket = tickets.get(request);
+      if (ticket?.key === key && ticket.id === id) delete ticket.expires;
+    },
+    async arm(key: string, id: string, request: string, remote: boolean) {
+      const ticket = tickets.get(request);
+      if (!ticket || ticket.key !== key || ticket.id !== id) {
+        if (remote) throw new RequestError(409, "현재 작업의 마무리 요청을 다시 확인해 주세요.");
+        return;
+      }
+      let job: Job | undefined;
+      try {
+        if (!remote) return;
+        const plan = await catalog()?.completion(key, id);
+        if (!plan || plan.planVersion !== ticket.planVersion) throw new RequestError(409, "현재 작업 계획과 PR을 다시 확인해 주세요.");
+        const previous = active.get(slot(key, id));
+        if (previous?.work) await previous.work;
+        if (previous && previous.record.state !== "waiting") {
+          throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
+        }
+        const { dev, ino } = await lstat(plan.folder);
+        const task = catalog()!.list().tasks.find(item => item.id === id && item.key === key);
+        if (!task) throw new RequestError(409, "현재 진행 중인 작업을 다시 선택해 주세요.");
+        const record: Record = { key, id, request, version: plan.completionVersion,
+          summary: { key, title: task.title, summary: plan.summary }, state: "waiting", folder: plan.folder, dev, ino };
+        await save(record);
+        job = { record };
+        active.set(slot(key, id), job);
+      } finally {
+        tickets.delete(request);
+        dependencies.changed(key, id);
+      }
+      if (job) run(job);
+    },
+    async resume(key: string, id: string, request: string) {
+      const keyId = slot(key, id);
+      if (active.has(keyId) || resuming.has(keyId)) return;
+      resuming.add(keyId);
+      try {
+        const record = await load(key, id);
+        if (!record || record.state === "completed" || active.has(keyId) || !catalog()?.chatTarget(key, id)) return;
+        await checkFolder(record);
+        record.request = request;
+        await save(record);
+        const job = { record };
+        active.set(keyId, job);
+        run(job);
+        return request;
+      } finally { resuming.delete(keyId); }
+    },
+    async view(key: string, id: string, request: string) {
+      const keyId = slot(key, id);
+      const ticket = tickets.get(request);
+      if (ticket?.key === key && ticket.id === id) return { status: "pending" };
+      const job = active.get(keyId);
+      const record = job?.record ?? await load(key, id);
+      if (!record || record.request !== request) return;
+      return { status: record.state === "completed" ? "completed" : "pending",
+        summary: record.state === "completed" ? record.summary : undefined, error: job?.error, merged: job?.merged };
+    },
+    async close() {
+      closed = true;
+      clearInterval(timer);
+      await Promise.all([...active.values()].map(job => job.work));
+    },
+  };
+}

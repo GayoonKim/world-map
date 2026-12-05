@@ -90,3 +90,41 @@ if ((recoveryBarriers || updateBarriers || initialBarriers) && process.argv[1]?.
     return true;
   };
 }
+
+const remoteTick = process.env.WORLDMAP_TEST_REMOTE_TICK;
+if (remoteTick && process.argv[1]?.endsWith("/server.js")) {
+  const interval = globalThis.setInterval;
+  globalThis.setInterval = (callback, delay, ...args) => {
+    if (delay !== 10 * 60_000) return interval(callback, delay, ...args);
+    return interval(() => {
+      if (existsSync(remoteTick)) callback(...args);
+    }, 250);
+  };
+}
+
+const receiptGate = process.env.WORLDMAP_TEST_RECEIPT_GATE;
+if (receiptGate && process.argv[1]?.endsWith("/server.js")) {
+  const module = `export * from "node:fs/promises";
+    import { access, readFile, rename as move } from "node:fs/promises";
+    export async function rename(from, to) {
+      const state = JSON.parse(await readFile(from, "utf8")).state;
+      if (state === "completed" && await access(${JSON.stringify(receiptGate)}).then(() => true, () => false)) {
+        throw new Error("검증용 완료 기록 저장 실패");
+      }
+      return move(from, to);
+    }`;
+  registerHooks({
+    resolve(specifier, context, nextResolve) {
+      if (specifier !== "node:fs/promises" || !context.parentURL?.endsWith("/remote-completion.js")) {
+        return nextResolve(specifier, context);
+      }
+      return { url: "data:text/javascript," + encodeURIComponent(module), shortCircuit: true };
+    },
+  });
+}
+
+const remoteClock = process.env.WORLDMAP_TEST_REMOTE_CLOCK;
+if (remoteClock && process.argv[1]?.endsWith("/server.js")) {
+  const now = Date.now;
+  Date.now = () => now() + (existsSync(remoteClock) ? 31 * 60_000 : 0);
+}

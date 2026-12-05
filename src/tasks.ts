@@ -9,6 +9,7 @@ import type { PhasePlan, PlanPreview, TaskItem, TaskList, TaskPlan, TaskPreview 
 import { isProtected, readSource } from "./sources.js";
 
 interface TaskEntry {
+  completionVersion?: string;
   item: TaskItem;
   plan?: TaskPlan;
   phases: Map<string, PhasePlan | string>;
@@ -25,6 +26,13 @@ export interface PreparationPlan {
   targets: { id: string; repositoryId: string; path: string; baseCommit: string }[];
 }
 
+export interface CompletionPlan extends PreparationPlan {
+  completionVersion: string;
+  summary: TaskItem["summary"];
+  references: { repository: string; number: number }[];
+  files: string[];
+}
+
 export interface TaskChatTarget {
   key: string;
   id: string;
@@ -38,6 +46,7 @@ export interface TaskCatalog {
   list(): TaskList;
   preview(task: string, phase: string, listRevision: number): TaskPreview;
   preparation(key: string, id: string): Promise<PreparationPlan>;
+  completion(key: string, id: string): Promise<CompletionPlan>;
   chatTarget(key: string, id: string): TaskChatTarget | undefined;
   canCompareCurrent(task: string): boolean;
   currentFlowStart(task: string, phase?: string): PlanPreview["currentFlowStart"];
@@ -172,6 +181,7 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
         : `${file}의 ${(error as Error).message}`);
     }
   }
+  const completionVersion = legacyDigest.copy().digest("hex");
   const hasImplementation = Boolean(plan.implementation?.length);
   const details = [...phases.values()].filter((phase): phase is PhasePlan => typeof phase !== "string");
   const targets = [...plan.initial.targets, ...details.flatMap(phase => phase.targets)];
@@ -183,7 +193,7 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   for (const target of targets) if (preferred.has(target.id)) addLocation(target);
   for (const target of targets) addLocation(target);
   const changes = [...new Set(details.map(phase => phase.summary))].slice(0, 3);
-  return { plan, phases, planVersion: hasImplementation ? digest.digest("hex") : undefined,
+  return { plan, phases, completionVersion, planVersion: hasImplementation ? digest.digest("hex") : undefined,
     legacyPlanVersion: hasImplementation ? legacyDigest.digest("hex") : undefined, item: {
     key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
@@ -277,6 +287,24 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     throw error;
   }
 
+  async function preparation(key: string, id: string) {
+    if (error || entries.get(key)?.plan?.id !== id || entries.get(key)?.item.error) {
+      throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
+    }
+    const folder = join(root, key);
+    if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
+    const entry = await readTask(root, key);
+    if (entry?.plan?.id !== id || !entry.planVersion || !entry.plan.implementation?.length) {
+      throw new Error("공통 계획에 수정 대상과 기준 커밋을 지정한 뒤 다시 시도해 주세요.");
+    }
+    const { plan } = entry;
+    for (const phase of plan.phases) composePreview(plan, phaseSequence(plan, entry.phases, phase.id));
+    return { entry, prepared: { key, id, folder, planVersion: entry.planVersion, legacyPlanVersion: entry.legacyPlanVersion,
+      targets: plan.implementation!.map(target => ({
+        ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
+      })) } };
+  }
+
   return {
     root,
     list: () => ({ tasks: Array.from(entries.values(), ({ item }) => item), revision: publishedRevision, error }),
@@ -322,21 +350,19 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
       }
     },
     async preparation(key, id) {
-      if (error || entries.get(key)?.plan?.id !== id || entries.get(key)?.item.error) {
-        throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
+      return (await preparation(key, id)).prepared;
+    },
+    async completion(key, id) {
+      const { entry, prepared } = await preparation(key, id);
+      const phases = [...entry.phases.values()].filter((phase): phase is PhasePlan => typeof phase !== "string");
+      const changes = phases.flatMap(phase => phase.changes);
+      if (!changes.length || changes.some(change => !change.pullRequests?.length)) {
+        throw new Error("완료할 세부 계획의 변경에 필요한 PR을 모두 연결해 주세요.");
       }
-      const folder = join(root, key);
-      if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
-      const entry = await readTask(root, key);
-      if (entry?.plan?.id !== id || !entry.planVersion || !entry.plan.implementation?.length) {
-        throw new Error("공통 계획에 수정 대상과 기준 커밋을 지정한 뒤 다시 시도해 주세요.");
-      }
-      const { plan } = entry;
-      for (const phase of plan.phases) composePreview(plan, phaseSequence(plan, entry.phases, phase.id));
-      return { key, id, folder, planVersion: entry.planVersion, legacyPlanVersion: entry.legacyPlanVersion,
-        targets: entry.plan.implementation.map(target => ({
-          ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
-        })) };
+      const references = [...new Map(changes.flatMap(change => change.pullRequests!).map(({ repository, number }) =>
+        [repository.toLowerCase() + "/" + number, { repository: repository.toLowerCase(), number }] as const)).values()];
+      return { ...prepared, completionVersion: entry.completionVersion!, references, summary: entry.item.summary,
+        files: entry.plan!.phases.map(({ file }) => file) };
     },
     async close() {
       closed = true;

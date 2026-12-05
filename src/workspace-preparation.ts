@@ -1,16 +1,19 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { link, lstat, mkdir, open, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { RequestError } from "./local-http.js";
 import type { WorkspacePreparationView } from "./plan.js";
 import { isProtected } from "./sources.js";
 import type { PreparationPlan } from "./tasks.js";
+import { includesCommit } from "./remote-sync.js";
 
 type Git = (repository: string, ...args: string[]) => Promise<string>;
 type Verify = (worktree: string, repository: string) => Promise<{ dev: number; ino: number }>;
 type Status = WorkspacePreparationView["status"];
+export type CleanupTarget = { id: string; tip: string; mergedHead: boolean };
 type PreparationRecord = { status: Exclude<Status, "review">; error?: string };
+const rmdirEmpty = (path: string) => rmdir(path).then(() => true, () => false);
 const identity = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
 async function missing(path: string) {
@@ -235,8 +238,82 @@ export function workspacePreparation(
     return view(plan);
   }
 
+  function localFiles(worktree: string): Promise<string> {
+    return git(worktree, "status", "--porcelain", "--untracked-files=all", "--ignored=matching");
+  }
+
+  async function inspectCleanup(plan: PreparationPlan, commits?: ReadonlyMap<string, { tip: string; heads: string[] }>): Promise<CleanupTarget[]> {
+    if (running.has(plan.folder)) throw new Error("작업 공간 준비가 끝난 뒤 정리할 수 있습니다.");
+    const results = [];
+    for (const target of await resolve(plan)) {
+      await checkParents(plan.folder, target.worktree);
+      if (!await started(target) || !await owns(target)) throw new Error("정리할 전용 작업 공간의 소유권을 확인해 주세요.");
+      if (await localFiles(target.worktree)) {
+        throw new Error("전용 작업 공간의 미커밋 변경과 Git에서 제외한 파일을 확인해 주세요.");
+      }
+      const tip = await git(target.worktree, "rev-parse", "HEAD");
+      if (!commits) {
+        results.push({ id: target.id, tip, mergedHead: false });
+        continue;
+      }
+      const proof = commits.get(target.repositoryId);
+      if (!proof) throw new Error("전용 작업 공간의 변경이 공개된 브랜치에 반영됐는지 확인해 주세요.");
+      const ancestor = await includesCommit(target.repository, tip, proof.tip);
+      const mergedHead = !ancestor && proof.heads.includes(tip);
+      if (!ancestor && !mergedHead) throw new Error("전용 작업 공간에 병합을 확인하지 못한 로컬 커밋이 있습니다.");
+      results.push({ id: target.id, tip, mergedHead });
+    }
+    return results;
+  }
+
+  async function removePrepared(plan: PreparationPlan, cleanup: CleanupTarget[], recheck: () => Promise<void>) {
+    if (running.has(plan.folder)) throw new Error("작업 공간 준비가 끝난 뒤 정리할 수 있습니다.");
+    const targets = await resolve(plan);
+    if (targets.length !== cleanup.length) throw new Error("정리 대상 작업 공간이 바뀌었습니다.");
+    const selected = [];
+    for (const target of targets) {
+      const expected = cleanup.find(item => item.id === target.id);
+      if (!expected) throw new Error("정리 대상 작업 공간의 이전 기록을 확인해 주세요.");
+      await checkParents(plan.folder, target.worktree);
+      await verifyRepository(target);
+      const current = await missing(target.worktree);
+      const ref = "refs/heads/" + target.branch;
+      const branchTip = await git(target.repository, "show-ref", "--verify", "--hash", ref).catch(() => "");
+      if (branchTip && branchTip !== expected.tip) throw new Error("정리 전에 작업 브랜치의 커밋이 바뀌었습니다.");
+      if (current && (!await owns(target) || branchTip !== expected.tip || await localFiles(target.worktree))) {
+        throw new Error("정리 전에 전용 작업 공간이나 로컬 파일이 바뀌었습니다.");
+      }
+      selected.push({ target, expected, current, ref, branchTip });
+    }
+    for (const { target, expected, current, ref, branchTip } of selected) {
+      await recheck();
+      if (current) {
+        if (!await owns(target) || await git(target.worktree, "rev-parse", "HEAD") !== expected.tip || await localFiles(target.worktree)) {
+          throw new Error("삭제 직전에 전용 작업 공간이 바뀌었습니다.");
+        }
+        await git(target.repository, "worktree", "remove", "--", target.worktree);
+      }
+      if (branchTip) {
+        await recheck();
+        const list = (await git(target.repository, "worktree", "list", "--porcelain")).split("\n");
+        if (list.includes("branch " + ref) || list.includes("worktree " + target.worktree)) {
+          throw new Error("다른 작업에서 같은 브랜치나 전용 작업 공간을 사용하고 있습니다.");
+        }
+        if (expected.mergedHead) await git(target.repository, "update-ref", "-d", ref, expected.tip);
+        else await git(target.repository, "branch", "-d", "--", target.branch);
+      }
+      let parent = dirname(target.worktree);
+      while (parent !== plan.folder) {
+        if (!await rmdirEmpty(parent)) break;
+        parent = dirname(parent);
+      }
+    }
+  }
+
   return {
     view,
+    inspectCleanup,
+    removePrepared,
     async approve(plan: PreparationPlan, planVersion: string, getPlan: () => Promise<PreparationPlan>) {
       if (planVersion !== plan.planVersion) throw new RequestError(409, "검토한 뒤 계획이 바뀌었습니다. 최신 계획을 확인하고 다시 승인해 주세요.");
       return approve(plan, getPlan);

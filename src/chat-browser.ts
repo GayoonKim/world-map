@@ -226,6 +226,21 @@ export function showChat(
   const permissionApply = get<HTMLButtonElement>("chat-permission-apply");
   const drafts = new Map<string, string>();
   const completions = new Map<string, { task: CompletedTask; id: string; sending: boolean }>();
+  const remoteRequests = new Map<string, { key: string; id: string; error?: string }>();
+  const remoteRequestsKey = "worldmap-remote-requests";
+  try {
+    const saved = JSON.parse(sessionStorage.getItem(remoteRequestsKey) ?? "[]") as [string, { key: string; id: string }][];
+    for (const [request, entry] of saved) {
+      if (typeof request === "string" && typeof entry?.key === "string" && typeof entry.id === "string") {
+        remoteRequests.set(request, { key: entry.key, id: entry.id });
+      }
+    }
+  } catch {}
+  const remoteFailure = document.createElement("p");
+  remoteFailure.hidden = true;
+  remoteFailure.setAttribute("role", "status");
+  remoteFailure.className = "chat-connection";
+  form.before(remoteFailure);
   const messageState = new WeakMap<Element, string>();
   let selected: TaskItem | undefined;
   let scope = "";
@@ -424,14 +439,17 @@ export function showChat(
     }
   }
 
-  async function post(body: object, accepted?: (result: Result) => void, rejected?: (message: string) => void): Promise<void> {
+  async function post(body: object, accepted?: (result: Result) => void, rejected?: (message: string) => void,
+    prepare?: () => Promise<void>): Promise<void> {
     if (!connected || posting || (selected && (!selected.id || selected.error))) return;
     const version = epoch;
+    const path = route();
     posting = true;
     fault = "";
     draw();
     try {
-      const response = await fetchChat(route(), { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+      await prepare?.();
+      const response = await fetchChat(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
       const result = await response.json();
       if (version !== epoch) {
         if (response.ok && !rejected) accepted?.(result);
@@ -473,12 +491,81 @@ export function showChat(
     } catch {}
   }
 
+  function remoteRoute(task: { key: string; id: string }, request: string): string {
+    return "/api/task-completion?" + new URLSearchParams({ task: task.key, id: task.id, request });
+  }
+
+  function saveRemoteRequests(): void {
+    try {
+      sessionStorage.setItem(remoteRequestsKey, JSON.stringify([...remoteRequests].map(([request, { key, id }]) => [request, { key, id }])));
+    } catch {}
+  }
+
+  function showRemoteFailure(): void {
+    const failure = [...remoteRequests.values()].find(entry => entry.key === selected?.key && entry.id === selected.id && entry.error);
+    remoteFailure.textContent = failure?.error ?? "";
+    remoteFailure.hidden = !failure;
+  }
+
+  async function checkRemote(request: string): Promise<void> {
+    const entry = remoteRequests.get(request);
+    if (!entry) return;
+    try {
+      const response = await graphFetch(remoteRoute(entry, request));
+      if (remoteRequests.get(request) !== entry) return;
+      if (response.status === 404) {
+        remoteRequests.delete(request);
+        saveRemoteRequests();
+        showRemoteFailure();
+        return;
+      }
+      if (!response.ok) return;
+      const state = await response.json() as { status: string; summary?: CompletedTask; error?: string };
+      if (remoteRequests.get(request) !== entry) return;
+      entry.error = state.error;
+      if (state.status === "completed" && state.summary) {
+        remoteRequests.delete(request);
+        saveRemoteRequests();
+        graphEvents.dispatchEvent(new CustomEvent<CompletedTask>("task-completed", { detail: state.summary }));
+      }
+      showRemoteFailure();
+    } catch {}
+  }
+
+  function remoteAction(task: { key: string; id: string }, request: string, action: "prepare" | "resume" | "cancel") {
+    return graphFetch(remoteRoute(task, request), {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action }),
+    });
+  }
+
+  graphEvents.addEventListener("task-selected", event => {
+    const task = (event as CustomEvent<TaskItem>).detail;
+    if (!task.id || task.error) return;
+    const selectedTask = { key: task.key, id: task.id };
+    const request = crypto.randomUUID();
+    void remoteAction(selectedTask, request, "resume").then(async response => {
+      if (response.ok && (await response.json()).request === request) {
+        remoteRequests.set(request, selectedTask);
+        saveRemoteRequests();
+        void checkRemote(request);
+      }
+    }).catch(() => {});
+  });
+  graphEvents.addEventListener("remote-completion", event => {
+    const { key, id } = JSON.parse((event as MessageEvent<string>).data);
+    for (const [request, entry] of remoteRequests) if (entry.key === key && entry.id === id) void checkRemote(request);
+  });
+  graphEvents.addEventListener("open", () => {
+    for (const request of remoteRequests.keys()) void checkRemote(request);
+  });
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const text = input.value;
     const origin = scope;
     if (!text.trim() || state.running || posting || !chatConnected() || (selected && (!selected.id || selected.error))) return;
     const completion = selected?.id ? crypto.randomUUID() : undefined;
+    const target = selected?.id ? { key: selected.key, id: selected.id } : undefined;
     if (completion && selected?.id) {
       const { id, key, title, summary } = selected;
       completions.set(completion, { task: { key, title, summary }, id, sending: true });
@@ -486,11 +573,24 @@ export function showChat(
     void post({ action: "send", text, completion }, () => {
       if (origin === scope && input.value === text) input.value = "";
       else if (drafts.get(origin) === text) drafts.delete(origin);
-    }).then(() => {
+    }, message => {
+      fault = message;
+      if (completion && target) {
+        remoteRequests.delete(completion);
+        saveRemoteRequests();
+        void remoteAction(target, completion, "cancel").catch(() => {});
+      }
+    }, completion && target ? async () => {
+      const response = await remoteAction(target, completion, "prepare");
+      if (!response.ok) throw new Error((await response.json()).error ?? "현재 작업의 마무리 상태를 확인해 주세요.");
+      remoteRequests.set(completion, target);
+      saveRemoteRequests();
+    } : undefined).then(() => {
       if (!completion) return;
       const entry = completions.get(completion);
       if (entry) entry.sending = false;
       void checkCompletion(completion);
+      void checkRemote(completion);
     });
   });
   input.addEventListener("keydown", event => {
@@ -681,6 +781,7 @@ export function showChat(
   return (task) => {
     const next = task ? JSON.stringify([task.key, task.id, Boolean(task.error)]) : "";
     selected = task;
+    showRemoteFailure();
     title.textContent = task?.title ?? "프로젝트 대화";
     title.title = title.textContent;
     if (scope === next) return;

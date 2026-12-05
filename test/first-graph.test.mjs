@@ -3957,3 +3957,269 @@ for (const [name, environment, message] of [
     assert.equal(loads(), 1);
   });
 }
+
+for (const restart of [false, true]) {
+  test(restart ? "재실행 뒤 A를 선택할 때 원격 마무리를 재개한다" : "한 번의 PR 요청 뒤 전체 병합과 검색 공개로 A만 완료한다",
+    { timeout: 80_000 }, async (t) => {
+    const { root, project, repository, after } = await makeFixture(t);
+    const gitAt = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], {
+      env: gitEnvironment, encoding: "utf8", timeout: 12_000,
+    }).trim();
+    const commit = (folder, text) => {
+      gitAt(folder, "add", ".");
+      gitAt(folder, "-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid",
+        "commit", "--quiet", "--no-gpg-sign", "-m", text);
+      return gitAt(folder, "rev-parse", "HEAD");
+    };
+    const baseCommit = commit(repository, "검증 기준");
+    gitAt(repository, "branch", "-M", "main");
+    const bare = join(root, "origin.git");
+    gitAt(root, "init", "--quiet", "--bare", bare);
+    gitAt(repository, "push", "--quiet", bare, "HEAD:refs/heads/main");
+    const remote = "https://github.com/worldmap-fixture/photos.git";
+    gitAt(repository, "remote", "add", "origin", remote);
+    gitAt(repository, "config", "url.file://" + bare + ".insteadOf", remote);
+
+    const { environment, protocol } = await setupCodexFixture(root, after);
+    const prState = join(root, "pulls.json");
+    const remoteTick = join(root, "remote-tick");
+    const receiptGate = join(root, "receipt-gate");
+    const clock = join(root, "remote-clock");
+    if (restart) environment.WORLDMAP_TEST_RECEIPT_GATE = receiptGate;
+    else {
+      environment.WORLDMAP_TEST_REMOTE_TICK = remoteTick;
+      environment.WORLDMAP_TEST_REMOTE_CLOCK = clock;
+    }
+    const ghProgram = join(root, "read-pull.mjs");
+    await writeFile(ghProgram, [
+      'import { appendFileSync, readFileSync } from "node:fs";',
+      'import { join } from "node:path";',
+      'const root = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;',
+      'const number = Number(process.argv[4]);',
+      'const result = JSON.parse(readFileSync(join(root, "pulls.json"), "utf8"))[number];',
+      'if (!result || process.argv[2] !== "pr" || process.argv[3] !== "view") process.exit(2);',
+      'appendFileSync(join(root, "pull-reads.jsonl"), JSON.stringify({ number, state: result.state }) + "\\n");',
+      'console.log(JSON.stringify(result));',
+    ].join("\n"));
+    await writeFile(join(root, "bin", "gh"), '#!/bin/sh\nexec "' + process.execPath + '" "' + ghProgram + '" "$@"\n', { mode: 0o700 });
+    const tasks = join(root, "tasks");
+    const config = join(project, ".worldmap");
+    await mkdir(config);
+    await writeFile(join(config, "repository.json"), JSON.stringify({
+      id: "photo-repo", path: repository, remote: { repository: "worldmap-fixture/photos", branch: "main" },
+    }));
+    for (const id of ["A", "B"]) {
+      const { task, phase } = photoPlan();
+      task.id = id;
+      task.title = "원격 마무리 " + id;
+      task.workspaces[0].repositoryId = "photo-repo";
+      task.implementation = [{ workspace: task.workspaces[0].id, baseCommit }];
+      phase.changes.push({ id: "upload-guidance", reason: "권장 크기 안내를 추가합니다.", effects: [] });
+      const folder = join(tasks, id);
+      await mkdir(folder, { recursive: true });
+      await writeFile(join(folder, task.phases[0].file), JSON.stringify(phase));
+      await writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task));
+    }
+    let server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+    after.push(() => server.stop());
+    const browser = await chromium.launch({ executablePath: chrome, headless: true });
+    after.unshift(() => browser.close());
+    const openPage = async () => {
+      const tab = await browser.newPage({ baseURL: server.url, viewport: { width: 1450, height: 900 } });
+      tab.setDefaultTimeout(15_000);
+      return tab;
+    };
+    let page = await openPage();
+    const waitForState = async (path, predicate) => {
+      const deadline = Date.now() + 16_000;
+      let state;
+      do {
+        const response = await page.request.get(path);
+        state = await response.json();
+        if (response.ok() && predicate(state)) return state;
+        await wait(75);
+      } while (Date.now() < deadline);
+      assert.fail(JSON.stringify({ path, state }));
+    };
+    await page.goto(server.url);
+    await showTasks(page);
+    const button = id => page.getByRole("button", { name: "원격 마무리 " + id, exact: true });
+    await button("B").click();
+    await page.locator("#chat-main-thread").waitFor();
+    await page.locator("#chat-input").fill("B의 계획을 설명해 줘");
+    await page.locator("#chat-input").press("Enter");
+    await page.locator("#chat-working").waitFor({ state: "hidden" });
+    const worktree = id => join(tasks, id, photoPlan().task.workspaces[0].path);
+    for (const id of ["A", "B"]) {
+      const route = "/api/task-preparation?" + new URLSearchParams({ task: id, id });
+      const response = await page.request.get(route);
+      assert.ok(response.ok(), await response.text());
+      const { planVersion } = await response.json();
+      const approved = await page.request.post(route, { headers: { Origin: server.url }, data: { planVersion } });
+      assert.ok(approved.ok(), await approved.text());
+      await waitForState(route, state => state.status === "ready");
+      assert.ok((await stat(worktree(id))).isDirectory(), gitAt(repository, "worktree", "list", "--porcelain"));
+    }
+    const preserved = join(worktree("B"), "local-notes.txt");
+    await writeFile(preserved, "B에만 남은 미커밋 변경\n");
+    const bPlan = await readFile(join(tasks, "B", "worldmap-task.json"));
+    const bThreadPath = join(tasks, "B", "worldmap-codex-" + createHash("sha256").update("B").digest("hex") + ".json");
+    const bThread = await readFile(bThreadPath);
+
+    const firstFile = join(photoRegion, "FirstMerge.swift");
+    const secondFile = join(photoRegion, "FinalMerge.swift");
+    await writeFile(join(worktree("A"), firstFile), "func firstRemoteMerge() -> Int { return 17 }\n");
+    const first = commit(worktree("A"), "첫 번째 변경");
+    await writeFile(join(worktree("A"), secondFile), "func finalRemoteMerge() -> Int { return 39 }\n");
+    const second = commit(worktree("A"), "두 번째 변경");
+    const states = async (mergedCount, needsReview = false) => atomicSave(prState, JSON.stringify(Object.fromEntries([first, second].map((sha, index) => {
+      const number = index + 1;
+      const merged = number <= mergedCount;
+      return [number, { number, url: "https://github.com/worldmap-fixture/photos/pull/" + number, state: merged ? "MERGED" : "OPEN",
+        mergedAt: merged ? "2026-12-05T00:00:00Z" : null, baseRefName: "main",
+        headRefOid: sha, mergeCommit: merged ? { oid: sha } : null, reviewDecision: needsReview && index === 1 ? "REVIEW_REQUIRED" : "APPROVED" }];
+    }))));
+    await states(0);
+
+    await button("A").click();
+    await page.locator("#chat-main-thread").waitFor();
+    const sent = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/api/chat") &&
+      response.request().method() === "POST" && response.request().postDataJSON()?.text === "커밋하고 푸시해서 PR 열어 줘");
+    const input = page.locator("#chat-input");
+    await input.fill("커밋하고 푸시해서 PR 열어 줘");
+    await input.press("Enter");
+    const reply = await sent;
+    assert.ok(reply.ok(), await reply.text());
+    const request = reply.request().postDataJSON().completion;
+    let check = "/api/task-completion?" + new URLSearchParams({ task: "A", id: "A", request });
+    const merged = count => waitForState(check, state => state.merged === count);
+    await merged(0);
+    gitAt(worktree("A"), "push", "--quiet", bare, first + ":refs/heads/main");
+    await states(1);
+    await merged(1);
+    assert.equal(await button("A").isVisible(), true);
+    assert.equal(await button("B").isVisible(), true);
+    assert.equal(await page.locator("#task-completion-summary").isVisible(), false);
+    await access(worktree("A"));
+
+    async function resume() {
+      const selected = page.waitForResponse(response => new URL(response.url()).pathname === "/api/task-completion" &&
+        response.request().method() === "POST" && response.request().postDataJSON()?.action === "resume");
+      await button("A").click();
+      const response = await selected;
+      assert.ok((await response.json()).request);
+      check = new URL(response.url()).pathname + new URL(response.url()).search;
+    }
+
+    if (restart) {
+      await server.stop();
+      gitAt(worktree("A"), "push", "--quiet", bare, second + ":refs/heads/main");
+      await states(2);
+      const reads = await readFile(join(root, "pull-reads.jsonl"), "utf8");
+      await writeFile(receiptGate, "");
+      server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+      await page.goto(server.url);
+      await showTasks(page);
+      await button("A").waitFor();
+      assert.equal(await readFile(join(root, "pull-reads.jsonl"), "utf8"), reads);
+      await resume();
+      await waitForState(check, state => state.error?.includes("검증용 완료 기록 저장 실패"));
+      await access(join(tasks, "A", "worldmap-task.json"));
+      assert.equal(await button("A").isVisible(), true);
+      await page.close();
+      await server.stop();
+      await rm(receiptGate);
+      server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+      page = await openPage();
+      await page.goto(server.url);
+      await showTasks(page);
+      await resume();
+    } else {
+      await page.reload();
+      await showTasks(page);
+      await button("A").click();
+      gitAt(worktree("A"), "push", "--quiet", bare, second + ":refs/heads/main");
+      await states(2, true);
+      await waitForState(check, state => state.error?.includes("리뷰 승인"));
+      assert.equal(await button("A").isVisible(), true);
+      assert.equal(await page.locator("#task-completion-summary").isVisible(), false);
+
+      await page.locator("#chat-main-thread").waitFor();
+      const review = "원격 마무리 대기 중 A 계획 검토";
+      const reviewing = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/api/chat") &&
+        response.request().method() === "POST" && response.request().postDataJSON()?.text === review);
+      await page.locator("#chat-input").fill(review);
+      await page.locator("#chat-input").press("Enter");
+      assert.ok((await reviewing).ok());
+      await page.locator("#chat-working").waitFor();
+      const reads = (await readFile(join(root, "pull-reads.jsonl"), "utf8")).trim().split("\n").length;
+      await writeFile(clock, "");
+      await states(2);
+      await wait(11_000);
+      assert.equal((await readFile(join(root, "pull-reads.jsonl"), "utf8")).trim().split("\n").length, reads);
+      await access(worktree("A"));
+
+      const ignored = "local-notes-ignored.txt";
+      const exclude = gitAt(repository, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude");
+      await writeFile(exclude, (await readFile(exclude, "utf8")) + "\n/" + ignored + "\n");
+      await writeFile(join(worktree("A"), ignored), "보존할 A 메모\n");
+      await writeFile(join(root, "release-review"), "");
+      await page.getByText("A 계획을 검토했습니다.", { exact: true }).waitFor();
+      await waitForState(check, state => state.error?.includes("Git에서 제외한 파일"));
+      assert.equal(await readFile(join(worktree("A"), ignored), "utf8"), "보존할 A 메모\n");
+      assert.equal(await button("A").isVisible(), true);
+      await rm(join(worktree("A"), ignored));
+    }
+    const completeState = await waitForState(check, state => state.status === "completed");
+    assert.equal(completeState.status, "completed", JSON.stringify({
+      completeState, group: await (await page.request.get("/api/group")).json(),
+      git: gitAt(repository, "worktree", "list", "--porcelain"),
+    }));
+    const summary = page.locator("#task-completion-summary");
+    await summary.getByRole("heading", { name: "완료한 작업: 원격 마무리 A" }).waitFor({ timeout: 23_000 });
+    await button("A").waitFor({ state: "hidden" });
+    await button("B").waitFor();
+    await assert.rejects(access(worktree("A")), { code: "ENOENT" });
+    assert.equal(await readFile(preserved, "utf8"), "B에만 남은 미커밋 변경\n");
+    assert.deepEqual(await readFile(join(tasks, "B", "worldmap-task.json")), bPlan);
+    assert.deepEqual(await readFile(bThreadPath), bThread);
+    await page.getByRole("tab", { name: "파일 탐색기" }).click();
+    await page.locator("#directory-list > li > details > summary").click();
+    const search = page.getByRole("searchbox", { name: "기능 검색" });
+    const filename = "FinalMerge.swift";
+    const searchResponse = await page.request.get("/api/search?repository=photo-repo&q=" + encodeURIComponent(filename));
+    const found = await searchResponse.json();
+    const result = found.matches.find(item => item.path === secondFile);
+    assert.ok(result, JSON.stringify(found));
+    await search.fill(filename);
+    await search.press("Enter");
+    const match = page.getByRole("list", { name: "기능 검색 결과" }).getByRole("button", { name: /FinalMerge.swift/ });
+    await match.first().click();
+    await page.locator("#world-map").getByRole("button", { name: filename, exact: true }).click();
+    await page.getByRole("dialog", { name: "코드 원문" }).getByText("return 39", { exact: false }).waitFor();
+    assert.equal(await readFile(join(repository, secondFile), "utf8"), gitAt(repository, "show", second + ":" + secondFile) + "\n");
+    assert.equal((await protocol()).filter(({ method, text }) => method === "turn/start" && text === "커밋하고 푸시해서 PR 열어 줘").length, 1);
+    if (!restart) {
+      const teammate = join(root, "teammate");
+      gitAt(root, "clone", "--quiet", "--branch", "main", bare, teammate);
+      const unrelated = join(photoRegion, "Teammate.swift");
+      const collision = "local-map-only.txt";
+      const exclude = gitAt(repository, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude");
+      await writeFile(exclude, (await readFile(exclude, "utf8")) + "\n/" + collision + "\n");
+      await writeFile(join(repository, collision), "보존할 지도 폴더 파일\n");
+      await writeFile(join(teammate, unrelated), "enum Teammate { static let version = 67 }\n");
+      await writeFile(join(teammate, collision), "팀원이 새로 추적한 파일\n");
+      commit(teammate, "다른 팀원의 작업");
+      gitAt(teammate, "push", "--quiet", "origin", "main");
+      const query = "/api/search?repository=photo-repo&q=Teammate.swift";
+      assert.equal((await (await page.request.get(query)).json()).matches.some(({ path }) => path === unrelated), false);
+      await writeFile(remoteTick, "");
+      await waitForState("/api/group", state => JSON.stringify(state).includes("같은 경로의 로컬 파일"));
+      assert.equal(await readFile(join(repository, collision), "utf8"), "보존할 지도 폴더 파일\n");
+      await rm(join(repository, collision));
+      await waitForState(query, state => state.matches.some(({ path }) => path === unrelated));
+      assert.equal(await button("A").count(), 0);
+      assert.equal(await readFile(preserved, "utf8"), "B에만 남은 미커밋 변경\n");
+    }
+  });
+}

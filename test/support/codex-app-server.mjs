@@ -200,7 +200,7 @@ async function handle(line, client) {
       } else respond({ data: [...thread.turns].reverse(), nextCursor: null });
     } else if (method === "thread/inject_items") {
       const thread = threads[params.threadId];
-      assert.ok(thread.cwd === project || thread.cwd === join(root, "tasks", "photo"));
+      assert.ok(thread.cwd === project || dirname(thread.cwd) === join(root, "tasks"));
       const [{ type, role, content }] = params.items;
       assert.equal(type, "message");
       assert.equal(role, "developer");
@@ -232,6 +232,7 @@ async function handle(line, client) {
         assert.ok(text.includes(JSON.stringify(thread.projectFlowLocation)));
       }
       thread.canReportCompletion = text.includes("[[worldmap-task-completed]]");
+      thread.canTrackRemote = text.includes("[[worldmap-remote-finish-ready]]");
       const preparation = /GET (\/api\/task-preparation\?\S+)를 조회합니다[^\n]*계획 버전 ([a-f0-9]{64})을 대조/.exec(text);
       thread.preparation = preparation && { route: preparation[1], planVersion: preparation[2] };
       if (thread.cwd !== project) {
@@ -290,6 +291,27 @@ async function handle(line, client) {
         }
         await record({ method: "implementation-prepared", threadId: thread.id, planVersion });
         await complete(thread, turn, "이 작업의 전용 공간을 준비했습니다.");
+        return;
+      }
+      if (text === "커밋하고 푸시해서 PR 열어 줘") {
+        assert.ok(thread.canTrackRemote && dirname(thread.cwd) === join(root, "tasks"));
+        const task = JSON.parse(await readFile(join(thread.cwd, "worldmap-task.json"), "utf8"));
+        const path = join(thread.cwd, task.phases[0].file);
+        const phase = JSON.parse(await readFile(path, "utf8"));
+        assert.equal(phase.changes.length, 2);
+        for (const [index, change] of phase.changes.entries()) {
+          change.pullRequests = [{ repository: "worldmap-fixture/photos", number: index + 1 }];
+        }
+        await writeFile(path, JSON.stringify(phase));
+        await complete(thread, turn, "검증용 PR 두 건을 계획에 연결했습니다.\n\n[[worldmap-remote-finish-ready]]");
+        return;
+      }
+      if (text === "원격 마무리 대기 중 A 계획 검토") {
+        const deadline = Date.now() + 17_000;
+        while (!await control("release-review") && Date.now() < deadline) await wait(50);
+        assert.ok(await control("release-review"));
+        await access(join(thread.cwd, "worldmap-task.json"));
+        await complete(thread, turn, "A 계획을 검토했습니다.");
         return;
       }
       if (text === "검증 완료 신호만" || text === "검증 병합과 정리") {
