@@ -2385,7 +2385,7 @@ test("await의 정상 진행과 함수 실패를 구분하고 지원하지 않�
 
   for (const unsupported of [
     "consume(await read());", "await consume(await read());", "if (await read()) return 1;",
-    "try { await read(); } finally { cleanup(); }", "for (const item of items) { return await read(item); }",
+    "try { await read(); } finally { cleanup(); }", "for (const item of items) { return await read(await item); }",
     "for await (const item of items) { await read(item); }",
     "try { const [item = await read()] = []; } catch { recover(); }",
     "for (const [item = await read()] of items) record(item);",
@@ -2496,7 +2496,7 @@ test("finally 정리 뒤 기존 반환과 오류 처리를 각각 재개한다",
   assert.ok(unreachable.steps.every(step => step.id.startsWith("async-v1:")));
   for (const body of [
     "try { await read(); } finally { await close(); await release(); }",
-    "try { await read(); } catch { report(); } finally { await close(); }",
+    "try { await read(); } catch ({ message }) { report(message); } finally { await close(); }",
     "for (const item of items) { try { await read(item); } finally { await close(); } }",
   ]) {
     const unsupported = await analyze("async function checkout(items) { " + body + " }");
@@ -2584,7 +2584,7 @@ test("반복 본문의 await가 실패하면 가장 안쪽 반복부터 정리�
     "async function run(orders) { for (const order of orders) { save(order); } await flush(); }",
     "async function run(orders) { for (const order of orders) { save(order); } return; }",
     "async function run(orders) { for await (const order of orders) { await read(order); } }",
-    "async function run(orders) { for (const order of orders) { return await read(order); } }",
+    "async function run(orders) { for (const order of orders) { return await read(await order); } }",
   ]) {
     const flow = await analyze(old);
     assert.ok(flow.steps.every(step => step.id.startsWith("async-v1:")), old);
@@ -2640,6 +2640,56 @@ test("반복을 중단하거나 반환할 때 종료가 실패하면 보류된 �
     assert.ok(destinations(diagram, "중단 전 반복 종료 처리 (items)")
       .some(([condition, label]) => condition === "반복의 종료 처리에 실패할 때" && label === ending));
   }
+});
+
+test("반복의 반환 대기와 catch를 거친 뒤 finally가 기존 결과를 정리한다", async () => {
+  const path = "orders.js";
+  const node = { id: "javascript:" + path + ":run", kind: "function", path, line: 1, label: "run" };
+  const source = `async function run(items, stop, recover) {
+  try {
+    for (const item of items) {
+      if (stop) return await read(item);
+      await record(item);
+    }
+    await flush();
+  } catch (error) {
+    if (recover) return 2;
+    throw error;
+  } finally {
+    await release();
+  }
+  return 3;
+}`;
+  const diagram = await analyzeScriptImplementation(node, async () => source, async () => []);
+  const loopError = "실패 후 반복 종료 처리 (items)";
+  const loopReturn = "반환 전 반복 종료 처리 (items)";
+  const pendingReturn = "반환 준비 (return await read(item);)";
+  const normalFinally = "정상 진행 후 정리 (await release())";
+  const returnFinally = "반환 전 정리 (await release())";
+  const failureFinally = "실패 후 정리 (await release())";
+  const finalError = "함수가 반환한 Promise 거절";
+  const caught = "catch (error)";
+  const leadsTo = (from, ...expected) => assert.deepEqual(destinations(diagram, from).sort(), expected.sort(), from);
+  leadsTo("await read(item)", ["대기가 정상 완료된 뒤", pendingReturn], ["대상 평가 또는 대기에 실패할 때", loopError]);
+  leadsTo(pendingReturn, [undefined, loopReturn]);
+  leadsTo(loopReturn, ["반복의 종료 처리가 정상 완료된 뒤", returnFinally], ["반복의 종료 처리에 실패할 때", caught]);
+  leadsTo(loopError, ["반복 종료 처리 후 기존 오류 전달", caught]);
+  leadsTo("await flush()", ["대기가 정상 완료된 뒤", normalFinally], ["대상 평가 또는 대기에 실패할 때", caught]);
+  leadsTo("반환 준비 (return 2;)", [undefined, returnFinally]);
+  leadsTo("throw error;", ["예외를 던질 때", failureFinally]);
+  leadsTo(normalFinally, ["정리가 정상 완료된 뒤", "return 3;"], ["정리 대상 평가 또는 대기에 실패할 때", finalError]);
+  leadsTo(returnFinally, ["정리가 정상 완료된 뒤", "보류한 반환 처리 재개"], ["정리 대상 평가 또는 대기에 실패할 때", finalError]);
+  leadsTo(failureFinally, ["정리가 정상 완료돼 기존 오류를 전달할 때", finalError],
+    ["정리 대상 평가 또는 대기에 실패할 때", finalError]);
+  for (const label of [normalFinally, returnFinally, failureFinally]) {
+    assert.equal(diagram.steps.find(step => step.label === label).line, 12);
+  }
+  assert.ok(diagram.steps.every(step => step.id.startsWith("async-catch-finally-v1:")));
+
+  const returning = await analyzeScriptImplementation(node, async () =>
+    "async function run(items) { for (const item of items) return await item; }", async () => []);
+  assert.ok(returning.steps.every(step => step.id.startsWith("async-loop-return-v1:")));
+  assert.deepEqual(destinations(returning, "보류한 반환 처리 재개"), []);
 });
 
 for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]) {
@@ -2808,7 +2858,7 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
 }
 
 for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]) {
-  test(language + " 작업에서 finally의 경로별 정리를 예정 흐름과 비교한다", { timeout: 35_000 }, async t => {
+  test(language + " 작업에서 catch와 finally 및 반복의 반환 대기를 예정 흐름과 비교한다", { timeout: 35_000 }, async t => {
     const { root, project, after } = await makeWorkspace(t);
     const repository = join(root, "orders");
     const tasks = join(root, "tasks");
@@ -2820,16 +2870,22 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
     execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
     await writeFile(join(config, "repository.json"), JSON.stringify({ id: "orders", path: repository }));
     const file = "checkout." + extension;
-    const type = extension === "ts" ? ": { read(): Promise<string>; close(): Promise<void> }" : "";
-    await writeFile(join(repository, file), [
-      "export async function checkout(file" + type + ") {",
+    const type = extension === "ts" ? ": { read(entry: string): Promise<string>; reload(entry: string): Promise<string>; close(): Promise<void> }" : "";
+    const entries = extension === "ts" ? ": string[]" : "";
+    const source = [
+      "export async function checkout(file" + type + ", entries" + entries + ") {",
       "  try {",
-      "    return await file.read();",
+      "    for (const entry of entries) {",
+      "      return await file.read(entry);",
+      "    }",
+      "  } catch (error) {",
+      "    throw error;",
       "  } finally {",
       "    await file.close();",
       "  }",
       "}",
-    ].join("\n"));
+    ].join("\n");
+    await writeFile(join(repository, file), source);
 
     const server = await startServer(project, undefined, ["--tasks-dir", tasks]);
     after.push(() => server.stop());
@@ -2840,9 +2896,13 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
     const { diagram, flowBasis } = await publishedFlow(page, "orders", file, "checkout");
     const returning = diagram.steps.find(step => step.label === "반환 전 정리 (await file.close())");
     const failing = diagram.steps.find(step => step.label === "실패 후 정리 (await file.close())");
-    assert.equal(returning?.line, 5);
-    assert.equal(failing?.line, 5);
+    assert.equal(returning?.line, 9);
+    assert.equal(failing?.line, 9);
     assert.notEqual(returning.id, failing.id);
+    assert.deepEqual(destinations(diagram, "실패 후 반복 종료 처리 (entries)"), [
+      ["반복 종료 처리 후 기존 오류 전달", "catch (error)"],
+    ]);
+    assert.deepEqual(destinations(diagram, "throw error;"), [["예외를 던질 때", failing.label]]);
     const target = { id: "checkout", kind: "existing", workspace: "orders", file, name: "checkout" };
     const fromSource = id => ({ target: "checkout", id });
     const task = {
@@ -2907,15 +2967,24 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
     await page.getByRole("button", { name: "현재 구현 보기", exact: true }).click();
     const current = page.locator("#task-current-panel");
     const sourceWindow = current.getByRole("dialog", { name: "코드 원문" });
-    for (const cleanup of [returning, failing]) {
-      await current.locator(".task-step").getByText(cleanup.label, { exact: true }).click();
-      await sourceWindow.locator(".node-source-highlight").getByText("await file.close();", { exact: true }).waitFor();
-      assert.ok((await sourceWindow.locator("#node-source-location").textContent()).endsWith(file + ":5"));
+    for (const [label, snippet, line] of [
+      [returning.label, "await file.close();", 9], [failing.label, "await file.close();", 9],
+      ["await file.read(entry)", "return await file.read(entry);", 4],
+    ]) {
+      await current.locator(".task-step").getByText(label, { exact: true }).click();
+      await sourceWindow.locator(".node-source-highlight").getByText(snippet, { exact: true }).waitFor();
+      assert.ok((await sourceWindow.locator("#node-source-location").textContent()).endsWith(file + ":" + line));
       await page.keyboard.press("Escape");
     }
     if (screenshots) await page.screenshot({ path: join(screenshots, language + "-current.png") });
+    await atomicSave(join(repository, file), source.replace("await file.read(entry)", "await file.reload(entry)"));
+    const updated = await publishedFlow(page, "orders", file, "checkout", result => result.flowBasis !== flowBasis);
+    await planned.getByText(/기준 코드와 계획 갱신/).waitFor();
+    task.workspaces[0].flowBases[language] = updated.flowBasis;
+    await atomicSave(taskFile, JSON.stringify(task));
+    await current.locator(".task-step").getByText("await file.reload(entry)", { exact: true }).waitFor();
     assert.equal(navigations, 1);
-    t.diagnostic("Chrome " + browser.version() + "에서 경로별 정리, 예정 변경, 같은 원문과 기존 참조 갱신 확인");
+    t.diagnostic("Chrome " + browser.version() + "에서 반복 반환 대기, catch와 finally, 예정 변경, 원문과 같은 탭 갱신 확인");
   });
 }
 

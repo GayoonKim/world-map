@@ -370,7 +370,9 @@ export async function analyzeScriptImplementation(
     let hasLoopFlow = false;
     let hasLoopAwaitFlow = false;
     let hasLoopExitFlow = false;
+    let hasLoopReturnAwaitFlow = false;
     let hasFinallyFlow = false;
+    let hasCatchFinallyFlow = false;
     const sites: { line: number; step: FlowStep; awaited: boolean }[] = [];
     const callCounts = new Map<number, number>();
     function countCall(node: ts.Node): void {
@@ -449,7 +451,11 @@ export async function analyzeScriptImplementation(
     function returnExpressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope): Incoming[] {
       const value = withoutParentheses(expression);
       if (!scope.returns || primitiveLiteral(value) ||
-          containsRuntimeSyntax(value, ts.isAwaitExpression)) return expressionFlow(expression, incoming, scope, !scope.breaks);
+          containsRuntimeSyntax(value, ts.isAwaitExpression)) {
+        const evaluated = expressionFlow(expression, incoming, scope, true);
+        if (asyncFunction && scope.breaks && evaluated.length && ts.isAwaitExpression(value)) hasLoopReturnAwaitFlow = true;
+        return evaluated;
+      }
       const line = lineOf(value.getSourceFile(), value);
       const label = "반환식 평가 (" + shortText(value) + ")";
       if (!ts.isIdentifier(value) && !ts.isPropertyAccessExpression(value) &&
@@ -471,18 +477,33 @@ export async function analyzeScriptImplementation(
       else add(undefined, "보류한 반환 처리 재개", returning);
     }
 
-    function advanceFinally(body: ts.Block, cleanup: ts.AwaitExpression, incoming: Incoming[],
-      scope: FlowScope, outerFailures: Incoming[]): Incoming[] {
+    function advanceCatch(body: ts.Block, handler: ts.CatchClause, incoming: Incoming[], scope: FlowScope): Incoming[] {
+      const caught: Incoming[] = [];
+      const normal = advance(body, incoming, { ...scope, failures: caught });
+      if (!caught.length) return normal;
+      const binding = handler.variableDeclaration?.name;
+      const label = binding ? "catch (" + shortText(binding) + ")" : "catch";
+      const entry = add(lineOf(handler.getSourceFile(), handler), label, caught);
+      return entry ? normal.concat(advance(handler.block, [{ from: entry.id }], scope)) : normal;
+    }
+
+    function advanceFinally(statement: ts.TryStatement, cleanup: ts.AwaitExpression, incoming: Incoming[],
+      scope: FlowScope): Incoming[] {
       const before = diagram.steps.length;
       const failures: Incoming[] = [];
       const returns: Incoming[] = [];
-      const normal = advance(body, incoming, { ...scope, failures, returns });
+      const local = { ...scope, failures, returns };
+      const { tryBlock, catchClause } = statement;
+      const normal = catchClause ? advanceCatch(tryBlock, catchClause, incoming, local) : advance(tryBlock, incoming, local);
 
-      const continued = awaitFlow(cleanup, normal, outerFailures, "정상 진행 후 정리");
-      resumeReturn(awaitFlow(cleanup, returns, outerFailures, "반환 전 정리"), scope);
-      const failed = awaitFlow(cleanup, failures, outerFailures, "실패 후 정리");
-      for (const { from } of failed) outerFailures.push({ from, condition: "정리가 정상 완료돼 기존 오류를 전달할 때" });
-      hasFinallyFlow ||= diagram.steps.length !== before;
+      const continued = awaitFlow(cleanup, normal, scope.failures, "정상 진행 후 정리");
+      resumeReturn(awaitFlow(cleanup, returns, scope.failures, "반환 전 정리"), scope);
+      const failed = awaitFlow(cleanup, failures, scope.failures, "실패 후 정리");
+      for (const { from } of failed) scope.failures.push({ from, condition: "정리가 정상 완료돼 기존 오류를 전달할 때" });
+      if (diagram.steps.length !== before) {
+        hasFinallyFlow = true;
+        hasCatchFinallyFlow ||= !!catchClause;
+      }
       return continued;
     }
 
@@ -555,23 +576,22 @@ export async function analyzeScriptImplementation(
         }
         return [];
       }
-      if (asyncFunction && !scope.breaks && ts.isTryStatement(statement) && !statement.catchClause && statement.finallyBlock &&
-          !containsRuntimeSyntax(statement.tryBlock, child => ts.isIterationStatement(child, false))) {
-        const cleanup = cleanupAwait(statement.finallyBlock);
-        if (cleanup) return advanceFinally(statement.tryBlock, cleanup, incoming, scope, scope.failures);
-      }
-      if (!scope.breaks && ts.isTryStatement(statement) && !statement.finallyBlock && statement.catchClause) {
-        const handler = statement.catchClause;
-        const binding = handler.variableDeclaration?.name;
-        const hasAsyncFailure = asyncFunction && containsRuntimeSyntax(statement.tryBlock,
+      if (!scope.breaks && ts.isTryStatement(statement)) {
+        const { tryBlock, catchClause, finallyBlock } = statement;
+        const binding = catchClause?.variableDeclaration?.name;
+        const hasAsyncFailure = catchClause && asyncFunction && containsRuntimeSyntax(tryBlock,
           child => ts.isAwaitExpression(child) || ts.isThrowStatement(child));
-        if ((!binding || ts.isIdentifier(binding)) && (hasAsyncFailure || containsLoopExit(statement.tryBlock))) {
+        const canCatch = catchClause && (!binding || ts.isIdentifier(binding)) &&
+          (hasAsyncFailure || containsLoopExit(tryBlock));
+        if (finallyBlock && asyncFunction) {
+          const cleanup = cleanupAwait(finallyBlock);
+          if (cleanup && (catchClause ? canCatch :
+            !containsRuntimeSyntax(tryBlock, child => ts.isIterationStatement(child, false)))) {
+            return advanceFinally(statement, cleanup, incoming, scope);
+          }
+        } else if (!finallyBlock && catchClause && canCatch) {
           hasLoopExitFlow ||= !hasAsyncFailure;
-          const caught: Incoming[] = [];
-          const normal = advance(statement.tryBlock, incoming, { ...scope, failures: caught });
-          if (!caught.length) return normal;
-          const entry = add(lineOf(handler.getSourceFile(), handler), binding ? "catch (" + shortText(binding) + ")" : "catch", caught);
-          return entry ? normal.concat(advance(handler.block, [{ from: entry.id }], scope)) : normal;
+          return advanceCatch(tryBlock, catchClause, incoming, scope);
         }
       }
       if (asyncFunction && !scope.breaks && ts.isThrowStatement(statement) &&
@@ -661,7 +681,11 @@ export async function analyzeScriptImplementation(
     active.delete(node.id);
     if (asyncFunction || hasLoopFlow || hasLoopExitFlow) {
       // 이전 계획의 참조가 새 분석 단계에 잘못 연결되는 것을 막습니다.
-      const prefix = hasLoopExitFlow ? "loop-exit-v1:" : hasLoopAwaitFlow ? "async-loop-await-v1:" : hasFinallyFlow ? "async-finally-v1:"
+      const prefix = hasCatchFinallyFlow ? "async-catch-finally-v1:"
+        : hasLoopReturnAwaitFlow ? "async-loop-return-v1:"
+        : hasLoopExitFlow ? "loop-exit-v1:"
+        : hasLoopAwaitFlow ? "async-loop-await-v1:"
+        : hasFinallyFlow ? "async-finally-v1:"
         : asyncFunction ? "async-v1:" : "for-of-v1:";
       for (const step of diagram.steps) step.id = prefix + step.id;
       for (const link of diagram.links) {
