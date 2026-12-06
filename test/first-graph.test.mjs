@@ -17,6 +17,7 @@ import { openCurrentFlow, taskFlowRequestPath } from "../dist/current-flow.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { composePreview, parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
 import { analyzeSwift, analyzeSwiftFlow, analyzeSwiftImplementation } from "../dist/swift.js";
+import { analyzeScriptImplementation } from "../dist/typescript.js";
 import { projectKeyFlow } from "../dist/project-flow.js";
 import { startEventStreamProxy } from "./support/event-stream-proxy.mjs";
 
@@ -2268,6 +2269,219 @@ export function ambiguous(items${typeAnnotation}) {
   await current.locator("#task-current-flow").getByRole("button", { name: swift.diagram.steps[0].label, exact: true }).waitFor();
   assert.equal(navigations, 1);
   t.diagnostic(`Chrome ${browser.version()}에서 현재, 예정 흐름, 원문, 언어별 기준 유지와 복원을 같은 탭에서 확인`);
+}
+
+test("중첩 반복의 break와 함수 반환 및 미해석 제어의 후속 경로를 구별한다", async () => {
+  const source = `function checkout(items, group) {
+  for (const item of items) {
+    for (const value of group) {
+      if (value < 0) break;
+      if (value > 0) return "stopped";
+      continue;
+    }
+    record(item);
+  }
+  return "done";
+}`;
+  const node = { id: "javascript:checkout.js:checkout", kind: "function", path: "checkout.js", line: 1, label: "checkout" };
+  const diagram = await analyzeScriptImplementation(node, async () => source, async () => []);
+  const step = label => {
+    const match = diagram.steps.find(step => step.label === label);
+    assert.ok(match, `현재 흐름에서 ${label} 단계를 찾을 수 없습니다.`);
+    return match;
+  };
+  const outgoing = label => diagram.links.filter(link => link.from === step(label).id);
+  assert.deepEqual(outgoing("break;").map(link => link.to), [step("record(item)").id]);
+  assert.deepEqual(outgoing("record(item)").map(link => link.to), [step("items의 항목을 하나씩 순회").id]);
+  assert.equal(outgoing('return "stopped";').length, 0);
+  assert.equal(outgoing("continue;").length, 0);
+  assert.match(step("continue;").unresolved, /실행 흐름은 확인할 수 없습니다/);
+  const unreachable = await analyzeScriptImplementation(node, async () => `function checkout(items) {
+  return "done";
+  for (const item of items) record(item);
+}`, async () => []);
+  assert.deepEqual(unreachable.steps.map(({ id }) => id), ["0", "1"]);
+  assert.deepEqual(unreachable.links, [{ id: "0", from: "0", to: "1" }]);
+});
+
+for (const language of ["TypeScript", "JavaScript"]) {
+  test(`${language} 작업에서 반복과 종료 경로를 예정 흐름과 비교한다`, { timeout: 35_000 },
+    t => verifyScriptLoopComparison(t, language));
+}
+
+async function verifyScriptLoopComparison(t, language) {
+  const { root, project, after } = await makeWorkspace(t);
+  const tasks = join(root, "tasks");
+  const folder = join(tasks, "checkout");
+  const config = join(project, ".worldmap");
+  const repository = join(root, "orders");
+  const typescript = language === "TypeScript";
+  const key = typescript ? "typescript" : "javascript";
+  const extension = typescript ? "ts" : "js";
+  const file = `checkout.${extension}`;
+  const helper = `validate.${extension}`;
+  const itemType = typescript ? ": number" : "";
+  await mkdir(folder, { recursive: true });
+  await mkdir(config);
+  await mkdir(repository);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  await writeFile(join(config, "repository.json"), JSON.stringify({ id: "orders", path: repository }));
+  await writeFile(join(repository, file), `import { validate } from "./validate.js";
+export function checkout(items${typescript ? ": number[]" : ""}, inspect${typescript ? ": boolean" : ""}) {
+  if (inspect) {
+    for (const item of items) {
+      if (!validate(item)) {
+        break;
+      }
+      record(item);
+    }
+    return finish();
+  }
+  return "skipped";
+}
+function record(item${itemType}) {
+  return item;
+}
+function finish() {
+  return "finished";
+}
+`);
+  await writeFile(join(repository, helper), `export function validate(item${itemType}) {
+  return item > 0;
+}
+`);
+
+  const server = await startServer(project, undefined, ["--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, baseURL: server.url });
+  page.setDefaultTimeout(7_000);
+  const screenshots = process.env.WORLDMAP_SCRIPT_LOOP_QA_DIR;
+  const capture = name => screenshots && page.screenshot({ path: join(screenshots, `${key}-${name}.png`) });
+  const { diagram, flowBasis } = await publishedFlow(page, "orders", file, "checkout");
+  const step = label => {
+    const value = diagram.steps.find(step => step.label === label);
+    assert.ok(value, `현재 흐름에서 ${label} 단계를 찾을 수 없습니다.`);
+    return value;
+  };
+  const loop = step("items의 항목을 하나씩 순회");
+  const validate = step("validate(item)");
+  const condition = step("조건 확인 (!validate(item))");
+  const record = step("record(item)");
+  const breakStep = step("break;");
+  const finish = step("finish()");
+  const edge = (from, to, condition) => diagram.links.find(link =>
+    link.from === from.id && link.to === to.id && link.condition === condition);
+  assert.ok(edge(loop, validate, "항목을 가져와 바인딩을 마친 뒤"));
+  assert.ok(edge(loop, finish, "더 가져올 항목이 없을 때"));
+  assert.ok(edge(condition, record, "거짓"));
+  assert.ok(edge(condition, breakStep, "참"));
+  assert.ok(edge(breakStep, finish, "반복의 종료 처리가 정상 완료된 뒤"));
+  assert.equal(diagram.links.filter(link => link.from === breakStep.id).length, 1);
+  const repeat = edge(record, loop, "다음 항목 확인");
+  assert.ok(repeat);
+  assert.equal(validate.implementation.path, helper);
+  assert.deepEqual(validate.implementation.steps.map(({ id }) => id), ["0", "1"]);
+  assert.equal(loop.line, 4);
+  assert.equal(breakStep.line, 6);
+
+  const id = value => `code-${value}`;
+  const fromSource = id => ({ target: "checkout", id });
+  const taskFile = join(folder, "worldmap-task.json");
+  const task = {
+    schemaVersion: 1, id: "checkout", title: `${language} 반복 비교`, changesExistingBehavior: true,
+    workspaces: [{ id: "orders", repositoryId: "orders", path: "code/orders", flowBases: { [key]: flowBasis } }],
+    initial: {
+      entry: id(diagram.steps[0].id),
+      targets: [{ id: "checkout", kind: "existing", workspace: "orders", file, name: "checkout" }],
+      steps: diagram.steps.map(step => ({ id: id(step.id), label: step.label, sourceStep: fromSource(step.id) })),
+      links: diagram.links.map(link => ({
+        id: id(link.id), from: id(link.from), to: id(link.to), condition: link.condition, sourceLink: fromSource(link.id),
+      })),
+    },
+    phases: [{ id: "inventory", title: "반복에 재고 확인 추가", file: "worldmap-plan-inventory.json", dependsOn: [] }],
+  };
+  const phaseFile = join(folder, task.phases[0].file);
+  const phase = {
+    id: "inventory", summary: "다음 항목으로 진행하기 전에 재고를 확인합니다.", currentFlowTarget: "checkout",
+    steps: [{ id: "inventory", label: "재고 확인" }],
+    links: [{ id: "check-inventory", from: id(record.id), to: "inventory" },
+      { id: "repeat-after-check", from: "inventory", to: id(loop.id), condition: "다음 항목 확인" }],
+    changes: [{ id: "inventory-check", reason: "각 항목의 재고를 확인합니다.", effects: [
+      { operation: "remove", entity: "link", id: id(repeat.id) },
+      { operation: "add", entity: "step", id: "inventory" },
+      { operation: "add", entity: "link", id: "check-inventory" },
+      { operation: "add", entity: "link", id: "repeat-after-check" },
+    ] }],
+  };
+  const reviewedBasis = createHash("sha256").update(JSON.stringify([
+    `${key}-v1`,
+    await Promise.all([file, helper].sort().map(async path =>
+      [path, createHash("sha256").update(await readFile(join(repository, path))).digest("hex")])),
+    [],
+  ])).digest("hex");
+  assert.equal(flowBasis, reviewedBasis);
+  const oldTask = {
+    ...task,
+    workspaces: [{ ...task.workspaces[0], flowBases: { [key]: reviewedBasis } }],
+    initial: {
+      ...task.initial,
+      entry: "start",
+      steps: [
+        { id: "start", label: "주문 검토", sourceStep: fromSource("0") },
+        { id: "inspect", label: "검사 조건 확인", sourceStep: fromSource("1") },
+        { id: "skip", label: "기존 계획의 건너뜀", sourceStep: fromSource("3") },
+      ],
+      links: [
+        { id: "begin", from: "start", to: "inspect", sourceLink: fromSource("0") },
+        { id: "skip", from: "inspect", to: "skip", condition: "거짓" },
+      ],
+    },
+  };
+  await writeFile(phaseFile, JSON.stringify({ id: phase.id, summary: phase.summary, currentFlowTarget: phase.currentFlowTarget, changes: [] }));
+  await atomicSave(taskFile, JSON.stringify(oldTask));
+
+  let navigations = 0;
+  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  await page.goto(server.url);
+  await showTasks(page);
+  await page.getByRole("button", { name: task.title, exact: true }).click();
+  const planned = page.locator("#task-planned-panel");
+  const current = page.locator("#task-current-panel");
+  const updateReferences = planned.getByText(/계획에서 지정한 일부 코드 흐름을 연결할 수 없습니다/);
+  await updateReferences.waitFor();
+  await planned.locator(".task-step").getByText("기존 계획의 건너뜀", { exact: true }).waitFor();
+  assert.equal(await planned.locator(".task-step").getByText("validate(item)", { exact: true }).count(), 0);
+  await capture("old-references");
+
+  await atomicSave(phaseFile, JSON.stringify(phase));
+  await atomicSave(taskFile, JSON.stringify(task));
+  await planned.locator(".task-step[data-change='add']").getByText("재고 확인", { exact: true }).waitFor();
+  await updateReferences.waitFor({ state: "hidden" });
+  assert.deepEqual(await planned.locator(".task-branch[data-change='add'] strong").allTextContents(), ["재고 확인", loop.label]);
+  await capture("planned");
+
+  await page.getByRole("button", { name: "현재 구현 보기", exact: true }).click();
+  await current.getByText("다음 항목 확인 →", { exact: true }).waitFor();
+  await current.getByText("더 가져올 항목이 없을 때 →", { exact: true }).waitFor();
+  await current.getByText("반복의 종료 처리가 정상 완료된 뒤 →", { exact: true }).waitFor();
+  assert.equal(await current.getByText("재고 확인", { exact: true }).count(), 0);
+  await capture("current");
+
+  const sourceWindow = current.getByRole("dialog", { name: "코드 원문" });
+  for (const { label, line } of [loop, breakStep]) {
+    await current.getByRole("button", { name: label, exact: true }).click();
+    const expectedSource = line === loop.line ? /for \(const item of items\)/ : /break;/;
+    await sourceWindow.locator(".node-source-highlight").getByText(expectedSource).waitFor();
+    assert.ok((await sourceWindow.locator("#node-source-location").textContent()).endsWith(`${file}:${line}`));
+    await capture(line === loop.line ? "loop-source" : "break-source");
+    await page.keyboard.press("Escape");
+  }
+  await page.getByRole("button", { name: "예정 흐름 보기", exact: true }).click();
+  await planned.locator(".task-step[data-change='add']").getByText("재고 확인", { exact: true }).waitFor();
+  assert.equal(navigations, 1);
+  t.diagnostic(`Chrome ${browser.version()}에서 예전 계획 보존과 참조 복구, 반복과 종료, 예정 변경과 원문을 같은 탭에서 확인`);
 }
 
 test("구현 승인은 수정 대상만 준비하며 작업 화면은 같은 공개본과 계획 변경을 비교한다", { timeout: 40_000 }, async (t) => {

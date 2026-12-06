@@ -329,6 +329,7 @@ export async function analyzeScriptImplementation(
     const declaration = topLevelFunctions(source).find(item => item.name.text === node.label && lineOf(source, item) === node.line);
     if (!declaration || declaration.asteriskToken || (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Async)) return;
     const diagram: FlowDiagram = { path: node.path, sourceNode: node.id, steps: [], links: [] };
+    let hasLoopFlow = false;
     const sites: { line: number; step: FlowStep }[] = [];
     const callCounts = new Map<number, number>();
     function countCall(node: ts.Node): void {
@@ -340,6 +341,10 @@ export async function analyzeScriptImplementation(
     for (const parameter of declaration.parameters) visitRuntimeSyntax(parameter, countCall);
     visitRuntimeSyntax(declaration.body, countCall);
 
+    function connect(incoming: Incoming[], to: string): void {
+      for (const edge of incoming) diagram.links.push({ id: String(diagram.links.length), ...edge, to });
+    }
+
     function add(line: number, label: string, incoming: Incoming[], unresolved?: string): FlowStep | undefined {
       if (remaining <= 0) {
         diagram.summary = "분석 단계 한도까지 표시했습니다.";
@@ -348,7 +353,7 @@ export async function analyzeScriptImplementation(
       remaining--;
       const step = { id: String(diagram.steps.length), line, label, unresolved };
       diagram.steps.push(step);
-      for (const edge of incoming) diagram.links.push({ id: String(diagram.links.length), ...edge, to: step.id });
+      connect(incoming, step.id);
       return step;
     }
 
@@ -368,18 +373,41 @@ export async function analyzeScriptImplementation(
       return containsInvocation(expression, directCall(expression)) ? "이 식 안의 실행 순서는 확인할 수 없습니다." : undefined;
     }
 
-    function advance(statement: ts.Statement, incoming: Incoming[]): Incoming[] {
+    function advance(statement: ts.Statement, incoming: Incoming[], breaks?: Incoming[]): Incoming[] {
       if (!incoming.length) return [];
-      if (ts.isBlock(statement)) return sequence(statement.statements, incoming);
+      if (ts.isBlock(statement)) return sequence(statement.statements, incoming, breaks);
       const line = lineOf(statement.getSourceFile(), statement);
       if (ts.isIfStatement(statement)) {
         const edges = expressionCall(statement.expression, incoming);
         if (!edges.length) return [];
         const step = add(line, `조건 확인 (${shortText(statement.expression)})`, edges, unmodeledExpression(statement.expression));
         if (!step) return [];
-        const yes = advance(statement.thenStatement, [{ from: step.id, condition: "참" }]);
+        const yes = advance(statement.thenStatement, [{ from: step.id, condition: "참" }], breaks);
         const no = [{ from: step.id, condition: "거짓" }];
-        return yes.concat(statement.elseStatement ? advance(statement.elseStatement, no) : no);
+        return yes.concat(statement.elseStatement ? advance(statement.elseStatement, no, breaks) : no);
+      }
+      if (ts.isForOfStatement(statement) && !statement.awaitModifier &&
+          !(statement.initializer.flags & ts.NodeFlags.Using)) {
+        const { expression, initializer } = statement;
+        const item = ts.isVariableDeclarationList(initializer) ? initializer.declarations[0]?.name : initializer;
+        const unresolved = [unmodeledExpression(expression),
+          item && ts.isIdentifier(item) ? undefined : "항목을 바인딩하는 상세 흐름은 확인할 수 없습니다."].filter(Boolean).join(" ");
+        const edges = expressionCall(expression, incoming);
+        if (!edges.length) return [];
+        const loop = add(line, `${shortText(expression)}의 항목을 하나씩 순회`, edges, unresolved || undefined);
+        hasLoopFlow ||= loop !== undefined || edges !== incoming;
+        if (!loop) return [];
+        const loopBreaks: Incoming[] = [];
+        const bodyEnds = advance(statement.statement, [{ from: loop.id, condition: "항목을 가져와 바인딩을 마친 뒤" }], loopBreaks);
+        connect(bodyEnds.map(({ from, condition }) => ({
+          from, condition: condition ? `${condition}, 다음 항목 확인` : "다음 항목 확인",
+        })), loop.id);
+        return [{ from: loop.id, condition: "더 가져올 항목이 없을 때" }, ...loopBreaks];
+      }
+      if (breaks && ts.isBreakStatement(statement) && !statement.label) {
+        const step = add(line, shortText(statement), incoming);
+        if (step) breaks.push({ from: step.id, condition: "반복의 종료 처리가 정상 완료된 뒤" });
+        return [];
       }
       if (ts.isReturnStatement(statement)) {
         const expression = statement.expression;
@@ -410,9 +438,9 @@ export async function analyzeScriptImplementation(
       return [];
     }
 
-    function sequence(statements: ts.NodeArray<ts.Statement>, incoming: Incoming[]): Incoming[] {
+    function sequence(statements: ts.NodeArray<ts.Statement>, incoming: Incoming[], breaks?: Incoming[]): Incoming[] {
       for (const statement of statements) {
-        incoming = advance(statement, incoming);
+        incoming = advance(statement, incoming, breaks);
         if (!incoming.length) break;
       }
       return incoming;
@@ -442,6 +470,16 @@ export async function analyzeScriptImplementation(
       }
     }
     active.delete(node.id);
+    if (hasLoopFlow) {
+      // 기존 계획의 숫자 참조가 새 반복 단계나 연결을 가리키지 않게 합니다.
+      const loopId = (id: string) => "for-of-v1:" + id;
+      for (const step of diagram.steps) step.id = loopId(step.id);
+      for (const link of diagram.links) {
+        link.id = loopId(link.id);
+        link.from = loopId(link.from);
+        link.to = loopId(link.to);
+      }
+    }
     return diagram;
   }
 
