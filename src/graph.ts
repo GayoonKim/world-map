@@ -50,7 +50,7 @@ export interface RepositorySearch {
 
 export interface FlowBases {
   flowBasis?: string;
-  flowBases?: { typescript: string };
+  flowBases?: { typescript?: string; javascript?: string };
 }
 
 export interface PublishedImplementation {

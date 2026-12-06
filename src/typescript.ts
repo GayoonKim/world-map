@@ -307,7 +307,7 @@ function containsInvocation(expression: ts.Expression, except?: ts.CallExpressio
   return found;
 }
 
-export async function analyzeTypeScriptImplementation(
+export async function analyzeScriptImplementation(
   entry: CodeNode,
   readSource: (path: string) => Promise<string | null>,
   calls: (node: CodeNode, lines: number[]) => Promise<{ line: number; target: CodeNode }[]>,

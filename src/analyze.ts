@@ -2,9 +2,9 @@ import { basename } from "node:path";
 import { createHash } from "node:crypto";
 import { assertCopyBasis, readPublishedImplementation, readPublishedSource, readGraph, readSourceSnapshot, readSwiftRulePaths, writeGraph, type SourceSnapshot } from "./database.js";
 import { prepareReplica } from "./replica.js";
-import { discoverSources, isAnalyzedSource, isScriptSource, isTypeScriptSource, readScopedSource, readSource } from "./sources.js";
+import { discoverSources, isAnalyzedSource, isJavaScriptSource, isScriptSource, isTypeScriptSource, readScopedSource, readSource } from "./sources.js";
 import { analyzeSwiftImplementation, collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph } from "./swift.js";
-import type { AnalysisRequest, AnalysisResult, Graph, SourceExcerpt } from "./graph.js";
+import type { AnalysisRequest, AnalysisResult, FlowBases, Graph, SourceExcerpt } from "./graph.js";
 
 const httpFileId = (path: string) => "http-file:" + path;
 
@@ -86,9 +86,9 @@ process.once("message", async (request: AnalysisRequest) => {
           const { source } = await readScopedSource(sourcePath, path, previousRulePaths, rootIdentity);
           return createHash("sha256").update(source).digest("hex") === expected ? source : null;
         };
-        if (isTypeScriptSource(node.path)) {
-          const { analyzeTypeScriptImplementation } = await import("./typescript.js");
-          return analyzeTypeScriptImplementation(node, read, calls);
+        if (isScriptSource(node.path)) {
+          const { analyzeScriptImplementation } = await import("./typescript.js");
+          return analyzeScriptImplementation(node, read, calls);
         }
         return analyzeSwiftImplementation(node, read, calls);
       });
@@ -124,15 +124,20 @@ process.once("message", async (request: AnalysisRequest) => {
       await writeGraph(databasePath, graph, snapshot, previous && previousGraph && { graph: previousGraph, snapshot: previous });
       parsedFiles += additionalParsedFiles;
     }
+    const rulePaths = [...snapshot.rulePaths].sort();
     const flowBasis = createHash("sha256").update(JSON.stringify([
-      snapshot.files.map(({ path, digest }) => [path, digest]).sort(),
-      [...snapshot.rulePaths].sort(),
+      snapshot.files.map(({ path, digest }) => [path, digest]).sort(), rulePaths,
     ])).digest("hex");
-    const typescriptFiles = snapshot.httpFiles.filter(({ path }) => isTypeScriptSource(path));
-    const flowBases = typescriptFiles.length ? { typescript: createHash("sha256").update(JSON.stringify([
-      "typescript-v1", typescriptFiles.map(({ path, digest }) => [path, digest]).sort(), [...snapshot.rulePaths].sort(),
-    ])).digest("hex") } : undefined;
-    result = { analysisId, ok: true, changed, parsedFiles, flowBasis, flowBases, replication };
+    const flowBases: NonNullable<FlowBases["flowBases"]> = {};
+    for (const [language, includes] of [["typescript", isTypeScriptSource], ["javascript", isJavaScriptSource]] as const) {
+      const files = snapshot.httpFiles.filter(({ path }) => includes(path));
+      if (!files.length) continue;
+      flowBases[language] = createHash("sha256").update(JSON.stringify([
+        `${language}-v1`, files.map(({ path, digest }) => [path, digest]).sort(), rulePaths,
+      ])).digest("hex");
+    }
+    result = { analysisId, ok: true, changed, parsedFiles, flowBasis,
+      flowBases: Object.keys(flowBases).length ? flowBases : undefined, replication };
   } catch (error) {
     result = {
       analysisId: request.analysisId, ok: false,
