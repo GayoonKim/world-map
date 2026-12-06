@@ -3029,6 +3029,123 @@ test("TypeScript 객체 메서드의 호출 대상을 찾아 검색과 저장을
   t.diagnostic("팩터리 반환 객체와 동명 메서드를 구별하고 타입 전용, 범위 밖, 타입 단언, 속성 덮어쓰기, 동적 키, 비동기 및 제너레이터 래퍼를 연결에서 제외하고 명시한 인터페이스의 실제 구현에 연결");
 });
 
+test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 갱신한다", { timeout: 40_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "javascript-client");
+  const backend = join(root, "javascript-api");
+  for (const path of [repository, backend]) {
+    await mkdir(path);
+    execFileSync("git", ["-C", path, "init", "--quiet"], { env: gitEnvironment });
+  }
+  const caller = [
+    'import { validatePrimary as validate, validateAlternate } from "./validate.js";',
+    'import { ignored } from "./ignored.js";',
+    'import { outside } from "../outside.js";',
+    'const { validateAlternate: fromCommonJS } = require("./validate.js");',
+    'export function checkoutOrder() { sanity(); return validate(); }',
+    'function sanity() { fetch("/validate", { method: "POST" }); }',
+    'export function unsupported(validate) { validate(); ignored(); outside(); fromCommonJS(); }',
+    '',
+  ].join("\n");
+  const primary = "export function validatePrimary() { return 10; }";
+  const alternate = "export function validateAlternate() { return 20; }";
+  const files = [
+    ["main.js", caller],
+    ["validate.js", primary + "\n" + alternate + "\n"],
+    ["legacy.ts", 'import { validatePrimary } from "./validate.js";\nexport function legacyCheck() { return validatePrimary(); }\n'],
+    ["validate.ts", primary.replace("10", "30") + "\n"],
+    ["Local.swift", "enum Local { static func local() -> Int { return 1 } }\n"],
+    ["ignored.js", "export function ignored() {}\n"],
+    [".worldmapignore", "/ignored.js\n"],
+  ];
+  await Promise.all(files.map(([path, text]) => writeFile(join(repository, path), text)));
+  await writeFile(join(root, "outside.js"), "export function outside() {}\n");
+  await writeFile(join(backend, "server.js"), [
+    'import express from "express";',
+    'const app = express();',
+    'app.post("/validate", (_req, res) => res.sendStatus(204));',
+    '',
+  ].join("\n"));
+
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  addRepository(server.url, backend);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(8_000);
+  let navigations = 0;
+  const errors = [];
+  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("pageerror", error => errors.push(error.message));
+  await page.goto(server.url);
+  const screenshots = process.env.WORLDMAP_JS_CALL_QA_DIR;
+  const map = page.locator("#world-map");
+  const links = page.locator("#map-relations");
+  await links.getByText("javascript-client → POST /validate → javascript-api", { exact: true }).waitFor({ state: "attached" });
+
+  const response = await page.request.get("/api/group");
+  assert.ok(response.ok());
+  const { graph } = (await response.json()).repositories[0];
+  function node(path, label) {
+    const item = graph.nodes.find(item => item.kind === "function" && item.path === path && item.label === label);
+    assert.ok(item, "함수 노드를 찾을 수 없습니다. " + path + " " + label);
+    return item.id;
+  }
+  const checkout = node("main.js", "checkoutOrder");
+  const sanity = node("main.js", "sanity");
+  const primaryId = node("validate.js", "validatePrimary");
+  const legacy = node("legacy.ts", "legacyCheck");
+  const typeScriptTarget = node("validate.ts", "validatePrimary");
+  node("Local.swift", "local()");
+  assert.ok(graph.nodes.every(item => item.path !== "ignored.js" && item.path !== "outside.js"));
+  assert.deepEqual(
+    graph.relations.filter(edge => edge.kind === "calls" && edge.path === "main.js")
+      .map(edge => [edge.from, edge.to, edge.line]).sort(),
+    [[checkout, sanity, 5], [checkout, primaryId, 5]].sort(),
+  );
+  assert.deepEqual(graph.relations.filter(edge => edge.kind === "calls" && edge.from === legacy).map(edge => edge.to), [typeScriptTarget]);
+
+  await page.locator("[data-search-repository]").filter({ hasText: "javascript-client" }).click();
+  const search = page.getByRole("searchbox", { name: "기능 검색" });
+  const results = page.getByRole("list", { name: "기능 검색 결과" });
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const code = dialog.locator("#node-source-code");
+  const primaryResult = results.getByRole("button").filter({ hasText: "validate.js:1" }).filter({ hasText: "validatePrimary" });
+  const alternateResult = results.getByRole("button").filter({ hasText: "validate.js:2" }).filter({ hasText: "validateAlternate" });
+  await search.fill("validate");
+  await search.press("Enter");
+  await primaryResult.click();
+  await code.getByText(primary, { exact: true }).waitFor();
+  const initialLink = links.getByText("checkoutOrder → validatePrimary (main.js:5)", { exact: true });
+  await initialLink.waitFor({ state: "attached" });
+  assert.ok(await map.locator("#map-edges").isVisible());
+
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  await map.getByRole("button", { name: "checkoutOrder", exact: true }).click();
+  await code.getByText("export function checkoutOrder() { sanity(); return validate(); }", { exact: true }).waitFor();
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  if (screenshots) await page.screenshot({ path: join(screenshots, "js-map-before.png") });
+  const changed = caller.replace("validatePrimary as validate, validateAlternate", "validateAlternate").replace("return validate()", "return validateAlternate()");
+  await atomicSave(join(repository, "main.js"), changed);
+  const updatedLink = links.getByText("checkoutOrder → validateAlternate (main.js:5)", { exact: true });
+  await updatedLink.waitFor({ state: "attached" });
+  assert.equal(await initialLink.count(), 0);
+  await alternateResult.waitFor();
+  if (screenshots) await page.screenshot({ path: join(screenshots, "js-map-after.png") });
+
+  await atomicSave(join(repository, "validate.js"), "\n" + alternate.replace("20", "21") + "\n");
+  await primaryResult.waitFor({ state: "detached" });
+  await alternateResult.click();
+  await code.getByText(alternate.replace("20", "21"), { exact: true }).waitFor();
+  await updatedLink.waitFor({ state: "attached" });
+  if (screenshots) await page.screenshot({ path: join(screenshots, "js-source-after.png") });
+  assert.equal(navigations, 1);
+  assert.deepEqual(errors, []);
+  t.diagnostic(JSON.stringify({ browser: browser.version(), navigations, source: "validate.js", before: "validatePrimary", after: "validateAlternate" }));
+});
+
 test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 때 같은 탭을 함께 갱신한다", { timeout: 55_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const web = join(root, "사진 웹");

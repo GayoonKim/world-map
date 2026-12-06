@@ -102,8 +102,8 @@ export async function discoverSources(root: string, includes: (path: string) => 
 
 export const isSwiftSource = (path: string): boolean => path.endsWith(".swift");
 export const isTypeScriptSource = (path: string): boolean => path.endsWith(".ts") && !path.endsWith(".d.ts");
-export const isHttpSource = (path: string): boolean => path.endsWith(".js") || isTypeScriptSource(path);
-export const isAnalyzedSource = (path: string): boolean => isSwiftSource(path) || isHttpSource(path);
+export const isScriptSource = (path: string): boolean => path.endsWith(".js") || isTypeScriptSource(path);
+export const isAnalyzedSource = (path: string): boolean => isSwiftSource(path) || isScriptSource(path);
 export { readRegularFile as readSource };
 
 // 선택한 파일에 이르는 폴더와 그 경로에 적용되는 제외 규칙만 확인한다.
