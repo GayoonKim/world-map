@@ -398,11 +398,15 @@ export function collectStandardPromiseAll(
           ts.isCallExpression(prototype) && prototype.arguments.includes(node) ||
           ts.isReturnStatement(prototype) || changesProperty(node)) possiblyReplaced = true;
       }
-      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
-          ts.isIdentifier(node.expression.expression) && ["Object", "Reflect"].includes(node.expression.expression.text) &&
-          node.expression.name.text === "getPrototypeOf" && node.arguments[0] &&
-          ts.isArrayLiteralExpression(withoutParentheses(node.arguments[0]))) {
-        possiblyReplaced = true;
+      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        const receiver = node.expression;
+        const member = ts.isPropertyAccessExpression(node) ? node.name.text
+          : ts.isStringLiteral(node.argumentExpression) ? node.argumentExpression.text : undefined;
+        const reflected = ts.isIdentifier(receiver) ? receiver.text
+          : ts.isPropertyAccessExpression(receiver) && ts.isIdentifier(receiver.expression) &&
+            ["globalThis", "global", "window", "self"].includes(receiver.expression.text) ? receiver.name.text : undefined;
+        if ((reflected === "Object" || reflected === "Reflect") &&
+            (member === "getPrototypeOf" || member === "setPrototypeOf")) possiblyReplaced = true;
       }
       if (ts.isCallExpression(node) && !ts.isOptionalChain(node) && promiseAllAccess(node.expression) &&
           binding(node.expression.expression).some(item => item.getSourceFile().fileName === path) &&
