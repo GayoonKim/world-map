@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import ts from "typescript";
 import type { HttpFact } from "./graph.js";
-import { isHttpSource, isTypeScriptSource, readSource } from "./sources.js";
+import { isScriptSource, readSource } from "./sources.js";
 
 export interface HttpFileFacts {
   path: string;
@@ -102,14 +102,14 @@ export function extractHttpFacts(path: string, text: string): { facts: HttpFact[
 
 export async function collectHttpFacts(
   root: string, sources: Map<string, string>, previous: HttpFileFacts[] = [], changedPaths: string[] = [],
-): Promise<{ files: HttpFileFacts[]; parsedFiles: number; changedTypeScriptSources: Map<string, string> }> {
+): Promise<{ files: HttpFileFacts[]; parsedFiles: number; changedSources: Map<string, string> }> {
   const cached = new Map(previous.map((file) => [file.path, file]));
   const changes = new Set(changedPaths);
   const files: HttpFileFacts[] = [];
-  const changedTypeScriptSources = new Map<string, string>();
+  const changedSources = new Map<string, string>();
   let parsedFiles = 0;
   for (const [path, filename] of sources) {
-    if (!isHttpSource(path)) continue;
+    if (!isScriptSource(path)) continue;
     const old = cached.get(path);
     if (old && !changes.has(path)) { files.push(old); continue; }
     const text = await readSource(root, filename);
@@ -118,8 +118,8 @@ export async function collectHttpFacts(
     const { facts, syntaxIssue } = extractHttpFacts(path, text);
     if (syntaxIssue) throw new Error(`HTTP 분석 대상 ${path}의 구문을 확인해 주세요.`);
     files.push({ path, digest, facts });
-    if (isTypeScriptSource(path)) changedTypeScriptSources.set(path, text);
+    changedSources.set(path, text);
     parsedFiles++;
   }
-  return { files, parsedFiles, changedTypeScriptSources };
+  return { files, parsedFiles, changedSources };
 }

@@ -4,7 +4,7 @@ import type { CodeNode, CodeRelation, FlowDiagram, Graph, ProjectFlowLocation } 
 import type { HttpFileFacts } from "./http.js";
 import { indexCode, rankCode, type SearchPosting } from "./search.js";
 import type { SwiftFileFacts, SwiftSnapshot } from "./swift.js";
-import { isHttpSource, isSwiftSource } from "./sources.js";
+import { isScriptSource, isSwiftSource } from "./sources.js";
 
 const requireFromWorldMap = createRequire(import.meta.url);
 
@@ -217,7 +217,7 @@ export async function readPublishedSource(path: string, id: string): Promise<{
     const [code] = await consume(await connection.execute(await connection.prepare(codeById), { id }), rows => rows.getAll());
     if (!code) return;
     const node = { ...code, line: Number(code.line) } as CodeNode;
-    const table = isSwiftSource(node.path) ? "SwiftFile" : isHttpSource(node.path) ? "HttpFile" : undefined;
+    const table = isSwiftSource(node.path) ? "SwiftFile" : isScriptSource(node.path) ? "HttpFile" : undefined;
     if (!table) return;
     const query = await connection.prepare(`MATCH (f:${table} {path: $path}) RETURN f.facts AS facts`);
     const [file] = await consume(await connection.execute(query, { path: node.path }), rows => rows.getAll());
