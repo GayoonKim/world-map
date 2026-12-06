@@ -48,6 +48,11 @@ export interface RepositorySearch {
   matches: CodeNode[];
 }
 
+export interface FlowBases {
+  flowBasis?: string;
+  flowBases?: { typescript: string };
+}
+
 export interface PublishedImplementation {
   publication: string;
   flowBasis: string;
@@ -135,6 +140,7 @@ interface ImplementationAnalysisRequest extends AnalysisTarget {
   mode: "implementation";
   target: string | Pick<ProjectFlowLocation, "file" | "declaration">;
   rootIdentity: { dev: number; ino: number };
+  swiftOnly?: true;
 }
 
 interface SourceAnalysisRequest extends AnalysisTarget {
@@ -157,7 +163,7 @@ export interface Replication {
 }
 
 export type AnalysisResult =
-  | { analysisId: string; ok: true; changed: boolean; parsedFiles: number; flowBasis: string; replication?: Replication }
+  | { analysisId: string; ok: true; changed: boolean; parsedFiles: number; flowBasis: string; flowBases?: FlowBases["flowBases"]; replication?: Replication }
   | { analysisId: string; ok: true; implementation: FlowDiagram | "missing" | null; node?: string }
   | { analysisId: string; ok: true; source: SourceExcerpt | "missing" | null }
   | { analysisId: string; ok: false; error: string };

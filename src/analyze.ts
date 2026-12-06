@@ -79,13 +79,19 @@ process.once("message", async (request: AnalysisRequest) => {
   try {
     if (request.mode === "implementation") {
       const { analysisId, databasePath, target, sourcePath, rootIdentity } = request;
-      const result = await readPublishedImplementation(databasePath, target, ({ node, digest, calls, previousRulePaths }) =>
-        analyzeSwiftImplementation(node, async path => {
+      const result = await readPublishedImplementation(databasePath, target, request.swiftOnly, async ({ node, digest, calls, previousRulePaths }) => {
+        const read = async (path: string) => {
           const expected = await digest(path);
           if (!expected) return null;
           const { source } = await readScopedSource(sourcePath, path, previousRulePaths, rootIdentity);
           return createHash("sha256").update(source).digest("hex") === expected ? source : null;
-        }, calls));
+        };
+        if (isTypeScriptSource(node.path)) {
+          const { analyzeTypeScriptImplementation } = await import("./typescript.js");
+          return analyzeTypeScriptImplementation(node, read, calls);
+        }
+        return analyzeSwiftImplementation(node, read, calls);
+      });
       process.send?.({ analysisId, ok: true, ...result } satisfies AnalysisResult, () => process.disconnect?.());
       return;
     }
@@ -122,7 +128,11 @@ process.once("message", async (request: AnalysisRequest) => {
       snapshot.files.map(({ path, digest }) => [path, digest]).sort(),
       [...snapshot.rulePaths].sort(),
     ])).digest("hex");
-    result = { analysisId, ok: true, changed, parsedFiles, flowBasis, replication };
+    const typescriptFiles = snapshot.httpFiles.filter(({ path }) => isTypeScriptSource(path));
+    const flowBases = typescriptFiles.length ? { typescript: createHash("sha256").update(JSON.stringify([
+      "typescript-v1", typescriptFiles.map(({ path, digest }) => [path, digest]).sort(), [...snapshot.rulePaths].sort(),
+    ])).digest("hex") } : undefined;
+    result = { analysisId, ok: true, changed, parsedFiles, flowBasis, flowBases, replication };
   } catch (error) {
     result = {
       analysisId: request.analysisId, ok: false,

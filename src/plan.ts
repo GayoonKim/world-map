@@ -1,3 +1,6 @@
+import type { FlowBases } from "./graph.js";
+import { isSwiftSource, isTypeScriptSource } from "./sources.js";
+
 type PlanObject = Record<string, unknown>;
 type SourceReference = { target: string; id: string };
 type Step = { id: string; label: string; target?: string; detailFlow?: string; sourceStep?: SourceReference };
@@ -11,7 +14,12 @@ type DetailStep = Step & {
 type DetailLink = Link & { kind?: "data" | "repeat" | "wait" | "failure" };
 type DetailFlow = { id: string; entry: string; summary?: string; steps: DetailStep[]; links: DetailLink[] };
 type Target = { id: string; kind: "existing" | "planned"; workspace: string; file: string; name: string };
-type Workspace = { id: string; repositoryId: string; path: string; flowBasis?: string };
+type Workspace = FlowBases & { id: string; repositoryId: string; path: string };
+
+export function flowBasisForFile(bases: FlowBases | undefined, file: string): string | undefined {
+  if (isSwiftSource(file)) return bases?.flowBasis;
+  if (isTypeScriptSource(file)) return bases?.flowBases?.typescript;
+}
 type ImplementationTarget = { workspace: string; baseCommit: string };
 export type PlanEffectReference = { entity: "step" | "link"; id: string };
 type Effect = (PlanEffectReference & { operation: "add" | "remove" }) |
@@ -215,8 +223,15 @@ export function parseTaskPlan(value: unknown): TaskPlan {
     const item = object(value, at);
     const flowBasis = optionalText(item.flowBasis, `${at}.flowBasis`);
     if (flowBasis && !/^[a-f0-9]{64}$/.test(flowBasis)) throw new Error(`${at}.flowBasis의 공개 흐름 기준을 확인해 주세요.`);
+    let flowBases: FlowBases["flowBases"];
+    if (item.flowBases !== undefined) {
+      const bases = object(item.flowBases, `${at}.flowBases`);
+      const typescript = text(bases.typescript, `${at}.flowBases.typescript`);
+      if (!/^[a-f0-9]{64}$/.test(typescript)) throw new Error(`${at}.flowBases.typescript의 공개 흐름 기준을 확인해 주세요.`);
+      flowBases = { typescript };
+    }
     return { id: text(item.id, `${at}.id`), repositoryId: text(item.repositoryId, `${at}.repositoryId`),
-      path: relativePath(item.path, `${at}.path`), ...(flowBasis ? { flowBasis } : {}) };
+      path: relativePath(item.path, `${at}.path`), ...(flowBasis ? { flowBasis } : {}), ...(flowBases ? { flowBases } : {}) };
   });
   unique(new Map(), workspaces);
   const implementation = data.implementation === undefined ? undefined : list(data.implementation, "수정 대상", (value, at) => {
@@ -445,7 +460,7 @@ export function composePreview(task: TaskPlan, phases: PhasePlan[]): PlanPreview
   for (const { target } of sourceReferences) if (targets.get(target)?.kind !== "existing") {
     throw new Error(`예정 흐름이 참조하는 기존 함수 대상 ${target}을 찾을 수 없습니다.`);
   }
-  const basis = task.workspaces.find(space => space.id === start?.workspace)?.flowBasis;
+  const basis = start && flowBasisForFile(task.workspaces.find(space => space.id === start.workspace), start.file);
   return { summary: selected.summary, steps: shownSteps, links: connections,
     ...(detailFlows.length ? { detailFlows } : {}),
     currentFlowStart: start && { workspace: start.workspace, file: start.file, declaration: start.name,
