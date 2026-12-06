@@ -5,6 +5,7 @@ import { join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { watch } from "chokidar";
 import { commonPlanName, composePreview, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
+import type { FlowBases } from "./graph.js";
 import type { PhasePlan, PlanPreview, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
 import { isProtected, readSource } from "./sources.js";
 
@@ -50,7 +51,7 @@ export interface TaskCatalog {
   chatTarget(key: string, id: string): TaskChatTarget | undefined;
   canCompareCurrent(task: string): boolean;
   currentFlowStart(task: string, phase?: string): PlanPreview["currentFlowStart"];
-  workspace(task: string, workspace: string): { folder: string; path: string; repositoryId: string; flowBasis?: string } | undefined;
+  workspace(task: string, workspace: string): (FlowBases & { folder: string; path: string; repositoryId: string }) | undefined;
   close(): Promise<void>;
 }
 

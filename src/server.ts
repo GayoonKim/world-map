@@ -15,8 +15,8 @@ import { json, readJsonInput, RequestError } from "./local-http.js";
 import { openCurrentFlow } from "./current-flow.js";
 import { projectKeyFlow, watchProjectFlow } from "./project-flow.js";
 import { readCodeSearch, readGraph } from "./database.js";
-import type { AnalysisRequest, AnalysisResult, GroupView, HttpConnection, HttpFact, ProjectFlowLocation, PublishedImplementation, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
-import { relativePath } from "./plan.js";
+import type { AnalysisRequest, AnalysisResult, FlowBases, GroupView, HttpConnection, HttpFact, ProjectFlowLocation, PublishedImplementation, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
+import { flowBasisForFile, relativePath } from "./plan.js";
 import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
 import { isAnalyzedSource, isProtected } from "./sources.js";
@@ -59,7 +59,7 @@ const staticFiles = new Map([
   ["/chat-browser.js", [new URL("./chat-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
 ] as const);
 
-interface PublishedDatabase {
+interface PublishedDatabase extends FlowBases {
   commit?: string;
   publication: string;
   flowBasis: string;
@@ -515,7 +515,8 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
         const nextConnections = matchHttp(Array.from(repositories.values(), (item) => ({
           id: item.state.id, facts: item === repository ? http : item.database?.http ?? [],
         })));
-        repository.database = { publication: analysisId, commit, flowBasis: result.flowBasis, path: databasePath, http, requests: Promise.resolve() };
+        repository.database = { publication: analysisId, commit, flowBasis: result.flowBasis, flowBases: result.flowBases,
+          path: databasePath, http, requests: Promise.resolve() };
         connections = nextConnections;
         if (previous) retire(previous);
       } else {
@@ -635,9 +636,11 @@ async function readImplementation(repository: Entry, target: string | Pick<Proje
   }, signal));
   if (!("implementation" in result) || !result.implementation || repository.database !== database || repository.state.watch) throw changed();
   if (result.implementation === "missing" || !result.node) {
-    throw new RequestError(404, "공개본에서 분석할 Swift 함수의 구현을 하나로 확인할 수 없습니다.");
+    throw new RequestError(404, "공개본에서 분석할 함수의 구현을 하나로 확인할 수 없습니다.");
   }
-  return { publication: database.publication, flowBasis: database.flowBasis, node: result.node, diagram: result.implementation };
+  const flowBasis = result.implementation.path && flowBasisForFile(database, result.implementation.path);
+  if (!flowBasis) throw changed();
+  return { publication: database.publication, flowBasis, node: result.node, diagram: result.implementation };
 }
 
 async function readGroup(): Promise<GroupView> {
@@ -847,7 +850,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       try {
         const result = await readPublished(database, databasePath => runAnalysis({
           target, databasePath,
-          analysisId: randomUUID(), mode: "implementation", sourcePath: repository.state.path, rootIdentity,
+          analysisId: randomUUID(), mode: "implementation", sourcePath: repository.state.path, rootIdentity, swiftOnly: true,
         }));
         if ((!direct && current !== projectFlow?.view()) || database !== repository.database || repository.state.watch ||
             !("implementation" in result) || result.implementation === null) {
@@ -958,11 +961,11 @@ try {
 if (tasks) {
   try {
     currentFlow = await openCurrentFlow(
-      config, tasks, (id) => {
+      config, tasks, (id, file) => {
         const entry = repositories.get(id);
         if (!entry) return;
         const database = entry.state.watch ? undefined : entry.database;
-        return { basis: database?.flowBasis, publication: database?.publication,
+        return { basis: flowBasisForFile(database, file), publication: database?.publication,
           waiting: !database && (entry.state.status === "pending" || entry.state.status === "analyzing" || entry.state.watch?.status === "recovering") };
       }, async (id, publication, target, signal) => {
         const entry = repositories.get(id);

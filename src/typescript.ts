@@ -1,6 +1,6 @@
 import { posix } from "node:path";
 import ts from "typescript";
-import type { CodeNode, CodeRelation, Graph } from "./graph.js";
+import type { CodeNode, CodeRelation, FlowDiagram, Graph } from "./graph.js";
 
 const sourceRoot = "/worldmap";
 
@@ -193,6 +193,13 @@ function methodTarget(
   return target;
 }
 
+function visitRuntimeSyntax(node: ts.Node, visit: (node: ts.Node) => void): void {
+  if (ts.isFunctionLike(node) || ts.isClassLike(node) || ts.isTypeNode(node) ||
+      ts.isInterfaceDeclaration(node) || ts.isTypeAliasDeclaration(node)) return;
+  visit(node);
+  ts.forEachChild(node, child => visitRuntimeSyntax(child, visit));
+}
+
 export function resolveTypeScriptGraph(
   sources: ReadonlyMap<string, string>,
 ): Pick<Graph, "nodes" | "relations" | "unresolvedCalls"> {
@@ -241,26 +248,21 @@ export function resolveTypeScriptGraph(
   for (const [declaration, node] of declarations) {
     const source = declaration.getSourceFile();
     function visit(child: ts.Node): void {
-      // 중첩 구현과 타입 전용 구문은 바깥 함수의 실행 범위에서 제외한다.
-      if (ts.isFunctionLike(child) || ts.isClassLike(child) || ts.isTypeNode(child) ||
-          ts.isInterfaceDeclaration(child) || ts.isTypeAliasDeclaration(child)) return;
-      if (ts.isCallExpression(child)) {
-        let targetDeclaration: ts.Node | undefined;
-        if (!child.questionDotToken) {
-          if (ts.isIdentifier(child.expression)) targetDeclaration = functionTarget(checker, child.expression, declarations);
-          else if (ts.isPropertyAccessExpression(child.expression)) {
-            targetDeclaration = methodTarget(checker, child.expression, declarations, writtenReceivers);
-          }
+      if (!ts.isCallExpression(child)) return;
+      let targetDeclaration: ts.Node | undefined;
+      if (!child.questionDotToken) {
+        if (ts.isIdentifier(child.expression)) targetDeclaration = functionTarget(checker, child.expression, declarations);
+        else if (ts.isPropertyAccessExpression(child.expression)) {
+          targetDeclaration = methodTarget(checker, child.expression, declarations, writtenReceivers);
         }
-        const target = targetDeclaration && declarations.get(targetDeclaration as Callable);
-        if (target) {
-          relations.push({ from: node.id, to: target.id, kind: "calls", path: node.path, line: lineOf(source, child) });
-        } else unresolvedCalls++;
       }
-      ts.forEachChild(child, visit);
+      const target = targetDeclaration && declarations.get(targetDeclaration as Callable);
+      if (target) {
+        relations.push({ from: node.id, to: target.id, kind: "calls", path: node.path, line: lineOf(source, child) });
+      } else unresolvedCalls++;
     }
-    for (const parameter of declaration.parameters) visit(parameter);
-    visit(declaration.body);
+    for (const parameter of declaration.parameters) visitRuntimeSyntax(parameter, visit);
+    visitRuntimeSyntax(declaration.body, visit);
   }
   return { nodes: [...declarations.values()], relations, unresolvedCalls };
 }
@@ -269,4 +271,179 @@ export function readTypeScriptDeclaration(text: string, node: CodeNode): { line:
   const source = ts.createSourceFile(node.path, text, ts.ScriptTarget.Latest, true);
   const callable = fileCallables(source, node.path).find(item => item.node.id === node.id && item.node.line === node.line);
   if (callable) return { line: node.line, text: callable.declaration.getText(source) };
+}
+
+type FlowStep = FlowDiagram["steps"][number];
+type Incoming = Pick<FlowDiagram["links"][number], "from" | "condition">;
+
+function shortText(node: ts.Node): string {
+  const text = node.getText();
+  return text.length > 160 ? text.slice(0, 157) + "..." : text;
+}
+
+function hasParseError(node: ts.Node): boolean {
+  return Boolean(node.flags & ts.NodeFlags.ThisNodeHasError) || ts.forEachChild(node, hasParseError) === true;
+}
+
+function directCall(expression: ts.Expression): ts.CallExpression | undefined {
+  while (ts.isParenthesizedExpression(expression) ||
+      (ts.isPrefixUnaryExpression(expression) && expression.operator === ts.SyntaxKind.ExclamationToken)) {
+    expression = ts.isParenthesizedExpression(expression) ? expression.expression : expression.operand;
+  }
+  if (ts.isCallExpression(expression) && !expression.questionDotToken && ts.isIdentifier(expression.expression)) return expression;
+}
+
+function containsInvocation(expression: ts.Expression, except?: ts.CallExpression): boolean {
+  let found = false;
+  visitRuntimeSyntax(expression, node => {
+    if (node !== except && (ts.isCallExpression(node) || ts.isNewExpression(node) ||
+        ts.isTaggedTemplateExpression(node) || ts.isAwaitExpression(node) || ts.isYieldExpression(node))) found = true;
+  });
+  return found;
+}
+
+export async function analyzeTypeScriptImplementation(
+  entry: CodeNode,
+  readSource: (path: string) => Promise<string | null>,
+  calls: (node: CodeNode, lines: number[]) => Promise<{ line: number; target: CodeNode }[]>,
+): Promise<FlowDiagram | "missing" | null> {
+  const files = new Map<string, ts.SourceFile | undefined>();
+  const active = new Set<string>();
+  const changed = new Error("상세 분석 중 소스가 바뀌었습니다.");
+  let remaining = 256;
+
+  async function expand(node: CodeNode): Promise<FlowDiagram | undefined> {
+    if (!files.has(node.path)) {
+      const text = await readSource(node.path);
+      if (text === null) throw changed;
+      const source = ts.createSourceFile(node.path, text, ts.ScriptTarget.Latest, true);
+      files.set(node.path, hasParseError(source) ? undefined : source);
+    }
+    const source = files.get(node.path);
+    if (!source) return;
+    const declaration = topLevelFunctions(source).find(item => item.name.text === node.label && lineOf(source, item) === node.line);
+    if (!declaration || declaration.asteriskToken || (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Async)) return;
+    const diagram: FlowDiagram = { path: node.path, sourceNode: node.id, steps: [], links: [] };
+    const sites: { line: number; step: FlowStep }[] = [];
+    const callCounts = new Map<number, number>();
+    function countCall(node: ts.Node): void {
+      if (ts.isCallExpression(node)) {
+        const line = lineOf(node.getSourceFile(), node);
+        callCounts.set(line, (callCounts.get(line) ?? 0) + 1);
+      }
+    }
+    for (const parameter of declaration.parameters) visitRuntimeSyntax(parameter, countCall);
+    visitRuntimeSyntax(declaration.body, countCall);
+
+    function add(line: number, label: string, incoming: Incoming[], unresolved?: string): FlowStep | undefined {
+      if (remaining <= 0) {
+        diagram.summary = "분석 단계 한도까지 표시했습니다.";
+        return;
+      }
+      remaining--;
+      const step = { id: String(diagram.steps.length), line, label, unresolved };
+      diagram.steps.push(step);
+      for (const edge of incoming) diagram.links.push({ id: String(diagram.links.length), ...edge, to: step.id });
+      return step;
+    }
+
+    function expressionCall(expression: ts.Expression, incoming: Incoming[]): Incoming[] {
+      if (!incoming.length) return [];
+      const call = directCall(expression);
+      if (!call || containsInvocation(expression, call)) return incoming;
+      const line = lineOf(call.getSourceFile(), call);
+      const step = add(line, shortText(call), incoming, "공개본에서 직접 호출의 대상을 확인할 수 없습니다.");
+      if (!step) return [];
+      if (callCounts.get(line) === 1) sites.push({ line, step });
+      else step.unresolved = "같은 줄의 여러 호출은 각각의 대상을 확인할 수 없습니다.";
+      return [{ from: step.id }];
+    }
+
+    function unmodeledExpression(expression: ts.Expression): string | undefined {
+      return containsInvocation(expression, directCall(expression)) ? "이 식 안의 실행 순서는 확인할 수 없습니다." : undefined;
+    }
+
+    function advance(statement: ts.Statement, incoming: Incoming[]): Incoming[] {
+      if (!incoming.length) return [];
+      if (ts.isBlock(statement)) return sequence(statement.statements, incoming);
+      const line = lineOf(statement.getSourceFile(), statement);
+      if (ts.isIfStatement(statement)) {
+        const edges = expressionCall(statement.expression, incoming);
+        if (!edges.length) return [];
+        const step = add(line, `조건 확인 (${shortText(statement.expression)})`, edges, unmodeledExpression(statement.expression));
+        if (!step) return [];
+        const yes = advance(statement.thenStatement, [{ from: step.id, condition: "참" }]);
+        const no = [{ from: step.id, condition: "거짓" }];
+        return yes.concat(statement.elseStatement ? advance(statement.elseStatement, no) : no);
+      }
+      if (ts.isReturnStatement(statement)) {
+        const expression = statement.expression;
+        const edges = expression ? expressionCall(expression, incoming) : incoming;
+        if (edges.length) add(line, shortText(statement), edges, expression && unmodeledExpression(expression));
+        return [];
+      }
+      if (ts.isExpressionStatement(statement)) {
+        const edges = expressionCall(statement.expression, incoming);
+        if (edges !== incoming) return edges;
+        const step = add(line, shortText(statement), incoming, unmodeledExpression(statement.expression));
+        return step ? [{ from: step.id }] : [];
+      }
+      if (ts.isVariableStatement(statement)) {
+        let edges = incoming;
+        for (const binding of statement.declarationList.declarations) {
+          if (!edges.length) break;
+          if (binding.initializer) edges = expressionCall(binding.initializer, edges);
+          if (!edges.length) break;
+          const step = add(lineOf(binding.getSourceFile(), binding), shortText(binding), edges,
+            binding.initializer && unmodeledExpression(binding.initializer));
+          edges = step ? [{ from: step.id }] : [];
+        }
+        return edges;
+      }
+      if (ts.isEmptyStatement(statement) || ts.isFunctionDeclaration(statement)) return incoming;
+      add(line, shortText(statement), incoming, "이 구문 뒤의 실행 흐름은 확인할 수 없습니다.");
+      return [];
+    }
+
+    function sequence(statements: ts.NodeArray<ts.Statement>, incoming: Incoming[]): Incoming[] {
+      for (const statement of statements) {
+        incoming = advance(statement, incoming);
+        if (!incoming.length) break;
+      }
+      return incoming;
+    }
+
+    const start = add(node.line, declaration.name.text, [], declaration.parameters.some(item => item.initializer)
+      ? "매개변수 기본값의 실행 순서는 확인할 수 없습니다." : undefined);
+    if (!start) return;
+    const pending = sequence(declaration.body.statements, [{ from: start.id }]);
+    if (pending.length) add(source.getLineAndCharacterOfPosition(declaration.body.end - 1).line + 1, "함수 끝", pending);
+    active.add(node.id);
+    const matches = sites.length ? await calls(node, sites.map(({ line }) => line)) : [];
+    for (const { line, step } of sites) {
+      const targets = matches.filter(match => match.line === line);
+      if (targets.length !== 1) continue;
+      const target = targets[0].target;
+      if (active.has(target.id) || remaining <= 0) {
+        step.unresolved = active.has(target.id) ? "이미 따라가는 함수로 돌아오는 호출입니다." : "분석 단계 한도에 도달했습니다.";
+        continue;
+      }
+      const implementation = await expand(target);
+      if (implementation) {
+        step.implementation = implementation;
+        delete step.unresolved;
+      } else {
+        step.unresolved = "호출 대상의 상세 흐름을 확인할 수 없습니다.";
+      }
+    }
+    active.delete(node.id);
+    return diagram;
+  }
+
+  try {
+    return (await expand(entry)) ?? "missing";
+  } catch (error) {
+    if (error === changed) return null;
+    throw error;
+  }
 }

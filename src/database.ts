@@ -4,7 +4,7 @@ import type { CodeNode, CodeRelation, FlowDiagram, Graph, ProjectFlowLocation } 
 import type { HttpFileFacts } from "./http.js";
 import { indexCode, rankCode, type SearchPosting } from "./search.js";
 import type { SwiftFileFacts, SwiftSnapshot } from "./swift.js";
-import { isHttpSource, isSwiftSource } from "./sources.js";
+import { isHttpSource, isSwiftSource, isTypeScriptSource } from "./sources.js";
 
 const requireFromWorldMap = createRequire(import.meta.url);
 
@@ -229,12 +229,14 @@ export async function readPublishedSource(path: string, id: string): Promise<{
   }
 }
 
-export async function readPublishedImplementation(path: string, target: string | Pick<ProjectFlowLocation, "file" | "declaration">, analyze: (input: {
-  node: CodeNode;
-  previousRulePaths: string[];
-  digest: (path: string) => Promise<string | undefined>;
-  calls: (node: CodeNode, lines: number[]) => Promise<{ line: number; target: CodeNode }[]>;
-}) => Promise<FlowDiagram | null>): Promise<{ implementation: FlowDiagram | "missing" | null; node?: string }> {
+export async function readPublishedImplementation(path: string, target: string | Pick<ProjectFlowLocation, "file" | "declaration">,
+  swiftOnly: boolean | undefined, analyze: (input: {
+    node: CodeNode;
+    previousRulePaths: string[];
+    digest: (path: string) => Promise<string | undefined>;
+    calls: (node: CodeNode, lines: number[]) => Promise<{ line: number; target: CodeNode }[]>;
+  }) => Promise<FlowDiagram | "missing" | null>,
+): Promise<{ implementation: FlowDiagram | "missing" | null; node?: string }> {
   const db = new Database(path, undefined, undefined, true);
   const connection = new DatabaseConnection(db);
   try {
@@ -251,12 +253,19 @@ export async function readPublishedImplementation(path: string, target: string |
     if (typeof target === "string") {
       const [code] = await consume(await connection.execute(await connection.prepare(codeById), { id: target }), result => result.getAll());
       if (code?.kind === "function") node = { ...code, line: Number(code.line) } as CodeNode;
-    } else {
+    } else if (isSwiftSource(target.file)) {
       const file = await fileFacts(target.file);
       const matches = file?.declarations.filter(item => `${item.type.label}.${item.node.label}` === target.declaration);
       if (matches?.length === 1) node = matches[0].node;
+    } else if (!swiftOnly && isTypeScriptSource(target.file)) {
+      const query = await connection.prepare("MATCH (n:Code {path: $path, label: $label, kind: 'function'}) " +
+        "RETURN n.id AS id, n.kind AS kind, n.label AS label, n.path AS path, n.line AS line");
+      const matches = await consume(await connection.execute(query, { path: target.file, label: target.declaration }), result => result.getAll());
+      if (matches.length === 1) node = { ...matches[0], line: Number(matches[0].line) } as CodeNode;
     }
-    if (!node) return { implementation: "missing" };
+    if (!node || (!isSwiftSource(node.path) && (swiftOnly || !isTypeScriptSource(node.path)))) return { implementation: "missing" };
+    const httpLookup = isTypeScriptSource(node.path)
+      ? await connection.prepare("MATCH (f:HttpFile {path: $path}) RETURN f.facts AS facts") : undefined;
     const relations = await connection.prepare(
       "MATCH (a:Code {id: $id})-[r:Relation]->(b:Code) WHERE r.kind = 'calls' AND r.line IN $lines " +
       "RETURN r.line AS at, b.id AS id, b.kind AS kind, b.label AS label, b.path AS path, b.line AS line",
@@ -265,7 +274,10 @@ export async function readPublishedImplementation(path: string, target: string |
       node,
       previousRulePaths: await analysisRulePaths(connection),
       async digest(path) {
-        return (await fileFacts(path))?.digest;
+        if (!httpLookup) return (await fileFacts(path))?.digest;
+        if (!isTypeScriptSource(path)) return;
+        const [file] = await consume(await connection.execute(httpLookup, { path }), result => result.getAll());
+        return file && (JSON.parse(String(file.facts)) as HttpFileFacts).digest;
       },
       async calls(node, lines) {
         const rows = await consume(await connection.execute(relations, { id: node.id, lines }), result => result.getAll());

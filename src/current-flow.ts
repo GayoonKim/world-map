@@ -4,8 +4,8 @@ import { once } from "node:events";
 import { basename, dirname, join } from "node:path";
 import { watch } from "chokidar";
 import type { CurrentFlowView, FlowDiagram, FlowLocation, ProjectFlowLocation } from "./graph.js";
-import { relativePath } from "./plan.js";
-import { isSwiftSource, readSource } from "./sources.js";
+import { flowBasisForFile, relativePath } from "./plan.js";
+import { isSwiftSource, isTypeScriptSource, readSource } from "./sources.js";
 import type { TaskCatalog } from "./tasks.js";
 
 type Scope = { repository: string; basis: string; state: "waiting" | "ready" | "unavailable"; publication?: string };
@@ -62,7 +62,7 @@ type Screen = {
 export async function openCurrentFlow(
   config: string,
   catalog: TaskCatalog,
-  repositorySource: (id: string) => PublishedFlowSource | undefined,
+  repositorySource: (id: string, file: string) => PublishedFlowSource | undefined,
   analyze: (repository: string, publication: string, target: Pick<ProjectFlowLocation, "file" | "declaration">,
     signal: AbortSignal) => Promise<FlowDiagram | undefined>,
   changed: () => void,
@@ -86,11 +86,12 @@ export async function openCurrentFlow(
 
   function scopeOf(location: FlowLocation): Scope | undefined {
     const workspace = catalog.workspace(location.task, location.workspace);
-    if (!workspace?.flowBasis || !isSwiftSource(location.file)) return;
-    const source = repositorySource(workspace.repositoryId);
+    const basis = flowBasisForFile(workspace, location.file);
+    if (!workspace || !basis) return;
+    const source = repositorySource(workspace.repositoryId, location.file);
     return {
-      repository: workspace.repositoryId, basis: workspace.flowBasis, publication: source?.publication,
-      state: source?.waiting ? "waiting" : source?.basis === workspace.flowBasis ? "ready" : "unavailable",
+      repository: workspace.repositoryId, basis, publication: source?.publication,
+      state: source?.waiting ? "waiting" : source?.basis === basis ? "ready" : "unavailable",
     };
   }
 
@@ -151,7 +152,9 @@ export async function openCurrentFlow(
     if (closed || !entry.viewers.size || !entry.dirty || entry.controller) return;
     if (!scope || scope.state === "unavailable") {
       entry.unavailable = true;
-      entry.error = isSwiftSource(entry.location.file) ? updateBasis : "현재 구현의 비교는 등록된 Swift 소스를 지원합니다.";
+      const { file } = entry.location;
+      entry.error = isSwiftSource(file) || isTypeScriptSource(file) ? updateBasis
+        : "현재 구현의 비교는 등록된 Swift와 TypeScript 소스를 지원합니다.";
       return;
     }
     const publication = scope.publication;
