@@ -2291,9 +2291,12 @@ test("중첩 반복의 break와 함수 반환 및 미해석 제어의 후속 경
     return match;
   };
   const outgoing = label => diagram.links.filter(link => link.from === step(label).id);
-  assert.deepEqual(outgoing("break;").map(link => link.to), [step("record(item)").id]);
+  const stop = "중단 전 반복 종료 처리 (group)";
+  const returning = "반환 전 반복 종료 처리 (group)";
+  assert.deepEqual(outgoing("break;").map(link => link.to), [step(stop).id]);
+  assert.ok(outgoing(stop).some(link => link.to === step("record(item)").id));
   assert.deepEqual(outgoing("record(item)").map(link => link.to), [step("items의 항목을 하나씩 순회").id]);
-  assert.equal(outgoing('return "stopped";').length, 0);
+  assert.deepEqual(outgoing('반환 준비 (return "stopped";)').map(link => link.to), [step(returning).id]);
   assert.equal(outgoing("continue;").length, 0);
   assert.match(step("continue;").unresolved, /실행 흐름은 확인할 수 없습니다/);
   const unreachable = await analyzeScriptImplementation(node, async () => `function checkout(items) {
@@ -2563,25 +2566,6 @@ test("반복 본문의 await가 실패하면 가장 안쪽 반복부터 정리�
   assert.ok(!sequential.links.some(link => link.from === sequentialStep(outer).id &&
     (link.to === sequentialStep(inner).id || link.to === sequentialStep("items의 항목을 하나씩 순회").id)));
 
-  const abrupt = await analyze([
-    "async function run(orders, items, returnEarly) {",
-    "  try {",
-    "    for (const order of orders) {",
-    "      await prepare(order);",
-    "      if (!returnEarly) break;",
-    "      for (const item of items) return 1;",
-    "    }",
-    "  } catch { recover(); }",
-    "}",
-  ].join("\n"));
-  const heldReturn = abrupt.steps.find(step => step.label === "반환 준비 (return 1;)");
-  assert.ok(heldReturn);
-  assert.match(heldReturn.note, /최종 반환/);
-  assert.ok(!abrupt.links.some(link => link.from === heldReturn.id));
-  const breakStep = abrupt.steps.find(step => step.label === "break;");
-  assert.match(breakStep.note, /반복 종료 처리에서 오류/);
-  assert.ok(abrupt.links.some(link => link.from === breakStep.id && link.condition === "반복의 종료 처리가 정상 완료된 뒤"));
-
   const uncaught = await analyze([
     "async function run(orders) {",
     "  for (const order of orders) { await read(order); }",
@@ -2598,7 +2582,7 @@ test("반복 본문의 await가 실패하면 가장 안쪽 반복부터 정리�
   assert.ok(!literal.steps.some(step => step.label === outer));
   for (const old of [
     "async function run(orders) { for (const order of orders) { save(order); } await flush(); }",
-    "async function run(orders) { for (const order of orders) { break; await read(order); } }",
+    "async function run(orders) { for (const order of orders) { save(order); } return; }",
     "async function run(orders) { for await (const order of orders) { await read(order); } }",
     "async function run(orders) { for (const order of orders) { return await read(order); } }",
   ]) {
@@ -2609,8 +2593,57 @@ test("반복 본문의 await가 실패하면 가장 안쪽 반복부터 정리�
   }
 });
 
+test("반복을 중단하거나 반환할 때 종료가 실패하면 보류된 동작을 취소한다", async () => {
+  const path = "orders.js";
+  const node = { id: "javascript:" + path + ":run", kind: "function", path, line: 1, label: "run" };
+  for (const modifier of ["", "async "]) {
+    const source = `${modifier}function run(orders, items, stop) {
+  try {
+    for (const order of orders) {
+      for (const item of items) {
+        if (stop) break;
+        return value();
+      }
+      save(order);
+    }
+  } catch { recover(); }
+  return "done";
+}`;
+    const diagram = await analyzeScriptImplementation(node, async () => source, async () => []);
+    const innerBreak = "중단 전 반복 종료 처리 (items)";
+    const innerReturn = "반환 전 반복 종료 처리 (items)";
+    const outerReturn = "반환 전 반복 종료 처리 (orders)";
+    const innerError = "실패 후 반복 종료 처리 (items)";
+    const outerError = "실패 후 반복 종료 처리 (orders)";
+    const normal = "반복의 종료 처리가 정상 완료된 뒤";
+    const failure = "반복의 종료 처리에 실패할 때";
+    const error = "반복 종료 처리 후 기존 오류 전달";
+    const leadsTo = (from, ...expected) => assert.deepEqual(destinations(diagram, from).sort(), expected.sort(), from);
+    leadsTo("break;", [undefined, innerBreak]);
+    leadsTo(innerBreak, [normal, "save(order)"], [failure, outerError]);
+    leadsTo("반환식 평가 (value())", ["반환식이 값을 산출한 뒤", "반환 준비 (return value();)"],
+      ["반환식 평가 중 예외가 발생할 때", innerError]);
+    leadsTo("반환 준비 (return value();)", [undefined, innerReturn]);
+    leadsTo(innerReturn, [normal, outerReturn], [failure, outerError]);
+    leadsTo(outerReturn, [normal, "보류한 반환 처리 재개"], [failure, "catch"]);
+    leadsTo(innerError, [error, outerError]);
+    leadsTo(outerError, [error, "catch"]);
+    leadsTo("catch", [undefined, "recover()"]);
+    assert.equal(diagram.steps.find(step => step.label === innerBreak).line, 4);
+    assert.equal(diagram.steps.find(step => step.label === outerReturn).line, 3);
+    assert.ok(diagram.steps.every(step => step.id.startsWith("loop-exit-v1:")));
+  }
+
+  for (const [modifier, ending] of [["async ", "함수가 반환한 Promise 거절"], ["", "함수가 예외를 던져 종료"]]) {
+    const diagram = await analyzeScriptImplementation(node, async () =>
+      `${modifier}function run(items) { for (const item of items) break; return "done"; }`, async () => []);
+    assert.ok(destinations(diagram, "중단 전 반복 종료 처리 (items)")
+      .some(([condition, label]) => condition === "반복의 종료 처리에 실패할 때" && label === ending));
+  }
+});
+
 for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]) {
-  test(language + " 작업에서 반복 본문의 await와 실패 정리를 예정 흐름과 비교한다", { timeout: 35_000 }, async t => {
+  test(language + " 작업에서 반복의 대기, 중단과 반환의 정리를 예정 흐름과 비교한다", { timeout: 35_000 }, async t => {
     const { root, project, after } = await makeWorkspace(t);
     const repository = join(root, "orders");
     const tasks = join(root, "tasks");
@@ -2630,6 +2663,8 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
       "export async function checkout(items" + itemsType + ") {",
       "  try {",
       "    for (const item of items) {",
+      '      if (item === "stop") break;',
+      '      if (item === "early") return "early";',
       "      await inspect(item);",
       "      save(item);",
       "    }",
@@ -2659,6 +2694,9 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
     };
     const awaiting = step("await inspect(item)");
     const cleanup = step("실패 후 반복 종료 처리 (items)");
+    const stopping = step("중단 전 반복 종료 처리 (items)");
+    const returning = step("반환 전 반복 종료 처리 (items)");
+    const resumed = step("보류한 반환 처리 재개");
     const loop = step("items의 항목을 하나씩 순회");
     const save = step("save(item)");
     const handler = step("catch");
@@ -2670,6 +2708,12 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
     assert.ok(link(save, loop, "다음 항목 확인"));
     assert.ok(link(awaiting, cleanup, "대상 평가 또는 대기에 실패할 때"));
     assert.ok(link(cleanup, handler, "반복 종료 처리 후 기존 오류 전달"));
+    assert.ok(link(step("break;"), stopping, undefined));
+    assert.ok(link(stopping, step('return "complete";'), "반복의 종료 처리가 정상 완료된 뒤"));
+    assert.ok(link(returning, resumed, "반복의 종료 처리가 정상 완료된 뒤"));
+    for (const exit of [stopping, returning]) {
+      assert.ok(link(exit, handler, "반복의 종료 처리에 실패할 때"));
+    }
     const target = { id: "checkout", kind: "existing", workspace: "orders", file, name: "checkout" };
     const reference = id => ({ target: target.id, id });
     const plan = {
@@ -2689,10 +2733,10 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
       initial: {
         entry: "before", targets: [target],
         steps: [
-          { id: "before", label: "기존 주문 처리", sourceStep: reference("async-v1:0") },
-          { id: "old-loop", label: "기존 반복 계획", sourceStep: reference("async-v1:1") },
+          { id: "before", label: "기존 주문 처리", sourceStep: reference("async-loop-await-v1:0") },
+          { id: "old-loop", label: "기존 반복 계획", sourceStep: reference("async-loop-await-v1:1") },
         ],
-        links: [{ id: "first", from: "before", to: "old-loop", sourceLink: reference("async-v1:0") }],
+        links: [{ id: "first", from: "before", to: "old-loop", sourceLink: reference("async-loop-await-v1:0") }],
       },
     };
     const taskFile = join(folder, "worldmap-task.json");
@@ -2732,8 +2776,18 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
     const current = page.locator("#task-current-panel");
     const sourceWindow = current.getByRole("dialog", { name: "코드 원문" });
     await current.getByText("반복 종료 처리 후 기존 오류 전달 →", { exact: true }).waitFor();
+    for (const exit of [stopping, returning]) {
+      const exitRow = current.locator("#task-current-flow > li").filter({
+        has: page.locator(".task-step").getByText(exit.label, { exact: true }),
+      });
+      const failure = exitRow.locator(".task-branch").filter({
+        has: page.getByText("반복의 종료 처리에 실패할 때 →", { exact: true }),
+      });
+      await failure.getByText("catch", { exact: true }).waitFor();
+    }
     for (const [label, snippet, line] of [
-      [awaiting.label, "await inspect(item);", 5], [cleanup.label, "for (const item of items) {", 4],
+      [awaiting.label, "await inspect(item);", 7], [cleanup.label, "for (const item of items) {", 4],
+      [stopping.label, "for (const item of items) {", 4], [returning.label, "for (const item of items) {", 4],
     ]) {
       await current.locator(".task-step").getByText(label, { exact: true }).click();
       await sourceWindow.locator(".node-source-highlight").getByText(snippet, { exact: true }).waitFor();
@@ -2749,7 +2803,7 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
     await atomicSave(taskFile, JSON.stringify(plan));
     await current.locator(".task-step").getByText("await recheck(item)", { exact: true }).waitFor();
     assert.equal(navigations, 1);
-    t.diagnostic("Chrome " + browser.version() + "에서 대기와 반복 종료, 예정 변경, 원문 및 같은 탭 갱신 확인");
+    t.diagnostic("Chrome " + browser.version() + "에서 대기, 중단 및 반환의 정리 경로와 예정 변경, 원문과 같은 탭 갱신 확인");
   });
 }
 
@@ -3052,6 +3106,7 @@ function finish() {
   const condition = step("조건 확인 (!validate(item))");
   const record = step("record(item)");
   const breakStep = step("break;");
+  const stopping = step("중단 전 반복 종료 처리 (items)");
   const finish = step("finish()");
   const edge = (from, to, condition) => diagram.links.find(link =>
     link.from === from.id && link.to === to.id && link.condition === condition);
@@ -3059,7 +3114,9 @@ function finish() {
   assert.ok(edge(loop, finish, "더 가져올 항목이 없을 때"));
   assert.ok(edge(condition, record, "거짓"));
   assert.ok(edge(condition, breakStep, "참"));
-  assert.ok(edge(breakStep, finish, "반복의 종료 처리가 정상 완료된 뒤"));
+  assert.ok(edge(breakStep, stopping));
+  assert.ok(edge(stopping, finish, "반복의 종료 처리가 정상 완료된 뒤"));
+  assert.ok(edge(stopping, step("함수가 예외를 던져 종료"), "반복의 종료 처리에 실패할 때"));
   assert.equal(diagram.links.filter(link => link.from === breakStep.id).length, 1);
   const repeat = edge(record, loop, "다음 항목 확인");
   assert.ok(repeat);
@@ -3148,6 +3205,7 @@ function finish() {
   await current.getByText("다음 항목 확인 →", { exact: true }).waitFor();
   await current.getByText("더 가져올 항목이 없을 때 →", { exact: true }).waitFor();
   await current.getByText("반복의 종료 처리가 정상 완료된 뒤 →", { exact: true }).waitFor();
+  await current.getByText("반복의 종료 처리에 실패할 때 →", { exact: true }).waitFor();
   assert.equal(await current.getByText("재고 확인", { exact: true }).count(), 0);
   await capture("current");
 
