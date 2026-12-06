@@ -280,7 +280,7 @@ export function readScriptDeclaration(text: string, node: CodeNode): { line: num
 
 type FlowStep = FlowDiagram["steps"][number];
 type Incoming = Pick<FlowDiagram["links"][number], "from" | "condition">;
-type FlowScope = { breaks?: Incoming[]; failures?: Incoming[] };
+type FlowScope = { breaks?: Incoming[]; failures?: Incoming[]; returns?: Incoming[] };
 
 function shortText(node: ts.Node): string {
   const text = node.getText();
@@ -319,6 +319,21 @@ function withoutParentheses(expression: ts.Expression): ts.Expression {
   return expression;
 }
 
+function primitiveLiteral(expression: ts.Expression): boolean {
+  return ts.isNumericLiteral(expression) || ts.isBigIntLiteral(expression) || ts.isStringLiteralLike(expression) ||
+    expression.kind === ts.SyntaxKind.TrueKeyword || expression.kind === ts.SyntaxKind.FalseKeyword ||
+    expression.kind === ts.SyntaxKind.NullKeyword;
+}
+
+function cleanupAwait(block: ts.Block): ts.AwaitExpression | undefined {
+  const [statement] = block.statements;
+  if (block.statements.length !== 1 || !ts.isExpressionStatement(statement)) return;
+  const expression = withoutParentheses(statement.expression);
+  if (!ts.isAwaitExpression(expression)) return;
+  const call = withoutParentheses(expression.expression);
+  if (ts.isCallExpression(call) && !ts.isOptionalChain(call) && !containsInvocation(call, call)) return expression;
+}
+
 export async function analyzeScriptImplementation(
   entry: CodeNode,
   readSource: (path: string) => Promise<string | null>,
@@ -344,6 +359,7 @@ export async function analyzeScriptImplementation(
     if (asyncFunction && !allowAsync) return;
     const diagram: FlowDiagram = { path: node.path, sourceNode: node.id, steps: [], links: [] };
     let hasLoopFlow = false;
+    let hasFinallyFlow = false;
     const sites: { line: number; step: FlowStep; awaited: boolean }[] = [];
     const callCounts = new Map<number, number>();
     function countCall(node: ts.Node): void {
@@ -389,28 +405,70 @@ export async function analyzeScriptImplementation(
       return [{ from: step.id }];
     }
 
-    function expressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope, allowAwait: boolean): Incoming[] {
-      if (!scope.failures || !containsRuntimeSyntax(expression, ts.isAwaitExpression)) return expressionCall(expression, incoming);
-      const awaited = withoutParentheses(expression);
-      const line = lineOf(awaited.getSourceFile(), awaited);
-      if (!allowAwait || scope.breaks || !ts.isAwaitExpression(awaited) ||
-          containsRuntimeSyntax(awaited.expression, ts.isAwaitExpression)) {
-        add(line, shortText(expression), incoming, "이 식에서 await를 포함한 실행 순서는 확인할 수 없습니다.");
-        return [];
-      }
+    function awaitFlow(awaited: ts.AwaitExpression, incoming: Incoming[], failures: Incoming[], cleanup?: string): Incoming[] {
+      if (!incoming.length) return [];
       const operand = withoutParentheses(awaited.expression);
       const call = ts.isCallExpression(operand) && !operand.questionDotToken && ts.isIdentifier(operand.expression) &&
         !containsInvocation(operand, operand) ? operand : undefined;
-      const step = add(line, shortText(awaited), incoming, !call && containsInvocation(operand)
+      const label = cleanup ? cleanup + " (" + shortText(awaited) + ")" : shortText(awaited);
+      const step = add(lineOf(awaited.getSourceFile(), awaited), label, incoming, !call && containsInvocation(operand)
         ? "대기 대상 식의 상세 실행 순서는 확인할 수 없습니다." : undefined);
       if (!step) return [];
       if (call) recordCall(call, step, true);
-      if (!ts.isNumericLiteral(operand) && !ts.isBigIntLiteral(operand) && !ts.isStringLiteralLike(operand) &&
-          operand.kind !== ts.SyntaxKind.TrueKeyword && operand.kind !== ts.SyntaxKind.FalseKeyword &&
-          operand.kind !== ts.SyntaxKind.NullKeyword) {
-        scope.failures.push({ from: step.id, condition: "대상 평가 또는 대기에 실패할 때" });
+      if (!primitiveLiteral(operand)) {
+        failures.push({ from: step.id, condition: cleanup ? "정리 대상 평가 또는 대기에 실패할 때" : "대상 평가 또는 대기에 실패할 때" });
       }
-      return [{ from: step.id, condition: "대기가 정상 완료된 뒤" }];
+      return [{ from: step.id, condition: cleanup ? "정리가 정상 완료된 뒤" : "대기가 정상 완료된 뒤" }];
+    }
+
+    function expressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope, allowAwait: boolean): Incoming[] {
+      if (!scope.failures || !containsRuntimeSyntax(expression, ts.isAwaitExpression)) return expressionCall(expression, incoming);
+      const awaited = withoutParentheses(expression);
+      if (!allowAwait || scope.breaks || !ts.isAwaitExpression(awaited) ||
+          containsRuntimeSyntax(awaited.expression, ts.isAwaitExpression)) {
+        add(lineOf(awaited.getSourceFile(), awaited), shortText(expression), incoming,
+          "이 식에서 await를 포함한 실행 순서는 확인할 수 없습니다.");
+        return [];
+      }
+      return awaitFlow(awaited, incoming, scope.failures);
+    }
+
+    function returnExpressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope): Incoming[] {
+      const value = withoutParentheses(expression);
+      if (!scope.returns || !scope.failures || primitiveLiteral(value) ||
+          containsRuntimeSyntax(value, ts.isAwaitExpression)) return expressionFlow(expression, incoming, scope, true);
+      const line = lineOf(value.getSourceFile(), value);
+      const label = "반환식 평가 (" + shortText(value) + ")";
+      if (!ts.isIdentifier(value) && !ts.isPropertyAccessExpression(value) &&
+          !ts.isElementAccessExpression(value) && !ts.isCallExpression(value)) {
+        add(line, label, incoming, "반환식의 평가와 정리 흐름을 확인할 수 없습니다.");
+        return [];
+      }
+      const step = add(line, label, incoming, unmodeledExpression(value));
+      if (!step) return [];
+      const call = directCall(value);
+      if (call && !containsInvocation(value, call)) recordCall(call, step, false);
+      scope.failures.push({ from: step.id, condition: "반환식 평가 중 예외가 발생할 때" });
+      return [{ from: step.id, condition: "반환식이 값을 산출한 뒤" }];
+    }
+
+    function advanceFinally(body: ts.Block, cleanup: ts.AwaitExpression, incoming: Incoming[],
+      scope: FlowScope, outerFailures: Incoming[]): Incoming[] {
+      const before = diagram.steps.length;
+      const failures: Incoming[] = [];
+      const returns: Incoming[] = [];
+      const normal = advance(body, incoming, { ...scope, failures, returns });
+
+      const continued = awaitFlow(cleanup, normal, outerFailures, "정상 진행 후 정리");
+      const returning = awaitFlow(cleanup, returns, outerFailures, "반환 전 정리");
+      if (returning.length) {
+        if (scope.returns) scope.returns.push(...returning);
+        else add(undefined, "보류한 반환 처리 재개", returning);
+      }
+      const failed = awaitFlow(cleanup, failures, outerFailures, "실패 후 정리");
+      for (const { from } of failed) outerFailures.push({ from, condition: "정리가 정상 완료돼 기존 오류를 전달할 때" });
+      hasFinallyFlow ||= diagram.steps.length !== before;
+      return continued;
     }
 
     function unmodeledExpression(expression: ts.Expression): string | undefined {
@@ -458,6 +516,11 @@ export async function analyzeScriptImplementation(
         if (step) scope.breaks.push({ from: step.id, condition: "반복의 종료 처리가 정상 완료된 뒤" });
         return [];
       }
+      if (scope.failures && !scope.breaks && ts.isTryStatement(statement) && !statement.catchClause && statement.finallyBlock &&
+          !containsRuntimeSyntax(statement.tryBlock, child => ts.isIterationStatement(child, false))) {
+        const cleanup = cleanupAwait(statement.finallyBlock);
+        if (cleanup) return advanceFinally(statement.tryBlock, cleanup, incoming, scope, scope.failures);
+      }
       if (scope.failures && !scope.breaks && ts.isTryStatement(statement) && !statement.finallyBlock &&
           statement.catchClause && containsRuntimeSyntax(statement.tryBlock,
             child => ts.isAwaitExpression(child) || ts.isThrowStatement(child))) {
@@ -465,7 +528,7 @@ export async function analyzeScriptImplementation(
         const binding = handler.variableDeclaration?.name;
         if (!binding || ts.isIdentifier(binding)) {
           const caught: Incoming[] = [];
-          const normal = advance(statement.tryBlock, incoming, { failures: caught });
+          const normal = advance(statement.tryBlock, incoming, { ...scope, failures: caught });
           if (!caught.length) return normal;
           const entry = add(lineOf(handler.getSourceFile(), handler), binding ? "catch (" + shortText(binding) + ")" : "catch", caught);
           return entry ? normal.concat(advance(handler.block, [{ from: entry.id }], scope)) : normal;
@@ -479,9 +542,13 @@ export async function analyzeScriptImplementation(
       }
       if (ts.isReturnStatement(statement)) {
         const expression = statement.expression;
-        const edges = expression ? expressionFlow(expression, incoming, scope, true) : incoming;
-        if (edges.length) add(line, shortText(statement), edges,
-          expression && !ts.isAwaitExpression(withoutParentheses(expression)) ? unmodeledExpression(expression) : undefined);
+        const edges = expression ? returnExpressionFlow(expression, incoming, scope) : incoming;
+        if (edges.length) {
+          const text = shortText(statement);
+          const step = add(line, scope.returns ? "반환 준비 (" + text + ")" : text, edges,
+            expression && !ts.isAwaitExpression(withoutParentheses(expression)) ? unmodeledExpression(expression) : undefined);
+          if (step) scope.returns?.push({ from: step.id });
+        }
         return [];
       }
       if (ts.isExpressionStatement(statement)) {
@@ -553,7 +620,7 @@ export async function analyzeScriptImplementation(
     active.delete(node.id);
     if (asyncFunction || hasLoopFlow) {
       // 이전 계획의 참조가 새 분석 단계에 잘못 연결되는 것을 막습니다.
-      const prefix = asyncFunction ? "async-v1:" : "for-of-v1:";
+      const prefix = hasFinallyFlow ? "async-finally-v1:" : asyncFunction ? "async-v1:" : "for-of-v1:";
       for (const step of diagram.steps) step.id = prefix + step.id;
       for (const link of diagram.links) {
         link.id = prefix + link.id;
