@@ -280,6 +280,7 @@ export function readScriptDeclaration(text: string, node: CodeNode): { line: num
 
 type FlowStep = FlowDiagram["steps"][number];
 type Incoming = Pick<FlowDiagram["links"][number], "from" | "condition">;
+type FlowScope = { breaks?: Incoming[]; failures?: Incoming[] };
 
 function shortText(node: ts.Node): string {
   const text = node.getText();
@@ -307,6 +308,17 @@ function containsInvocation(expression: ts.Expression, except?: ts.CallExpressio
   return found;
 }
 
+function containsRuntimeSyntax(node: ts.Node, matches: (child: ts.Node) => boolean): boolean {
+  let found = false;
+  visitRuntimeSyntax(node, child => { if (matches(child)) found = true; });
+  return found;
+}
+
+function withoutParentheses(expression: ts.Expression): ts.Expression {
+  while (ts.isParenthesizedExpression(expression)) expression = expression.expression;
+  return expression;
+}
+
 export async function analyzeScriptImplementation(
   entry: CodeNode,
   readSource: (path: string) => Promise<string | null>,
@@ -317,7 +329,7 @@ export async function analyzeScriptImplementation(
   const changed = new Error("상세 분석 중 소스가 바뀌었습니다.");
   let remaining = 256;
 
-  async function expand(node: CodeNode): Promise<FlowDiagram | undefined> {
+  async function expand(node: CodeNode, allowAsync: boolean): Promise<FlowDiagram | undefined> {
     if (!files.has(node.path)) {
       const text = await readSource(node.path);
       if (text === null) throw changed;
@@ -327,10 +339,12 @@ export async function analyzeScriptImplementation(
     const source = files.get(node.path);
     if (!source) return;
     const declaration = topLevelFunctions(source).find(item => item.name.text === node.label && lineOf(source, item) === node.line);
-    if (!declaration || declaration.asteriskToken || (ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Async)) return;
+    if (!declaration || declaration.asteriskToken) return;
+    const asyncFunction = Boolean(ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Async);
+    if (asyncFunction && !allowAsync) return;
     const diagram: FlowDiagram = { path: node.path, sourceNode: node.id, steps: [], links: [] };
     let hasLoopFlow = false;
-    const sites: { line: number; step: FlowStep }[] = [];
+    const sites: { line: number; step: FlowStep; awaited: boolean }[] = [];
     const callCounts = new Map<number, number>();
     function countCall(node: ts.Node): void {
       if (ts.isCallExpression(node)) {
@@ -345,7 +359,7 @@ export async function analyzeScriptImplementation(
       for (const edge of incoming) diagram.links.push({ id: String(diagram.links.length), ...edge, to });
     }
 
-    function add(line: number, label: string, incoming: Incoming[], unresolved?: string): FlowStep | undefined {
+    function add(line: number | undefined, label: string, incoming: Incoming[], unresolved?: string): FlowStep | undefined {
       if (remaining <= 0) {
         diagram.summary = "분석 단계 한도까지 표시했습니다.";
         return;
@@ -357,78 +371,143 @@ export async function analyzeScriptImplementation(
       return step;
     }
 
+    function recordCall(call: ts.CallExpression, step: FlowStep, awaited: boolean): void {
+      const line = lineOf(call.getSourceFile(), call);
+      step.unresolved = "공개본에서 직접 호출의 대상을 확인할 수 없습니다.";
+      if (callCounts.get(line) === 1) sites.push({ line, step, awaited });
+      else step.unresolved = "같은 줄의 여러 호출은 각각의 대상을 확인할 수 없습니다.";
+    }
+
     function expressionCall(expression: ts.Expression, incoming: Incoming[]): Incoming[] {
       if (!incoming.length) return [];
       const call = directCall(expression);
       if (!call || containsInvocation(expression, call)) return incoming;
       const line = lineOf(call.getSourceFile(), call);
-      const step = add(line, shortText(call), incoming, "공개본에서 직접 호출의 대상을 확인할 수 없습니다.");
+      const step = add(line, shortText(call), incoming);
       if (!step) return [];
-      if (callCounts.get(line) === 1) sites.push({ line, step });
-      else step.unresolved = "같은 줄의 여러 호출은 각각의 대상을 확인할 수 없습니다.";
+      recordCall(call, step, false);
       return [{ from: step.id }];
+    }
+
+    function expressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope, allowAwait: boolean): Incoming[] {
+      if (!scope.failures || !containsRuntimeSyntax(expression, ts.isAwaitExpression)) return expressionCall(expression, incoming);
+      const awaited = withoutParentheses(expression);
+      const line = lineOf(awaited.getSourceFile(), awaited);
+      if (!allowAwait || scope.breaks || !ts.isAwaitExpression(awaited) ||
+          containsRuntimeSyntax(awaited.expression, ts.isAwaitExpression)) {
+        add(line, shortText(expression), incoming, "이 식에서 await를 포함한 실행 순서는 확인할 수 없습니다.");
+        return [];
+      }
+      const operand = withoutParentheses(awaited.expression);
+      const call = ts.isCallExpression(operand) && !operand.questionDotToken && ts.isIdentifier(operand.expression) &&
+        !containsInvocation(operand, operand) ? operand : undefined;
+      const step = add(line, shortText(awaited), incoming, !call && containsInvocation(operand)
+        ? "대기 대상 식의 상세 실행 순서는 확인할 수 없습니다." : undefined);
+      if (!step) return [];
+      if (call) recordCall(call, step, true);
+      if (!ts.isNumericLiteral(operand) && !ts.isBigIntLiteral(operand) && !ts.isStringLiteralLike(operand) &&
+          operand.kind !== ts.SyntaxKind.TrueKeyword && operand.kind !== ts.SyntaxKind.FalseKeyword &&
+          operand.kind !== ts.SyntaxKind.NullKeyword) {
+        scope.failures.push({ from: step.id, condition: "대상 평가 또는 대기에 실패할 때" });
+      }
+      return [{ from: step.id, condition: "대기가 정상 완료된 뒤" }];
     }
 
     function unmodeledExpression(expression: ts.Expression): string | undefined {
       return containsInvocation(expression, directCall(expression)) ? "이 식 안의 실행 순서는 확인할 수 없습니다." : undefined;
     }
 
-    function advance(statement: ts.Statement, incoming: Incoming[], breaks?: Incoming[]): Incoming[] {
+    function advance(statement: ts.Statement, incoming: Incoming[], scope: FlowScope): Incoming[] {
       if (!incoming.length) return [];
-      if (ts.isBlock(statement)) return sequence(statement.statements, incoming, breaks);
+      if (ts.isBlock(statement)) return sequence(statement.statements, incoming, scope);
       const line = lineOf(statement.getSourceFile(), statement);
       if (ts.isIfStatement(statement)) {
-        const edges = expressionCall(statement.expression, incoming);
+        const edges = expressionFlow(statement.expression, incoming, scope, false);
         if (!edges.length) return [];
         const step = add(line, `조건 확인 (${shortText(statement.expression)})`, edges, unmodeledExpression(statement.expression));
         if (!step) return [];
-        const yes = advance(statement.thenStatement, [{ from: step.id, condition: "참" }], breaks);
+        const yes = advance(statement.thenStatement, [{ from: step.id, condition: "참" }], scope);
         const no = [{ from: step.id, condition: "거짓" }];
-        return yes.concat(statement.elseStatement ? advance(statement.elseStatement, no, breaks) : no);
+        return yes.concat(statement.elseStatement ? advance(statement.elseStatement, no, scope) : no);
       }
       if (ts.isForOfStatement(statement) && !statement.awaitModifier &&
           !(statement.initializer.flags & ts.NodeFlags.Using)) {
         const { expression, initializer } = statement;
+        if (scope.failures && containsRuntimeSyntax(initializer, ts.isAwaitExpression)) {
+          add(line, shortText(statement), incoming, "반복 항목을 바인딩할 때의 대기 흐름은 확인할 수 없습니다.");
+          return [];
+        }
         const item = ts.isVariableDeclarationList(initializer) ? initializer.declarations[0]?.name : initializer;
         const unresolved = [unmodeledExpression(expression),
           item && ts.isIdentifier(item) ? undefined : "항목을 바인딩하는 상세 흐름은 확인할 수 없습니다."].filter(Boolean).join(" ");
-        const edges = expressionCall(expression, incoming);
+        const edges = expressionFlow(expression, incoming, scope, false);
         if (!edges.length) return [];
         const loop = add(line, `${shortText(expression)}의 항목을 하나씩 순회`, edges, unresolved || undefined);
         hasLoopFlow ||= loop !== undefined || edges !== incoming;
         if (!loop) return [];
         const loopBreaks: Incoming[] = [];
-        const bodyEnds = advance(statement.statement, [{ from: loop.id, condition: "항목을 가져와 바인딩을 마친 뒤" }], loopBreaks);
+        const bodyEnds = advance(statement.statement, [{ from: loop.id, condition: "항목을 가져와 바인딩을 마친 뒤" }],
+          { ...scope, breaks: loopBreaks });
         connect(bodyEnds.map(({ from, condition }) => ({
           from, condition: condition ? `${condition}, 다음 항목 확인` : "다음 항목 확인",
         })), loop.id);
         return [{ from: loop.id, condition: "더 가져올 항목이 없을 때" }, ...loopBreaks];
       }
-      if (breaks && ts.isBreakStatement(statement) && !statement.label) {
+      if (scope.breaks && ts.isBreakStatement(statement) && !statement.label) {
         const step = add(line, shortText(statement), incoming);
-        if (step) breaks.push({ from: step.id, condition: "반복의 종료 처리가 정상 완료된 뒤" });
+        if (step) scope.breaks.push({ from: step.id, condition: "반복의 종료 처리가 정상 완료된 뒤" });
+        return [];
+      }
+      if (scope.failures && !scope.breaks && ts.isTryStatement(statement) && !statement.finallyBlock &&
+          statement.catchClause && containsRuntimeSyntax(statement.tryBlock,
+            child => ts.isAwaitExpression(child) || ts.isThrowStatement(child))) {
+        const handler = statement.catchClause;
+        const binding = handler.variableDeclaration?.name;
+        if (!binding || ts.isIdentifier(binding)) {
+          const caught: Incoming[] = [];
+          const normal = advance(statement.tryBlock, incoming, { failures: caught });
+          if (!caught.length) return normal;
+          const entry = add(lineOf(handler.getSourceFile(), handler), binding ? "catch (" + shortText(binding) + ")" : "catch", caught);
+          return entry ? normal.concat(advance(handler.block, [{ from: entry.id }], scope)) : normal;
+        }
+      }
+      if (scope.failures && !scope.breaks && ts.isThrowStatement(statement) &&
+          !containsRuntimeSyntax(statement.expression, ts.isAwaitExpression)) {
+        const step = add(line, shortText(statement), incoming, unmodeledExpression(statement.expression));
+        if (step) scope.failures.push({ from: step.id, condition: "예외를 던질 때" });
         return [];
       }
       if (ts.isReturnStatement(statement)) {
         const expression = statement.expression;
-        const edges = expression ? expressionCall(expression, incoming) : incoming;
-        if (edges.length) add(line, shortText(statement), edges, expression && unmodeledExpression(expression));
+        const edges = expression ? expressionFlow(expression, incoming, scope, true) : incoming;
+        if (edges.length) add(line, shortText(statement), edges,
+          expression && !ts.isAwaitExpression(withoutParentheses(expression)) ? unmodeledExpression(expression) : undefined);
         return [];
       }
       if (ts.isExpressionStatement(statement)) {
-        const edges = expressionCall(statement.expression, incoming);
+        const edges = expressionFlow(statement.expression, incoming, scope, true);
         if (edges !== incoming) return edges;
         const step = add(line, shortText(statement), incoming, unmodeledExpression(statement.expression));
         return step ? [{ from: step.id }] : [];
       }
       if (ts.isVariableStatement(statement)) {
+        if (scope.failures && (statement.declarationList.flags & ts.NodeFlags.Using)) {
+          add(line, shortText(statement), incoming, "이 구문의 자원 정리 흐름은 확인할 수 없습니다.");
+          return [];
+        }
         let edges = incoming;
         for (const binding of statement.declarationList.declarations) {
           if (!edges.length) break;
-          if (binding.initializer) edges = expressionCall(binding.initializer, edges);
+          const { initializer } = binding;
+          if (scope.failures && containsRuntimeSyntax(binding.name, ts.isAwaitExpression)) {
+            add(lineOf(binding.getSourceFile(), binding), shortText(binding), edges,
+              "변수 바인딩에 포함된 대기 흐름은 확인할 수 없습니다.");
+            return [];
+          }
+          if (initializer) edges = expressionFlow(initializer, edges, scope, ts.isIdentifier(binding.name));
           if (!edges.length) break;
           const step = add(lineOf(binding.getSourceFile(), binding), shortText(binding), edges,
-            binding.initializer && unmodeledExpression(binding.initializer));
+            initializer && !ts.isAwaitExpression(withoutParentheses(initializer)) ? unmodeledExpression(initializer) : undefined);
           edges = step ? [{ from: step.id }] : [];
         }
         return edges;
@@ -438,9 +517,9 @@ export async function analyzeScriptImplementation(
       return [];
     }
 
-    function sequence(statements: ts.NodeArray<ts.Statement>, incoming: Incoming[], breaks?: Incoming[]): Incoming[] {
+    function sequence(statements: ts.NodeArray<ts.Statement>, incoming: Incoming[], scope: FlowScope): Incoming[] {
       for (const statement of statements) {
-        incoming = advance(statement, incoming, breaks);
+        incoming = advance(statement, incoming, scope);
         if (!incoming.length) break;
       }
       return incoming;
@@ -449,11 +528,13 @@ export async function analyzeScriptImplementation(
     const start = add(node.line, declaration.name.text, [], declaration.parameters.some(item => item.initializer)
       ? "매개변수 기본값의 실행 순서는 확인할 수 없습니다." : undefined);
     if (!start) return;
-    const pending = sequence(declaration.body.statements, [{ from: start.id }]);
+    const failures = asyncFunction ? [] : undefined;
+    const pending = sequence(declaration.body.statements, [{ from: start.id }], { failures });
     if (pending.length) add(source.getLineAndCharacterOfPosition(declaration.body.end - 1).line + 1, "함수 끝", pending);
+    if (failures?.length) add(undefined, "함수가 반환한 Promise 거절", failures);
     active.add(node.id);
     const matches = sites.length ? await calls(node, sites.map(({ line }) => line)) : [];
-    for (const { line, step } of sites) {
+    for (const { line, step, awaited } of sites) {
       const targets = matches.filter(match => match.line === line);
       if (targets.length !== 1) continue;
       const target = targets[0].target;
@@ -461,7 +542,7 @@ export async function analyzeScriptImplementation(
         step.unresolved = active.has(target.id) ? "이미 따라가는 함수로 돌아오는 호출입니다." : "분석 단계 한도에 도달했습니다.";
         continue;
       }
-      const implementation = await expand(target);
+      const implementation = await expand(target, awaited);
       if (implementation) {
         step.implementation = implementation;
         delete step.unresolved;
@@ -470,21 +551,21 @@ export async function analyzeScriptImplementation(
       }
     }
     active.delete(node.id);
-    if (hasLoopFlow) {
-      // 기존 계획의 숫자 참조가 새 반복 단계나 연결을 가리키지 않게 합니다.
-      const loopId = (id: string) => "for-of-v1:" + id;
-      for (const step of diagram.steps) step.id = loopId(step.id);
+    if (asyncFunction || hasLoopFlow) {
+      // 이전 계획의 참조가 새 분석 단계에 잘못 연결되는 것을 막습니다.
+      const prefix = asyncFunction ? "async-v1:" : "for-of-v1:";
+      for (const step of diagram.steps) step.id = prefix + step.id;
       for (const link of diagram.links) {
-        link.id = loopId(link.id);
-        link.from = loopId(link.from);
-        link.to = loopId(link.to);
+        link.id = prefix + link.id;
+        link.from = prefix + link.from;
+        link.to = prefix + link.to;
       }
     }
     return diagram;
   }
 
   try {
-    return (await expand(entry)) ?? "missing";
+    return (await expand(entry, true)) ?? "missing";
   } catch (error) {
     if (error === changed) return null;
     throw error;
