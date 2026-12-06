@@ -379,18 +379,30 @@ export function collectStandardPromiseAll(
         const parent = node.parent;
         // 전역 객체를 넘기거나 표준 생성자를 읽어 별칭을 만들면 교체 가능성을 배제할 수 없다.
         if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
-          if (parent.name.text === "Promise") possiblyReplaced = true;
+          if (parent.name.text === "Promise" || parent.name.text === "Array") possiblyReplaced = true;
         } else if (ts.isElementAccessExpression(parent) && parent.expression === node ||
           ts.isCallExpression(parent) && parent.arguments.includes(node) ||
           ts.isVariableDeclaration(parent) && parent.initializer === node) possiblyReplaced = true;
       }
-      if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) &&
-          node.expression.text === "Array" && node.name.text === "prototype") {
-        const use = node.parent;
-        if (changesProperty(node) ||
-            (ts.isPropertyAccessExpression(use) || ts.isElementAccessExpression(use)) &&
-              use.expression === node && changesProperty(use) ||
-            ts.isCallExpression(use) && use.arguments.includes(node)) possiblyReplaced = true;
+      if (ts.isIdentifier(node) && node.text === "Array") {
+        const prototype = node.parent;
+        const accessesPrototype = ts.isPropertyAccessExpression(prototype) && prototype.name.text === "prototype" ||
+          ts.isElementAccessExpression(prototype) &&
+            ts.isStringLiteral(prototype.argumentExpression) && prototype.argumentExpression.text === "prototype";
+        if (accessesPrototype && prototype.expression === node) {
+          const use = prototype.parent;
+          const readsMember = (ts.isPropertyAccessExpression(use) || ts.isElementAccessExpression(use)) &&
+            use.expression === prototype && !changesProperty(use);
+          if (!readsMember && !ts.isTypeOfExpression(use)) possiblyReplaced = true;
+        } else if (ts.isVariableDeclaration(prototype) && prototype.initializer === node ||
+          ts.isCallExpression(prototype) && prototype.arguments.includes(node) ||
+          ts.isReturnStatement(prototype) || changesProperty(node)) possiblyReplaced = true;
+      }
+      if (ts.isCallExpression(node) && ts.isPropertyAccessExpression(node.expression) &&
+          ts.isIdentifier(node.expression.expression) && ["Object", "Reflect"].includes(node.expression.expression.text) &&
+          node.expression.name.text === "getPrototypeOf" && node.arguments[0] &&
+          ts.isArrayLiteralExpression(withoutParentheses(node.arguments[0]))) {
+        possiblyReplaced = true;
       }
       if (ts.isCallExpression(node) && !ts.isOptionalChain(node) && promiseAllAccess(node.expression) &&
           binding(node.expression.expression).some(item => item.getSourceFile().fileName === path) &&

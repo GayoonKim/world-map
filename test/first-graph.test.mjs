@@ -2894,7 +2894,12 @@ async function prepare(id) { return id; }
     assert.ok(partial.steps.every(step => !step.label.startsWith("호출 시작")), source);
   }
   for (const replacement of ["Promise.all = custom;", "globalThis.Promise = custom;",
-    'Object.defineProperty(Promise, "all", { value: custom });', "Array.prototype[Symbol.iterator] = custom;"]) {
+    'Object.defineProperty(Promise, "all", { value: custom });', "Array.prototype[Symbol.iterator] = custom;",
+    "const p = Array.prototype; p[Symbol.iterator] = custom;",
+    'const p = Array["prototype"]; Object.defineProperty(p, Symbol.iterator, { value: custom });',
+    "globalThis.Array.prototype[Symbol.iterator] = custom;",
+    "const Constructor = Array; Constructor.prototype[Symbol.iterator] = custom;",
+    "Object.getPrototypeOf([])[Symbol.iterator] = custom;"]) {
     assert.equal(collectStandardPromiseAll(new Map([[path, program], ["replacement.js", replacement]]),
       "javascript").size, 0, replacement);
   }
@@ -2984,7 +2989,7 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
     const screenshots = process.env.WORLDMAP_PROMISE_ALL_QA_DIR;
     if (screenshots) await page.screenshot({ path: join(screenshots, language + "-current.png") });
 
-    await atomicSave(override, "globalThis.Promise.all = replacement;\n" + untouched);
+    await atomicSave(override, "const alias = globalThis.Array.prototype; alias[Symbol.iterator] = replacement;\n" + untouched);
     const replaced = await publishedFlow(page, "orders", file, "checkout", result => result.flowBasis !== flowBasis);
     assert.ok(!replaced.diagram.steps.some(step => step.label === wait.label));
     await planned.getByText(/기준 코드와 계획 갱신/).waitFor();
