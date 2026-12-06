@@ -43,7 +43,8 @@ async function assembleGraph(
 
   if (previous && previousGraph && previous.httpFiles.length === scriptFiles.length &&
       scriptFiles.every(({ path, digest }, i) =>
-        path === previous.httpFiles[i].path && digest === previous.httpFiles[i].digest)) {
+        path === previous.httpFiles[i].path && digest === previous.httpFiles[i].digest &&
+        previous.httpFiles[i].standardPromiseAll !== undefined)) {
     graph.nodes = graph.nodes.concat(previousGraph.nodes.filter(node => node.kind === "function" && isScriptSource(node.path)));
     graph.relations = graph.relations.concat(previousGraph.relations.filter(relation => isScriptSource(relation.path)));
     graph.unresolvedCalls += previousGraph.unresolvedCalls - resolveSwiftGraph(previous).unresolvedCalls;
@@ -61,7 +62,8 @@ async function assembleGraph(
     sources[isTypeScriptSource(path) ? "typescript" : "javascript"].set(path, text);
   }
 
-  const { resolveScriptGraph } = await import("./typescript.js");
+  const { resolveScriptGraph, collectStandardPromiseAll } = await import("./typescript.js");
+  const standardPromiseAll = new Map<string, number[]>();
   for (const language of ["typescript", "javascript"] as const) {
     if (!sources[language].size) continue;
     const scriptGraph = resolveScriptGraph(sources[language], language);
@@ -70,7 +72,11 @@ async function assembleGraph(
       from: httpFileId(node.path), to: node.id, kind: "contains", path: node.path, line: node.line,
     })), scriptGraph.relations);
     graph.unresolvedCalls += scriptGraph.unresolvedCalls;
+    for (const [path, positions] of collectStandardPromiseAll(sources[language], language)) {
+      standardPromiseAll.set(path, positions);
+    }
   }
+  snapshot.httpFiles = scriptFiles.map(file => ({ ...file, standardPromiseAll: standardPromiseAll.get(file.path) ?? [] }));
   return { graph, previousGraph, additionalParsedFiles: scriptFiles.length - changedSources.size };
 }
 
@@ -79,7 +85,9 @@ process.once("message", async (request: AnalysisRequest) => {
   try {
     if (request.mode === "implementation") {
       const { analysisId, databasePath, target, sourcePath, rootIdentity } = request;
-      const result = await readPublishedImplementation(databasePath, target, request.swiftOnly, async ({ node, digest, calls, previousRulePaths }) => {
+      const result = await readPublishedImplementation(databasePath, target, request.swiftOnly, async (
+        { node, digest, calls, standardPromiseAll, previousRulePaths },
+      ) => {
         const read = async (path: string) => {
           const expected = await digest(path);
           if (!expected) return null;
@@ -88,7 +96,7 @@ process.once("message", async (request: AnalysisRequest) => {
         };
         if (isScriptSource(node.path)) {
           const { analyzeScriptImplementation } = await import("./typescript.js");
-          return analyzeScriptImplementation(node, read, calls);
+          return analyzeScriptImplementation(node, read, calls, standardPromiseAll);
         }
         return analyzeSwiftImplementation(node, read, calls);
       });
@@ -116,6 +124,7 @@ process.once("message", async (request: AnalysisRequest) => {
     let parsedFiles = swift.parsedFiles + http.parsedFiles;
     const changed = !previous || parsedFiles !== 0 || snapshot.files.length !== previous.files.length ||
       snapshot.httpFiles.length !== previous.httpFiles.length ||
+      snapshot.httpFiles.some(file => file.standardPromiseAll === undefined) ||
       JSON.stringify(snapshot.rulePaths) !== JSON.stringify(previous.rulePaths);
     if (changed) {
       const { graph, previousGraph, additionalParsedFiles } = await assembleGraph(

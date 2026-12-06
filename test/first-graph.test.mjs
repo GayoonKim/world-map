@@ -17,7 +17,7 @@ import { openCurrentFlow, taskFlowRequestPath } from "../dist/current-flow.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { composePreview, parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
 import { analyzeSwift, analyzeSwiftFlow, analyzeSwiftImplementation } from "../dist/swift.js";
-import { analyzeScriptImplementation, resolveScriptGraph } from "../dist/typescript.js";
+import { analyzeScriptImplementation, collectStandardPromiseAll, resolveScriptGraph } from "../dist/typescript.js";
 import { projectKeyFlow } from "../dist/project-flow.js";
 import { startEventStreamProxy } from "./support/event-stream-proxy.mjs";
 
@@ -2838,6 +2838,160 @@ for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]
     await current.locator(".task-step").getByText("Rules.recheck(value)", { exact: true }).waitFor();
     assert.equal(navigations, 1);
     t.diagnostic("Chrome " + browser.version() + "에서 메서드 본문, 원문과 계획 비교, 같은 탭 갱신 확인");
+  });
+}
+
+test("Promise.all은 개별 호출 시작과 공동 대기 및 실패를 구분한다", async () => {
+  const path = "orders.js";
+  const program = `async function run(id) {
+  try {
+    const result = await Promise.all([
+      read(id),
+      prepare(id),
+    ]);
+    save(result);
+  } catch { report(); }
+}
+async function read(id) { return id; }
+async function prepare(id) { return id; }
+`;
+  const graph = resolveScriptGraph(new Map([[path, program]]), "javascript");
+  const node = graph.nodes.find(node => node.label === "run");
+  const read = async () => program;
+  const calls = async (node, lines) => graph.relations.filter(link => link.from === node.id && lines.includes(link.line))
+    .map(link => ({ line: link.line, target: graph.nodes.find(node => node.id === link.to) }));
+  const evidence = collectStandardPromiseAll(new Map([[path, program]]), "javascript");
+  const diagram = await analyzeScriptImplementation(node, read, calls, async file => evidence.get(file) ?? []);
+  const first = "호출 시작 (read(id))";
+  const second = "호출 시작 (prepare(id))";
+  const waiting = "작업 2개의 결과를 기다림 (Promise.all)";
+  const started = "호출이 반환된 뒤";
+  const startFailed = "호출을 평가하거나 시작하다 예외가 발생할 때";
+  const failure = "묶음 생성 또는 대기에 실패할 때";
+  const next = diagram.steps.find(step => step.label.startsWith("result = await Promise.all")).label;
+  const leadsTo = (from, ...expected) => assert.deepEqual(destinations(diagram, from).sort(), expected.sort(), from);
+  leadsTo(first, [started, second], [startFailed, "catch"]);
+  leadsTo(second, [started, waiting], [startFailed, "catch"]);
+  leadsTo(waiting, ["모든 결과가 준비된 뒤", next], [failure, "catch"]);
+  leadsTo(next, [undefined, "save(result)"]);
+  for (const [label, line, target] of [[first, 4, "read"], [second, 5, "prepare"]]) {
+    const step = diagram.steps.find(step => step.label === label);
+    assert.equal(step.line, line);
+    assert.equal(step.implementation.sourceNode, graph.nodes.find(node => node.label === target).id);
+  }
+  assert.match(diagram.steps.find(step => step.label === waiting).note, /계속 진행/);
+  assert.ok(diagram.steps.every(step => step.id.startsWith("async-parallel-v1:")));
+
+  for (const source of [
+    "async function run(Promise) { return await Promise.all([read(), prepare()]); }",
+    "async function run() { Promise.all = custom; return await Promise.all([read(), prepare()]); }",
+    "async function run() { return await Promise.all([...tasks]); }",
+    "async function run() { return await Promise.all([read(await value), prepare()]); }",
+  ]) {
+    const evidence = collectStandardPromiseAll(new Map([[path, source]]), "javascript");
+    const partial = await analyzeScriptImplementation(node, async () => source, async () => [], async file => evidence.get(file) ?? []);
+    assert.ok(partial.steps.every(step => step.id.startsWith("async-v1:")), source);
+    assert.ok(partial.steps.every(step => !step.label.startsWith("호출 시작")), source);
+  }
+  for (const replacement of ["Promise.all = custom;", "globalThis.Promise = custom;",
+    'Object.defineProperty(Promise, "all", { value: custom });', "Array.prototype[Symbol.iterator] = custom;"]) {
+    assert.equal(collectStandardPromiseAll(new Map([[path, program], ["replacement.js", replacement]]),
+      "javascript").size, 0, replacement);
+  }
+});
+
+for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]) {
+  test(language + " 작업에서 Promise.all의 시작과 대기를 예정 흐름과 비교한다", { timeout: 35_000 }, async t => {
+    const { root, project, after } = await makeWorkspace(t);
+    const repository = join(root, "orders");
+    const tasks = join(root, "tasks");
+    const folder = join(tasks, "checkout");
+    const config = join(project, ".worldmap");
+    await mkdir(repository);
+    await mkdir(folder, { recursive: true });
+    await mkdir(config);
+    execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+    await writeFile(join(config, "repository.json"), JSON.stringify({ id: "orders", path: repository }));
+    const file = "checkout." + extension;
+    const override = join(repository, "promise-config." + extension);
+    const arg = extension === "ts" ? "value: number" : "value";
+    const untouched = "export function configure() {}";
+    await writeFile(override, untouched);
+    await writeFile(join(repository, file), [
+      "export async function checkout(" + arg + ") {",
+      "  try {",
+      "    const result = await Promise.all([",
+      "      load(value),",
+      "      prepare(value),",
+      "    ]);",
+      "    return result;",
+      "  } catch { return []; }",
+      "}",
+      "async function load(" + arg + ") { return value; }",
+      "async function prepare(" + arg + ") { return value + 1; }",
+    ].join("\n"));
+    const server = await startServer(project, undefined, ["--tasks-dir", tasks]);
+    after.push(() => server.stop());
+    const browser = await chromium.launch({ executablePath: chrome });
+    after.unshift(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, baseURL: server.url });
+    page.setDefaultTimeout(7_000);
+    const { diagram, flowBasis } = await publishedFlow(page, "orders", file, "checkout");
+    const wait = diagram.steps.find(step => step.label === "작업 2개의 결과를 기다림 (Promise.all)");
+    const first = diagram.steps.find(step => step.label === "호출 시작 (load(value))");
+    assert.equal(wait?.line, 3);
+    assert.equal(first?.implementation?.path, file);
+    const reference = id => ({ target: "checkout", id });
+    const target = { id: "checkout", kind: "existing", workspace: "orders", file, name: "checkout" };
+    const task = {
+      schemaVersion: 1, id: "checkout", title: language + " 공동 대기 비교", changesExistingBehavior: true,
+      workspaces: [{ id: "orders", repositoryId: "orders", path: "code/orders", flowBases: { [language]: flowBasis } }],
+      initial: {
+        entry: "step-" + diagram.steps[0].id, targets: [target],
+        steps: diagram.steps.map(step => ({ id: "step-" + step.id, label: step.label, sourceStep: reference(step.id) })),
+        links: diagram.links.map(link => ({
+          id: "link-" + link.id, from: "step-" + link.from, to: "step-" + link.to, sourceLink: reference(link.id),
+        })),
+      },
+      phases: [{ id: "plan", title: "묶음 실패 기록", file: "worldmap-plan-log.json", dependsOn: [] }],
+    };
+    await writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task));
+    const failure = diagram.steps.find(step => step.label === "catch");
+    await writeFile(join(folder, task.phases[0].file), JSON.stringify({
+      id: "plan", summary: "오류를 처리할 때 실패를 기록합니다.", currentFlowTarget: target.id,
+      steps: [{ id: "log", label: "묶음 실패 기록 추가" }],
+      links: [{ id: "report", from: "step-" + failure.id, to: "log" }],
+      changes: [{ id: "report-failure", reason: "오류 처리 결과를 보존합니다.", effects: [
+        { operation: "add", entity: "step", id: "log" },
+        { operation: "add", entity: "link", id: "report" },
+      ] }],
+    }));
+    let navigations = 0;
+    page.on("framenavigated", frame => { if (page.mainFrame() === frame) navigations++; });
+    await page.goto(server.url);
+    await showTasks(page);
+    await page.getByRole("button", { name: task.title, exact: true }).click();
+    const planned = page.locator("#task-planned-panel");
+    await planned.locator(".task-step[data-change='add']").getByText("묶음 실패 기록 추가", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "현재 구현 보기", exact: true }).click();
+    const current = page.locator("#task-current-panel");
+    await current.getByText("묶음 생성 또는 대기에 실패할 때 →", { exact: true }).waitFor();
+    await current.getByText(/이미 시작한 다른 작업은 계속 진행/).waitFor();
+    await current.locator(".task-step").getByText(first.label, { exact: true }).click();
+    const sourceWindow = current.getByRole("dialog", { name: "코드 원문" });
+    await sourceWindow.locator(".node-source-highlight").getByText("load(value),", { exact: true }).waitFor();
+    await page.keyboard.press("Escape");
+    const screenshots = process.env.WORLDMAP_PROMISE_ALL_QA_DIR;
+    if (screenshots) await page.screenshot({ path: join(screenshots, language + "-current.png") });
+
+    await atomicSave(override, "globalThis.Promise.all = replacement;\n" + untouched);
+    const replaced = await publishedFlow(page, "orders", file, "checkout", result => result.flowBasis !== flowBasis);
+    assert.ok(!replaced.diagram.steps.some(step => step.label === wait.label));
+    await planned.getByText(/기준 코드와 계획 갱신/).waitFor();
+    await atomicSave(override, untouched);
+    await current.locator(".task-step").getByText(wait.label, { exact: true }).waitFor();
+    assert.equal(navigations, 1);
+    t.diagnostic("Chrome " + browser.version() + "에서 표준 호출 교체와 복원, 시작 및 대기, 계획과 원문을 같은 탭에서 확인");
   });
 }
 

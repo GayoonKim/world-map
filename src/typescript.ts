@@ -1,4 +1,5 @@
-import { posix } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
 import ts from "typescript";
 import type { CodeNode, CodeRelation, FlowDiagram, Graph } from "./graph.js";
 
@@ -261,10 +262,11 @@ function visitRuntimeSyntax(node: ts.Node, visit: (node: ts.Node) => void): void
   ts.forEachChild(node, child => visitRuntimeSyntax(child, visit));
 }
 
-export function resolveScriptGraph(
-  sources: ReadonlyMap<string, string>, language: ScriptLanguage,
-): Pick<Graph, "nodes" | "relations" | "unresolvedCalls"> {
+function scriptProgram(
+  sources: ReadonlyMap<string, string>, language: ScriptLanguage, library?: { path: string; text: string },
+): ts.Program {
   const files = new Map([...sources].map(([path, text]) => [sourceRoot + "/" + path, text]));
+  if (library) files.set(library.path, library.text);
   const options: ts.CompilerOptions = {
     noEmit: true,
     noLib: true,
@@ -295,7 +297,13 @@ export function resolveScriptGraph(
       });
     },
   };
-  const program = ts.createProgram([...files.keys()], options, host);
+  return ts.createProgram([...files.keys()], options, host);
+}
+
+export function resolveScriptGraph(
+  sources: ReadonlyMap<string, string>, language: ScriptLanguage,
+): Pick<Graph, "nodes" | "relations" | "unresolvedCalls"> {
+  const program = scriptProgram(sources, language);
   const declarations = new Map<Callable, CodeNode>();
   for (const path of sources.keys()) {
     const source = program.getSourceFile(sourceRoot + "/" + path);
@@ -327,6 +335,74 @@ export function resolveScriptGraph(
     visitRuntimeSyntax(declaration.body, visit);
   }
   return { nodes: [...declarations.values()], relations, unresolvedCalls };
+}
+
+function promiseAllAccess(node: ts.Node): node is ts.PropertyAccessExpression & { expression: ts.Identifier } {
+  return ts.isPropertyAccessExpression(node) && !ts.isOptionalChain(node) && node.name.text === "all" &&
+    ts.isIdentifier(node.expression) && node.expression.text === "Promise";
+}
+
+export function collectStandardPromiseAll(
+  sources: ReadonlyMap<string, string>, language: ScriptLanguage,
+): Map<string, number[]> {
+  const positions = new Map<string, number[]>();
+  if (![...sources.values()].some(source => source.includes("Promise") && source.includes("all"))) return positions;
+  const name = "lib.es2015.promise.d.ts";
+  const path = "/worldmap-language/" + name;
+  const text = readFileSync(join(dirname(ts.getDefaultLibFilePath({})), name), "utf8");
+  const program = scriptProgram(sources, language, { path, text });
+  const checker = program.getTypeChecker();
+  let possiblyReplaced = false;
+
+  function binding(node: ts.Node): readonly ts.Declaration[] {
+    return checker.getSymbolAtLocation(node)?.declarations ?? [];
+  }
+
+  for (const file of sources.keys()) {
+    const source = program.getSourceFile(sourceRoot + "/" + file)!;
+    const calls: number[] = [];
+    function visit(node: ts.Node): void {
+      if (ts.isIdentifier(node) && node.text === "Promise") {
+        const parent = node.parent;
+        const declarations = binding(node);
+        if (declarations.some(item => item.getSourceFile().fileName === path) &&
+            (declarations.some(item => item.getSourceFile().fileName !== path) ||
+             !ts.isPartOfTypeNode(node) && !ts.isTypeQueryNode(parent) &&
+             !(ts.isPropertyAccessExpression(parent) && parent.expression === node &&
+               parent.name.text !== "prototype" && !changesProperty(parent)) &&
+             !(ts.isNewExpression(parent) && parent.expression === node))) {
+          possiblyReplaced = true;
+        }
+      }
+      if (ts.isIdentifier(node) && ["globalThis", "global", "window", "self"].includes(node.text) &&
+          !ts.isPartOfTypeNode(node) && !ts.isTypeQueryNode(node.parent)) {
+        const parent = node.parent;
+        // 전역 객체를 넘기거나 표준 생성자를 읽어 별칭을 만들면 교체 가능성을 배제할 수 없다.
+        if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+          if (parent.name.text === "Promise") possiblyReplaced = true;
+        } else if (ts.isElementAccessExpression(parent) && parent.expression === node ||
+          ts.isCallExpression(parent) && parent.arguments.includes(node) ||
+          ts.isVariableDeclaration(parent) && parent.initializer === node) possiblyReplaced = true;
+      }
+      if (ts.isPropertyAccessExpression(node) && ts.isIdentifier(node.expression) &&
+          node.expression.text === "Array" && node.name.text === "prototype") {
+        const use = node.parent;
+        if (changesProperty(node) ||
+            (ts.isPropertyAccessExpression(use) || ts.isElementAccessExpression(use)) &&
+              use.expression === node && changesProperty(use) ||
+            ts.isCallExpression(use) && use.arguments.includes(node)) possiblyReplaced = true;
+      }
+      if (ts.isCallExpression(node) && !ts.isOptionalChain(node) && promiseAllAccess(node.expression) &&
+          binding(node.expression.expression).some(item => item.getSourceFile().fileName === path) &&
+          binding(node.expression.name).some(item => item.getSourceFile().fileName === path)) {
+        calls.push(node.getStart(source));
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    if (calls.length) positions.set(file, calls);
+  }
+  return possiblyReplaced ? new Map() : positions;
 }
 
 export function readScriptDeclaration(text: string, node: CodeNode): { line: number; text: string } | undefined {
@@ -405,8 +481,9 @@ export async function analyzeScriptImplementation(
   entry: CodeNode,
   readSource: (path: string) => Promise<string | null>,
   calls: (node: CodeNode, lines: number[]) => Promise<{ line: number; target: CodeNode }[]>,
+  standardPromiseAll: (path: string) => Promise<readonly number[]> = async () => [],
 ): Promise<FlowDiagram | "missing" | null> {
-  const files = new Map<string, { source: ts.SourceFile; declarations: Map<string, Callable> } | undefined>();
+  const files = new Map<string, { source: ts.SourceFile; declarations: Map<string, Callable>; promiseAll: Set<number> } | undefined>();
   const active = new Set<string>();
   const changed = new Error("상세 분석 중 소스가 바뀌었습니다.");
   let remaining = 256;
@@ -418,13 +495,13 @@ export async function analyzeScriptImplementation(
       const source = ts.createSourceFile(node.path, text, ts.ScriptTarget.Latest, true);
       const language = node.path.endsWith(".js") ? "javascript" : "typescript";
       files.set(node.path, hasParseError(source) ? undefined : {
-        source,
+        source, promiseAll: new Set(await standardPromiseAll(node.path)),
         declarations: new Map(fileCallables(source, node.path, language).map(entry => [entry.node.id, entry.declaration])),
       });
     }
     const file = files.get(node.path);
     if (!file) return;
-    const { source, declarations } = file;
+    const { source, declarations, promiseAll } = file;
     const declaration = declarations.get(node.id);
     if (!declaration || declaration.asteriskToken || lineOf(source, declaration) !== node.line) return;
     const asyncFunction = Boolean(ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Async);
@@ -437,7 +514,8 @@ export async function analyzeScriptImplementation(
     let hasFinallyFlow = false;
     let hasCatchFinallyFlow = false;
     let hasMethodFlow = ts.isMethodDeclaration(declaration);
-    const sites: { line: number; step: FlowStep; awaited: boolean }[] = [];
+    let hasParallelFlow = false;
+    const sites: { line: number; step: FlowStep; allowAsync: boolean }[] = [];
     const callCounts = new Map<number, number>();
     const memberLines = new Set<number>();
     function countCall(node: ts.Node): void {
@@ -481,11 +559,11 @@ export async function analyzeScriptImplementation(
       return step;
     }
 
-    function recordCall(call: ts.CallExpression, step: FlowStep, awaited: boolean): void {
+    function recordCall(call: ts.CallExpression, step: FlowStep, allowAsync: boolean): void {
       const line = lineOf(call.getSourceFile(), call);
       hasMethodFlow ||= ts.isPropertyAccessExpression(call.expression);
       step.unresolved = "공개본에서 직접 호출의 대상을 확인할 수 없습니다.";
-      if (callCounts.get(line) === 1) sites.push({ line, step, awaited });
+      if (callCounts.get(line) === 1) sites.push({ line, step, allowAsync });
       else step.unresolved = "같은 줄의 여러 호출은 각각의 대상을 확인할 수 없습니다.";
     }
 
@@ -503,6 +581,8 @@ export async function analyzeScriptImplementation(
     function awaitFlow(awaited: ts.AwaitExpression, incoming: Incoming[], failures: Incoming[], cleanup?: string): Incoming[] {
       if (!incoming.length) return [];
       const operand = withoutParentheses(awaited.expression);
+      const group = !cleanup && promiseAll.has(operand.getStart(source)) && promiseCalls(operand);
+      if (group && remaining >= group.length + 1) return awaitCalls(awaited, group, incoming, failures);
       const candidate = recognizedCall(operand);
       const call = candidate && !containsInvocation(operand, candidate) ? candidate : undefined;
       const label = cleanup ? cleanup + " (" + shortText(awaited) + ")" : shortText(awaited);
@@ -514,6 +594,34 @@ export async function analyzeScriptImplementation(
         failures.push({ from: step.id, condition: cleanup ? "정리 대상 평가 또는 대기에 실패할 때" : "대상 평가 또는 대기에 실패할 때" });
       }
       return [{ from: step.id, condition: cleanup ? "정리가 정상 완료된 뒤" : "대기가 정상 완료된 뒤" }];
+    }
+
+    function promiseCalls(expression: ts.Expression): ts.CallExpression[] | undefined {
+      if (!ts.isCallExpression(expression) || expression.arguments.length !== 1) return;
+      const array = withoutParentheses(expression.arguments[0]);
+      if (!ts.isArrayLiteralExpression(array) || array.elements.length < 2) return;
+      const started: ts.CallExpression[] = [];
+      for (const item of array.elements) {
+        const call = recognizedCall(withoutParentheses(item));
+        if (!call || containsInvocation(call, call)) return;
+        started.push(call);
+      }
+      return started;
+    }
+
+    function awaitCalls(awaited: ts.AwaitExpression, group: ts.CallExpression[], incoming: Incoming[],
+      failures: Incoming[]): Incoming[] {
+      hasParallelFlow = true;
+      for (const call of group) {
+        const step = add(lineOf(source, call), "호출 시작 (" + shortText(call) + ")", incoming)!;
+        recordCall(call, step, true);
+        failures.push({ from: step.id, condition: "호출을 평가하거나 시작하다 예외가 발생할 때" });
+        incoming = [{ from: step.id, condition: "호출이 반환된 뒤" }];
+      }
+      const wait = add(lineOf(source, awaited), `작업 ${group.length}개의 결과를 기다림 (Promise.all)`, incoming)!;
+      wait.note = "표준 Promise.all과 기본 배열 순회 기준입니다. 묶음이 거절돼도 이미 시작한 다른 작업은 계속 진행할 수 있습니다.";
+      failures.push({ from: wait.id, condition: "묶음 생성 또는 대기에 실패할 때" });
+      return [{ from: wait.id, condition: "모든 결과가 준비된 뒤" }];
     }
 
     function expressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope, allowAwait: boolean): Incoming[] {
@@ -745,7 +853,7 @@ export async function analyzeScriptImplementation(
     active.add(node.id);
     const directLines = sites.map(({ line }) => line).filter(line => !memberLines.has(line));
     const matches = directLines.length ? memberMatches.concat(await calls(node, directLines)) : memberMatches;
-    for (const { line, step, awaited } of sites) {
+    for (const { line, step, allowAsync } of sites) {
       const targets = matches.filter(match => match.line === line);
       if (targets.length !== 1) continue;
       const target = targets[0].target;
@@ -753,7 +861,7 @@ export async function analyzeScriptImplementation(
         step.unresolved = active.has(target.id) ? "이미 따라가는 함수로 돌아오는 호출입니다." : "분석 단계 한도에 도달했습니다.";
         continue;
       }
-      const implementation = await expand(target, awaited);
+      const implementation = await expand(target, allowAsync);
       if (implementation) {
         step.implementation = implementation;
         delete step.unresolved;
@@ -764,7 +872,8 @@ export async function analyzeScriptImplementation(
     active.delete(node.id);
     if (asyncFunction || hasLoopFlow || hasLoopExitFlow || hasMethodFlow) {
       // 이전 계획의 참조가 새 분석 단계에 잘못 연결되는 것을 막습니다.
-      const prefix = hasMethodFlow ? "method-flow-v1:"
+      const prefix = hasParallelFlow ? "async-parallel-v1:"
+        : hasMethodFlow ? "method-flow-v1:"
         : hasCatchFinallyFlow ? "async-catch-finally-v1:"
         : hasLoopReturnAwaitFlow ? "async-loop-return-v1:"
         : hasLoopExitFlow ? "loop-exit-v1:"
