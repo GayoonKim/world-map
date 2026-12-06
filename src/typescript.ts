@@ -280,7 +280,8 @@ export function readScriptDeclaration(text: string, node: CodeNode): { line: num
 
 type FlowStep = FlowDiagram["steps"][number];
 type Incoming = Pick<FlowDiagram["links"][number], "from" | "condition">;
-type FlowScope = { breaks?: Incoming[]; failures?: Incoming[]; returns?: Incoming[] };
+type LoopScope = { breaks: Incoming[]; exits: { step: FlowStep; returning: boolean }[]; hasAwait: boolean };
+type FlowScope = { loop?: LoopScope; failures?: Incoming[]; returns?: Incoming[] };
 
 function shortText(node: ts.Node): string {
   const text = node.getText();
@@ -359,6 +360,7 @@ export async function analyzeScriptImplementation(
     if (asyncFunction && !allowAsync) return;
     const diagram: FlowDiagram = { path: node.path, sourceNode: node.id, steps: [], links: [] };
     let hasLoopFlow = false;
+    let hasLoopAwaitFlow = false;
     let hasFinallyFlow = false;
     const sites: { line: number; step: FlowStep; awaited: boolean }[] = [];
     const callCounts = new Map<number, number>();
@@ -424,19 +426,21 @@ export async function analyzeScriptImplementation(
     function expressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope, allowAwait: boolean): Incoming[] {
       if (!scope.failures || !containsRuntimeSyntax(expression, ts.isAwaitExpression)) return expressionCall(expression, incoming);
       const awaited = withoutParentheses(expression);
-      if (!allowAwait || scope.breaks || !ts.isAwaitExpression(awaited) ||
+      if (!allowAwait || !ts.isAwaitExpression(awaited) ||
           containsRuntimeSyntax(awaited.expression, ts.isAwaitExpression)) {
         add(lineOf(awaited.getSourceFile(), awaited), shortText(expression), incoming,
           "이 식에서 await를 포함한 실행 순서는 확인할 수 없습니다.");
         return [];
       }
-      return awaitFlow(awaited, incoming, scope.failures);
+      const completed = awaitFlow(awaited, incoming, scope.failures);
+      if (scope.loop && completed.length) scope.loop.hasAwait = true;
+      return completed;
     }
 
     function returnExpressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope): Incoming[] {
       const value = withoutParentheses(expression);
       if (!scope.returns || !scope.failures || primitiveLiteral(value) ||
-          containsRuntimeSyntax(value, ts.isAwaitExpression)) return expressionFlow(expression, incoming, scope, true);
+          containsRuntimeSyntax(value, ts.isAwaitExpression)) return expressionFlow(expression, incoming, scope, !scope.loop);
       const line = lineOf(value.getSourceFile(), value);
       const label = "반환식 평가 (" + shortText(value) + ")";
       if (!ts.isIdentifier(value) && !ts.isPropertyAccessExpression(value) &&
@@ -475,6 +479,25 @@ export async function analyzeScriptImplementation(
       return containsInvocation(expression, directCall(expression)) ? "이 식 안의 실행 순서는 확인할 수 없습니다." : undefined;
     }
 
+    function preserveLoopExits(loop: LoopScope, outer: LoopScope | undefined): void {
+      if (loop.hasAwait) {
+        hasLoopAwaitFlow = true;
+        for (const { step, returning } of loop.exits) {
+          if (returning) {
+            const note = "반복 종료 처리와 최종 반환은 확인할 수 없습니다.";
+            if (step.note !== note) step.label = "반환 준비 (" + step.label + ")";
+            step.note = note;
+          } else {
+            step.note = "반복 종료 처리에서 오류가 나는 경로는 확인할 수 없습니다.";
+          }
+        }
+      }
+      if (outer) {
+        outer.hasAwait ||= loop.hasAwait;
+        outer.exits.push(...loop.exits.filter(exit => exit.returning));
+      }
+    }
+
     function advance(statement: ts.Statement, incoming: Incoming[], scope: FlowScope): Incoming[] {
       if (!incoming.length) return [];
       if (ts.isBlock(statement)) return sequence(statement.statements, incoming, scope);
@@ -503,25 +526,37 @@ export async function analyzeScriptImplementation(
         const loop = add(line, `${shortText(expression)}의 항목을 하나씩 순회`, edges, unresolved || undefined);
         hasLoopFlow ||= loop !== undefined || edges !== incoming;
         if (!loop) return [];
-        const loopBreaks: Incoming[] = [];
+        const body: LoopScope = { breaks: [], exits: [], hasAwait: false };
+        const loopFailures: Incoming[] | undefined = scope.failures && [];
         const bodyEnds = advance(statement.statement, [{ from: loop.id, condition: "항목을 가져와 바인딩을 마친 뒤" }],
-          { ...scope, breaks: loopBreaks });
+          { ...scope, loop: body, failures: loopFailures });
+        preserveLoopExits(body, scope.loop);
         connect(bodyEnds.map(({ from, condition }) => ({
           from, condition: condition ? `${condition}, 다음 항목 확인` : "다음 항목 확인",
         })), loop.id);
-        return [{ from: loop.id, condition: "더 가져올 항목이 없을 때" }, ...loopBreaks];
+        if (loopFailures?.length) {
+          const close = add(line, `실패 후 반복 종료 처리 (${shortText(expression)})`, loopFailures);
+          if (close) {
+            close.note = "반복기에 종료 메서드가 있으면 호출합니다.";
+            scope.failures?.push({ from: close.id, condition: "반복 종료 처리 후 기존 오류 전달" });
+          }
+        }
+        return [{ from: loop.id, condition: "더 가져올 항목이 없을 때" }, ...body.breaks];
       }
-      if (scope.breaks && ts.isBreakStatement(statement) && !statement.label) {
+      if (scope.loop && ts.isBreakStatement(statement) && !statement.label) {
         const step = add(line, shortText(statement), incoming);
-        if (step) scope.breaks.push({ from: step.id, condition: "반복의 종료 처리가 정상 완료된 뒤" });
+        if (step) {
+          scope.loop.breaks.push({ from: step.id, condition: "반복의 종료 처리가 정상 완료된 뒤" });
+          scope.loop.exits.push({ step, returning: false });
+        }
         return [];
       }
-      if (scope.failures && !scope.breaks && ts.isTryStatement(statement) && !statement.catchClause && statement.finallyBlock &&
+      if (scope.failures && !scope.loop && ts.isTryStatement(statement) && !statement.catchClause && statement.finallyBlock &&
           !containsRuntimeSyntax(statement.tryBlock, child => ts.isIterationStatement(child, false))) {
         const cleanup = cleanupAwait(statement.finallyBlock);
         if (cleanup) return advanceFinally(statement.tryBlock, cleanup, incoming, scope, scope.failures);
       }
-      if (scope.failures && !scope.breaks && ts.isTryStatement(statement) && !statement.finallyBlock &&
+      if (scope.failures && !scope.loop && ts.isTryStatement(statement) && !statement.finallyBlock &&
           statement.catchClause && containsRuntimeSyntax(statement.tryBlock,
             child => ts.isAwaitExpression(child) || ts.isThrowStatement(child))) {
         const handler = statement.catchClause;
@@ -534,7 +569,7 @@ export async function analyzeScriptImplementation(
           return entry ? normal.concat(advance(handler.block, [{ from: entry.id }], scope)) : normal;
         }
       }
-      if (scope.failures && !scope.breaks && ts.isThrowStatement(statement) &&
+      if (scope.failures && !scope.loop && ts.isThrowStatement(statement) &&
           !containsRuntimeSyntax(statement.expression, ts.isAwaitExpression)) {
         const step = add(line, shortText(statement), incoming, unmodeledExpression(statement.expression));
         if (step) scope.failures.push({ from: step.id, condition: "예외를 던질 때" });
@@ -547,7 +582,10 @@ export async function analyzeScriptImplementation(
           const text = shortText(statement);
           const step = add(line, scope.returns ? "반환 준비 (" + text + ")" : text, edges,
             expression && !ts.isAwaitExpression(withoutParentheses(expression)) ? unmodeledExpression(expression) : undefined);
-          if (step) scope.returns?.push({ from: step.id });
+          if (step) {
+            scope.returns?.push({ from: step.id });
+            scope.loop?.exits.push({ step, returning: true });
+          }
         }
         return [];
       }
@@ -620,7 +658,8 @@ export async function analyzeScriptImplementation(
     active.delete(node.id);
     if (asyncFunction || hasLoopFlow) {
       // 이전 계획의 참조가 새 분석 단계에 잘못 연결되는 것을 막습니다.
-      const prefix = hasFinallyFlow ? "async-finally-v1:" : asyncFunction ? "async-v1:" : "for-of-v1:";
+      const prefix = hasLoopAwaitFlow ? "async-loop-await-v1:" : hasFinallyFlow ? "async-finally-v1:"
+        : asyncFunction ? "async-v1:" : "for-of-v1:";
       for (const step of diagram.steps) step.id = prefix + step.id;
       for (const link of diagram.links) {
         link.id = prefix + link.id;
