@@ -2,7 +2,7 @@ import { basename } from "node:path";
 import { createHash } from "node:crypto";
 import { assertCopyBasis, readPublishedImplementation, readPublishedSource, readGraph, readSourceSnapshot, readSwiftRulePaths, writeGraph, type SourceSnapshot } from "./database.js";
 import { prepareReplica } from "./replica.js";
-import { discoverSources, isAnalyzedSource, isHttpSource, isTypeScriptSource, readScopedSource, readSource } from "./sources.js";
+import { discoverSources, isAnalyzedSource, isScriptSource, isTypeScriptSource, readScopedSource, readSource } from "./sources.js";
 import { analyzeSwiftImplementation, collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph } from "./swift.js";
 import type { AnalysisRequest, AnalysisResult, Graph, SourceExcerpt } from "./graph.js";
 
@@ -24,51 +24,54 @@ async function readNodeSource(request: Extract<AnalysisRequest, { mode: "source"
   const { source } = await readScopedSource(request.sourcePath, node.path, previousRulePaths, request.rootIdentity);
   if (createHash("sha256").update(source).digest("hex") !== digest) return null;
   if (node.kind === "file") return { path: node.path, line: 1, text: source };
-  const declaration = isTypeScriptSource(node.path)
-    ? (await import("./typescript.js")).readTypeScriptDeclaration(source, node)
+  const declaration = isScriptSource(node.path)
+    ? (await import("./typescript.js")).readScriptDeclaration(source, node)
     : await readSwiftDeclaration(source, node);
   return declaration ? { path: node.path, ...declaration } : "missing";
 }
 
 async function assembleGraph(
   databasePath: string, sourcePath: string, approvedSources: Map<string, string>,
-  snapshot: SourceSnapshot, previous: SourceSnapshot | undefined, changedTypeScriptSources: Map<string, string>,
+  snapshot: SourceSnapshot, previous: SourceSnapshot | undefined, changedSources: Map<string, string>,
 ): Promise<{ graph: Graph; previousGraph?: Graph; additionalParsedFiles: number }> {
   const graph = resolveGraph(snapshot);
-  const typeScriptFiles = snapshot.httpFiles.filter(file => isTypeScriptSource(file.path));
-  const previousTypeScriptFiles = previous?.httpFiles.filter(file => isTypeScriptSource(file.path)) ?? [];
+  const scriptFiles = snapshot.httpFiles;
   const previousGraph = previous
-    ? previousTypeScriptFiles.length ? await readGraph(databasePath) : resolveGraph(previous)
+    ? previous.httpFiles.length ? await readGraph(databasePath) : resolveGraph(previous)
     : undefined;
-  if (!typeScriptFiles.length) return { graph, previousGraph, additionalParsedFiles: 0 };
+  if (!scriptFiles.length) return { graph, previousGraph, additionalParsedFiles: 0 };
 
-  if (previous && previousGraph && previousTypeScriptFiles.length === typeScriptFiles.length &&
-      typeScriptFiles.every(({ path, digest }, i) =>
-        path === previousTypeScriptFiles[i].path && digest === previousTypeScriptFiles[i].digest)) {
-    // TypeScript 입력이 같으면 기존 공개본의 노드와 호출을 재사용한다.
-    graph.nodes = graph.nodes.concat(previousGraph.nodes.filter(node => node.kind === "function" && isTypeScriptSource(node.path)));
-    graph.relations = graph.relations.concat(previousGraph.relations.filter(relation => isTypeScriptSource(relation.path)));
+  if (previous && previousGraph && previous.httpFiles.length === scriptFiles.length &&
+      scriptFiles.every(({ path, digest }, i) =>
+        path === previous.httpFiles[i].path && digest === previous.httpFiles[i].digest)) {
+    graph.nodes = graph.nodes.concat(previousGraph.nodes.filter(node => node.kind === "function" && isScriptSource(node.path)));
+    graph.relations = graph.relations.concat(previousGraph.relations.filter(relation => isScriptSource(relation.path)));
     graph.unresolvedCalls += previousGraph.unresolvedCalls - resolveSwiftGraph(previous).unresolvedCalls;
     return { graph, previousGraph, additionalParsedFiles: 0 };
   }
 
-  const sources = new Map<string, string>();
-  for (const { path, digest } of typeScriptFiles) {
+  const sources = { typescript: new Map<string, string>(), javascript: new Map<string, string>() };
+  for (const { path, digest } of scriptFiles) {
     const filename = approvedSources.get(path);
-    if (!filename) throw new Error("TypeScript 분석 대상의 등록 범위를 확인해 주세요.");
-    const text = changedTypeScriptSources.get(path) ?? await readSource(sourcePath, filename);
+    if (!filename) throw new Error("JavaScript 또는 TypeScript 분석 대상의 등록 범위를 확인해 주세요.");
+    const text = changedSources.get(path) ?? await readSource(sourcePath, filename);
     if (createHash("sha256").update(text).digest("hex") !== digest) {
-      throw new Error("TypeScript 분석 중 소스가 바뀌었습니다. 다음 갱신에서 다시 확인합니다.");
+      throw new Error("JavaScript 또는 TypeScript 분석 중 소스가 바뀌었습니다. 다음 갱신에서 다시 확인합니다.");
     }
-    sources.set(path, text);
+    sources[isTypeScriptSource(path) ? "typescript" : "javascript"].set(path, text);
   }
-  const typeScriptGraph = (await import("./typescript.js")).resolveTypeScriptGraph(sources);
-  graph.nodes = graph.nodes.concat(typeScriptGraph.nodes);
-  graph.relations = graph.relations.concat(typeScriptGraph.nodes.map(node => ({
-    from: httpFileId(node.path), to: node.id, kind: "contains", path: node.path, line: node.line,
-  })), typeScriptGraph.relations);
-  graph.unresolvedCalls += typeScriptGraph.unresolvedCalls;
-  return { graph, previousGraph, additionalParsedFiles: sources.size - changedTypeScriptSources.size };
+
+  const { resolveScriptGraph } = await import("./typescript.js");
+  for (const language of ["typescript", "javascript"] as const) {
+    if (!sources[language].size) continue;
+    const scriptGraph = resolveScriptGraph(sources[language], language);
+    graph.nodes = graph.nodes.concat(scriptGraph.nodes);
+    graph.relations = graph.relations.concat(scriptGraph.nodes.map(node => ({
+      from: httpFileId(node.path), to: node.id, kind: "contains", path: node.path, line: node.line,
+    })), scriptGraph.relations);
+    graph.unresolvedCalls += scriptGraph.unresolvedCalls;
+  }
+  return { graph, previousGraph, additionalParsedFiles: scriptFiles.length - changedSources.size };
 }
 
 process.once("message", async (request: AnalysisRequest) => {
@@ -100,9 +103,9 @@ process.once("message", async (request: AnalysisRequest) => {
     const sources = await discoverSources(sourcePath, isAnalyzedSource, previousRulePaths);
     if (!sources.files.size && request.mode === "initial") throw new Error("분석할 Swift 또는 JavaScript 및 TypeScript 파일이 없습니다.");
     const swift = await collectSwiftFacts(sourcePath, sources, update && previous ? { previous, changedPaths: update.changedPaths } : undefined);
-    const http = [...sources.files.keys()].some(isHttpSource)
+    const http = [...sources.files.keys()].some(isScriptSource)
       ? await (await import("./http.js")).collectHttpFacts(sourcePath, sources.files, previous?.httpFiles, update?.changedPaths)
-      : { files: [], parsedFiles: 0, changedTypeScriptSources: new Map<string, string>() };
+      : { files: [], parsedFiles: 0, changedSources: new Map<string, string>() };
     const snapshot = { ...swift.snapshot, httpFiles: http.files };
     let parsedFiles = swift.parsedFiles + http.parsedFiles;
     const changed = !previous || parsedFiles !== 0 || snapshot.files.length !== previous.files.length ||
@@ -110,7 +113,7 @@ process.once("message", async (request: AnalysisRequest) => {
       JSON.stringify(snapshot.rulePaths) !== JSON.stringify(previous.rulePaths);
     if (changed) {
       const { graph, previousGraph, additionalParsedFiles } = await assembleGraph(
-        databasePath, sourcePath, sources.files, snapshot, previous, http.changedTypeScriptSources,
+        databasePath, sourcePath, sources.files, snapshot, previous, http.changedSources,
       );
       await writeGraph(databasePath, graph, snapshot, previous && previousGraph && { graph: previousGraph, snapshot: previous });
       parsedFiles += additionalParsedFiles;

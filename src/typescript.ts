@@ -7,6 +7,7 @@ const sourceRoot = "/worldmap";
 type NamedFunction = ts.FunctionDeclaration & { name: ts.Identifier; body: ts.Block };
 type NamedMethod = ts.MethodDeclaration & { name: ts.Identifier; body: ts.Block };
 type Callable = NamedFunction | NamedMethod;
+type ScriptLanguage = "typescript" | "javascript";
 
 function topLevelFunctions(source: ts.SourceFile): NamedFunction[] {
   const names = new Map<string, NamedFunction[]>();
@@ -42,7 +43,7 @@ function returnedObject(declaration: ts.FunctionDeclaration): ts.ObjectLiteralEx
   }
 }
 
-function fileCallables(source: ts.SourceFile, path: string): { declaration: Callable; node: CodeNode }[] {
+function fileCallables(source: ts.SourceFile, path: string, language: ScriptLanguage): { declaration: Callable; node: CodeNode }[] {
   const entries: { declaration: Callable; node: CodeNode }[] = [];
   const count = new Map<string, number>();
   const functions = topLevelFunctions(source);
@@ -62,10 +63,12 @@ function fileCallables(source: ts.SourceFile, path: string): { declaration: Call
 
   for (const declaration of functions) {
     const name = declaration.name.text;
-    add(declaration, name, "typescript:" + path + ":" + name);
-    const object = returnedObject(declaration);
+    add(declaration, name, language + ":" + path + ":" + name);
+    const object = language === "typescript" && returnedObject(declaration);
     if (object) addMethods(name, object);
   }
+
+  if (language === "javascript") return entries;
 
   for (const item of source.statements) {
     if (!ts.isVariableStatement(item) || !(item.declarationList.flags & ts.NodeFlags.Const)) continue;
@@ -193,13 +196,14 @@ function methodTarget(
   return target;
 }
 
-export function resolveTypeScriptGraph(
-  sources: ReadonlyMap<string, string>,
+export function resolveScriptGraph(
+  sources: ReadonlyMap<string, string>, language: ScriptLanguage,
 ): Pick<Graph, "nodes" | "relations" | "unresolvedCalls"> {
   const files = new Map([...sources].map(([path, text]) => [sourceRoot + "/" + path, text]));
   const options: ts.CompilerOptions = {
     noEmit: true,
     noLib: true,
+    allowJs: language === "javascript",
     types: [],
     module: ts.ModuleKind.ESNext,
     moduleResolution: ts.ModuleResolutionKind.Bundler,
@@ -218,7 +222,7 @@ export function resolveTypeScriptGraph(
     useCaseSensitiveFileNames: () => true,
     getDefaultLibFileName: () => "lib.d.ts",
     getNewLine: () => "\n",
-    writeFile: () => { throw new Error("TypeScript 소스 분석은 파일을 출력하지 않습니다."); },
+    writeFile: () => { throw new Error("소스 분석은 파일을 출력하지 않습니다."); },
     resolveModuleNames(names, importer) {
       return names.map(name => {
         const request = relativeModule(name, importer);
@@ -231,11 +235,11 @@ export function resolveTypeScriptGraph(
   for (const path of sources.keys()) {
     const source = program.getSourceFile(sourceRoot + "/" + path);
     if (!source) continue;
-    for (const { declaration, node } of fileCallables(source, path)) declarations.set(declaration, node);
+    for (const { declaration, node } of fileCallables(source, path, language)) declarations.set(declaration, node);
   }
 
   const checker = program.getTypeChecker();
-  const writtenReceivers = receiversWithPropertyWrites(program, checker);
+  const writtenReceivers = language === "typescript" ? receiversWithPropertyWrites(program, checker) : undefined;
   const relations: CodeRelation[] = [];
   let unresolvedCalls = 0;
   for (const [declaration, node] of declarations) {
@@ -248,7 +252,7 @@ export function resolveTypeScriptGraph(
         let targetDeclaration: ts.Node | undefined;
         if (!child.questionDotToken) {
           if (ts.isIdentifier(child.expression)) targetDeclaration = functionTarget(checker, child.expression, declarations);
-          else if (ts.isPropertyAccessExpression(child.expression)) {
+          else if (writtenReceivers && ts.isPropertyAccessExpression(child.expression)) {
             targetDeclaration = methodTarget(checker, child.expression, declarations, writtenReceivers);
           }
         }
@@ -265,8 +269,9 @@ export function resolveTypeScriptGraph(
   return { nodes: [...declarations.values()], relations, unresolvedCalls };
 }
 
-export function readTypeScriptDeclaration(text: string, node: CodeNode): { line: number; text: string } | undefined {
+export function readScriptDeclaration(text: string, node: CodeNode): { line: number; text: string } | undefined {
   const source = ts.createSourceFile(node.path, text, ts.ScriptTarget.Latest, true);
-  const callable = fileCallables(source, node.path).find(item => item.node.id === node.id && item.node.line === node.line);
+  const language = node.path.endsWith(".js") ? "javascript" : "typescript";
+  const callable = fileCallables(source, node.path, language).find(item => item.node.id === node.id && item.node.line === node.line);
   if (callable) return { line: node.line, text: callable.declaration.getText(source) };
 }
