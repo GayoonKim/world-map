@@ -2304,6 +2304,219 @@ test("중첩 반복의 break와 함수 반환 및 미해석 제어의 후속 경
   assert.deepEqual(unreachable.links, [{ id: "0", from: "0", to: "1" }]);
 });
 
+test("await의 정상 진행과 함수 실패를 구분하고 지원하지 않는 경계에서 멈춘다", async () => {
+  const path = "checkout.js";
+  const node = { id: "javascript:checkout.js:checkout", kind: "function", path, line: 1, label: "checkout" };
+  const analyze = source => analyzeScriptImplementation(node, async () => source, async () => []);
+  const graph = await analyze([
+    "async function checkout(pending) {",
+    "  await pending;",
+    "  const order = await read();",
+    "  return await verify(order);",
+    "}",
+  ].join("\n"));
+  assert.notEqual(graph, "missing");
+  const step = label => {
+    const value = graph.steps.find(step => step.label === label);
+    assert.ok(value, label);
+    return value;
+  };
+  const outgoing = label => graph.links.filter(link => link.from === step(label).id);
+  const failure = step("함수가 반환한 Promise 거절");
+  for (const [label, next] of [
+    ["await pending", "await read()"], ["await read()", "order = await read()"],
+    ["await verify(order)", "return await verify(order);"],
+  ]) {
+    assert.deepEqual(outgoing(label).map(link => [link.to, link.condition]), [
+      [step(next).id, "대기가 정상 완료된 뒤"], [failure.id, "대상 평가 또는 대기에 실패할 때"],
+    ]);
+  }
+  assert.equal(failure.line, undefined);
+  assert.equal(outgoing(failure.label).length, 0);
+  assert.equal(outgoing("return await verify(order);").length, 0);
+  assert.match(step("await read()").unresolved, /직접 호출의 대상을 확인할 수 없습니다/);
+  assert.ok(graph.steps.every(step => step.id.startsWith("async-v1:")));
+
+  const guarded = await analyze([
+    "async function checkout(pending) {",
+    "  try {",
+    "    try { return await pending; }",
+    "    catch (error) {",
+    "      await retry(error);",
+    "      throw error;",
+    "    }",
+    "  } catch {",
+    "    report();",
+    "  }",
+    "  finish();",
+    "}",
+  ].join("\n"));
+  const guardedStep = label => guarded.steps.find(step => step.label === label);
+  for (const [from, to, condition] of [
+    ["await pending", "catch (error)", "대상 평가 또는 대기에 실패할 때"],
+    ["await retry(error)", "catch", "대상 평가 또는 대기에 실패할 때"],
+    ["throw error;", "catch", "예외를 던질 때"],
+    ["report()", "finish()", undefined],
+  ]) {
+    assert.ok(guarded.links.some(link =>
+      link.from === guardedStep(from).id && link.to === guardedStep(to).id && link.condition === condition), from);
+  }
+  assert.ok(!guarded.links.some(link => link.from === guardedStep("return await pending;").id));
+  assert.ok(!guarded.steps.some(step => step.label === "함수가 반환한 Promise 거절"));
+
+  const thrown = await analyze("async function checkout() { try { throw error; } catch { await recover(); } finish(); }");
+  const thrownStep = label => thrown.steps.find(step => step.label === label);
+  assert.ok(thrown.links.some(link => link.from === thrownStep("throw error;").id && link.to === thrownStep("catch").id));
+  assert.ok(thrown.links.some(link => link.from === thrownStep("await recover()").id &&
+    link.to === thrownStep("함수가 반환한 Promise 거절").id));
+
+  const scalar = await analyze([
+    "async function checkout() {",
+    '  try { await 1; await "text"; await null; return "ok"; }',
+    '  catch { return "retry"; }',
+    "}",
+  ].join("\n"));
+  assert.ok(scalar.steps.some(step => step.label === 'return "ok";'));
+  assert.ok(!scalar.steps.some(step => step.label === "catch" || step.label === "함수가 반환한 Promise 거절"));
+  assert.ok(scalar.links.every(link => link.condition !== "대상 평가 또는 대기에 실패할 때"));
+
+  for (const unsupported of [
+    "consume(await read());", "await consume(await read());", "if (await read()) return 1;",
+    "try { await read(); } finally { cleanup(); }", "for (const item of items) { await read(item); }",
+    "try { const [item = await read()] = []; } catch { recover(); }",
+    "for (const [item = await read()] of items) record(item);",
+  ]) {
+    const partial = await analyze(["async function checkout(items) {", unsupported, "finish();", "}"].join("\n"));
+    assert.ok(partial.steps.some(step => step.unresolved), unsupported);
+    assert.ok(!partial.steps.some(step => step.label === "함수가 반환한 Promise 거절"), unsupported);
+    assert.ok(!partial.steps.some(step => step.label === "record(item)" || step.label === "catch"), unsupported);
+    if (!unsupported.startsWith("for (const item of items)")) {
+      assert.ok(!partial.steps.some(step => step.label === "finish()"), unsupported);
+    }
+  }
+});
+
+for (const language of ["typescript", "javascript"]) {
+  test(language + " 작업에서 await의 처리와 실패를 예정 흐름과 비교한다", { timeout: 35_000 }, async t => {
+    const { root, project, after } = await makeWorkspace(t);
+    const repository = join(root, "orders");
+    const tasks = join(root, "tasks");
+    const taskFolder = join(tasks, "checkout");
+    const config = join(project, ".worldmap");
+    await mkdir(repository);
+    await mkdir(config);
+    await mkdir(taskFolder, { recursive: true });
+    execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+    await writeFile(join(config, "repository.json"), JSON.stringify({ id: "orders", path: repository }));
+    const extension = language === "typescript" ? "ts" : "js";
+    const type = language === "typescript" ? ": number" : "";
+    const file = "checkout." + extension;
+    const helper = "load." + extension;
+    const source = [
+      'import { load, reload } from "./load.js";',
+      "export async function checkout(id" + type + ") {",
+      "  try {",
+      "    await load(id);",
+      "  } catch {",
+      '    return "retry";',
+      "  }",
+      '  return "complete";',
+      "}",
+    ].join("\n");
+    await writeFile(join(repository, file), source);
+    await writeFile(join(repository, helper), [
+      "export async function load(id" + type + ") { return id; }",
+      "export async function reload(id" + type + ") { return id + 1; }",
+    ].join("\n"));
+
+    const server = await startServer(project, undefined, ["--tasks-dir", tasks]);
+    after.push(() => server.stop());
+    const browser = await chromium.launch({ executablePath: chrome });
+    after.unshift(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, baseURL: server.url });
+    page.setDefaultTimeout(7_000);
+    const { diagram, flowBasis } = await publishedFlow(page, "orders", file, "checkout");
+    const awaiting = diagram.steps.find(step => step.label === "await load(id)");
+    const handler = diagram.steps.find(step => step.label === "catch");
+    const normal = diagram.steps.find(step => step.label === 'return "complete";');
+    const retry = diagram.steps.find(step => step.label === 'return "retry";');
+    assert.equal(awaiting?.line, 4);
+    assert.equal(handler?.line, 5);
+    assert.equal(awaiting?.implementation?.path, helper);
+    const failed = diagram.links.find(link => link.from === awaiting.id && link.to === handler.id);
+    assert.equal(failed?.condition, "대상 평가 또는 대기에 실패할 때");
+    assert.equal(diagram.links.find(link => link.from === awaiting.id && link.to === normal.id)?.condition, "대기가 정상 완료된 뒤");
+    assert.ok(diagram.links.some(link => link.from === handler.id && link.to === retry.id));
+    assert.ok(!diagram.links.some(link => link.from === retry.id));
+    assert.ok(!diagram.steps.some(step => step.label === "함수가 반환한 Promise 거절"));
+    const fromSource = id => ({ target: "checkout", id });
+    const task = {
+      schemaVersion: 1, id: "checkout", title: language + " 대기 비교", changesExistingBehavior: true,
+      workspaces: [{ id: "orders", repositoryId: "orders", path: "code/orders", flowBases: { [language]: flowBasis } }],
+      initial: {
+        entry: "wait",
+        targets: [{ id: "checkout", kind: "existing", workspace: "orders", file, name: "checkout" }],
+        steps: [
+          { id: "wait", label: "기존 대기", sourceStep: fromSource(awaiting.id) },
+          { id: "handler", label: "기존 실패 처리", sourceStep: fromSource(handler.id) },
+        ],
+        links: [{ id: "failure", from: "wait", to: "handler", sourceLink: fromSource(failed.id) }],
+      },
+      phases: [{ id: "notify", title: "실패 알림", file: "worldmap-plan-notify.json", dependsOn: [] }],
+    };
+    const taskFile = join(taskFolder, "worldmap-task.json");
+    await writeFile(taskFile, JSON.stringify(task));
+    await writeFile(join(taskFolder, task.phases[0].file), JSON.stringify({
+      id: "notify", summary: "실패를 알립니다.", currentFlowTarget: "checkout",
+      steps: [{ id: "notice", label: "실패 알림 전송" }],
+      links: [{ id: "send-notice", from: "handler", to: "notice" }],
+      changes: [{ id: "notice", reason: "실패를 알립니다.", effects: [
+        { operation: "add", entity: "step", id: "notice" },
+        { operation: "add", entity: "link", id: "send-notice" },
+      ] }],
+    }));
+    let navigations = 0;
+    page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+    await page.goto(server.url);
+    await showTasks(page);
+    await page.getByRole("button", { name: task.title, exact: true }).click();
+    const planned = page.locator("#task-planned-panel");
+    await planned.locator(".task-step").getByText("await load(id)", { exact: true }).waitFor();
+    await planned.getByText("대상 평가 또는 대기에 실패할 때 →", { exact: true }).waitFor();
+    await planned.locator(".task-step[data-change='add']").getByText("실패 알림 전송", { exact: true }).waitFor();
+    const screenshots = process.env.WORLDMAP_SCRIPT_AWAIT_QA_DIR;
+    if (screenshots) await page.screenshot({ path: join(screenshots, language + "-planned.png") });
+
+    await page.getByRole("button", { name: "현재 구현 보기", exact: true }).click();
+    const current = page.locator("#task-current-panel");
+    await current.getByText("대기가 정상 완료된 뒤 →", { exact: true }).waitFor();
+    await current.getByText("대상 평가 또는 대기에 실패할 때 →", { exact: true }).waitFor();
+    const sourceWindow = current.getByRole("dialog", { name: "코드 원문" });
+    await current.getByRole("button", { name: "await load(id)", exact: true }).click();
+    await sourceWindow.locator(".node-source-highlight").getByText("await load(id);", { exact: true }).waitFor();
+    assert.ok((await sourceWindow.locator("#node-source-location").textContent()).endsWith(file + ":4"));
+    if (screenshots) await page.screenshot({ path: join(screenshots, language + "-source.png") });
+    await page.keyboard.press("Escape");
+    await current.getByRole("button", { name: "catch", exact: true }).click();
+    await sourceWindow.locator(".node-source-highlight").getByText("} catch {", { exact: true }).waitFor();
+    assert.ok((await sourceWindow.locator("#node-source-location").textContent()).endsWith(file + ":5"));
+    await page.keyboard.press("Escape");
+
+    await atomicSave(join(repository, file), source.replace("await load(id)", "await reload(id)"));
+    const updated = await publishedFlow(page, "orders", file, "checkout", result => result.flowBasis !== flowBasis);
+    assert.ok(updated.diagram.steps.some(step => step.label === "await reload(id)"));
+    await planned.getByText(/기준 코드와 계획 갱신/).waitFor();
+    await planned.locator(".task-step[data-change='add']").getByText("실패 알림 전송", { exact: true }).waitFor();
+    assert.equal(await current.isVisible(), false);
+    task.workspaces[0].flowBases[language] = updated.flowBasis;
+    await atomicSave(taskFile, JSON.stringify(task));
+    await current.getByRole("button", { name: "await reload(id)", exact: true }).waitFor();
+    assert.equal(await current.getByRole("button", { name: "await load(id)", exact: true }).count(), 0);
+    assert.equal(navigations, 1);
+    t.diagnostic("Chrome " + browser.version() + "에서 예정 흐름과 현재 대기, 실패 경로, 원문 및 저장 후 갱신 확인");
+  });
+}
+
 for (const language of ["TypeScript", "JavaScript"]) {
   test(`${language} 작업에서 반복과 종료 경로를 예정 흐름과 비교한다`, { timeout: 35_000 },
     t => verifyScriptLoopComparison(t, language));
