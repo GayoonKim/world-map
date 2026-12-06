@@ -101,7 +101,8 @@ export async function discoverSources(root: string, includes: (path: string) => 
 }
 
 export const isSwiftSource = (path: string): boolean => path.endsWith(".swift");
-export const isHttpSource = (path: string): boolean => /\.(?:js|ts)$/.test(path) && !path.endsWith(".d.ts");
+export const isTypeScriptSource = (path: string): boolean => path.endsWith(".ts") && !path.endsWith(".d.ts");
+export const isHttpSource = (path: string): boolean => path.endsWith(".js") || isTypeScriptSource(path);
 export const isAnalyzedSource = (path: string): boolean => isSwiftSource(path) || isHttpSource(path);
 export { readRegularFile as readSource };
 

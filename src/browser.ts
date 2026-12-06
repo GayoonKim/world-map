@@ -425,8 +425,12 @@ async function searchMap(repository: string, query: string): Promise<void> {
       button.append(location);
       button.addEventListener("click", () => {
         if (number !== searchNumber || !result.publication || result.publication !== repositoryPublication(repository)) return;
-        if (node.kind === "function") void openSearchFlow(repository, node.id, result.publication, true);
-        else revealMapNode(repository, node.id);
+        if (node.kind === "function" && node.path.endsWith(".swift")) {
+          void openSearchFlow(repository, node.id, result.publication, true);
+        } else {
+          revealMapNode(repository, node.id);
+          if (node.kind === "function") openNodeSource(repository, node);
+        }
       });
       row.append(button);
       return row;

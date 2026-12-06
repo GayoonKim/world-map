@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import ts from "typescript";
 import type { HttpFact } from "./graph.js";
-import { isHttpSource, readSource } from "./sources.js";
+import { isHttpSource, isTypeScriptSource, readSource } from "./sources.js";
 
 export interface HttpFileFacts {
   path: string;
@@ -102,10 +102,11 @@ export function extractHttpFacts(path: string, text: string): { facts: HttpFact[
 
 export async function collectHttpFacts(
   root: string, sources: Map<string, string>, previous: HttpFileFacts[] = [], changedPaths: string[] = [],
-): Promise<{ files: HttpFileFacts[]; parsedFiles: number }> {
+): Promise<{ files: HttpFileFacts[]; parsedFiles: number; changedTypeScriptSources: Map<string, string> }> {
   const cached = new Map(previous.map((file) => [file.path, file]));
   const changes = new Set(changedPaths);
   const files: HttpFileFacts[] = [];
+  const changedTypeScriptSources = new Map<string, string>();
   let parsedFiles = 0;
   for (const [path, filename] of sources) {
     if (!isHttpSource(path)) continue;
@@ -117,7 +118,8 @@ export async function collectHttpFacts(
     const { facts, syntaxIssue } = extractHttpFacts(path, text);
     if (syntaxIssue) throw new Error(`HTTP 분석 대상 ${path}의 구문을 확인해 주세요.`);
     files.push({ path, digest, facts });
+    if (isTypeScriptSource(path)) changedTypeScriptSources.set(path, text);
     parsedFiles++;
   }
-  return { files, parsedFiles };
+  return { files, parsedFiles, changedTypeScriptSources };
 }
