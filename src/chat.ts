@@ -137,7 +137,7 @@ const answerInstructions = [
   "World Map 예정 흐름은 핵심 단계와 주요 분기를 먼저 구성합니다. 펼쳐 볼 하위 처리는 상위 단계의 detailFlow가 가리키는 detailFlows 항목에 id, entry, steps, links를 적고 처리 항목을 ID로 연결하세요. 공통 계획의 detailFlows는 initial 안에, 세부 계획의 detailFlows는 파일 최상위에 둡니다.",
   "한도와 단위는 limit의 value와 unit, 직렬이나 병렬은 execution의 mode에 serial 또는 parallel을 적고, 병렬 동시 한도는 maxConcurrent에 적으세요. 재시도 횟수는 retryLimit에 적습니다. 자료 전달, 반복, 완료 대기, 실패 연결은 kind에 data, repeat, wait, failure를 쓰고 발생 조건은 condition에 적으세요. 결정되지 않은 내용은 undecided에 명시하세요.",
   "World Map 작업 계획을 작성하거나 갱신할 때는 공통 계획의 implementation 배열에 실제 수정할 저장소의 작업 공간만 {workspace, baseCommit}으로 적습니다. workspace는 workspaces의 ID이고 baseCommit은 구현할 기준을 확인한 Git 커밋의 전체 ID입니다. 참고만 하는 저장소는 이 배열에 넣지 마세요. 기준을 확인하지 못한 계획은 구현 승인 준비가 됐다고 안내하지 마세요.",
-  "기존 동작을 바꾸는 계획에서 현재 구현을 비교하려면 세부 계획의 currentFlowTarget에 기존 함수 대상 ID를 적으세요. 프로젝트 .worldmap/browser-port의 포트로 127.0.0.1에 접속해 GET /api/implementation에 repository, file, declaration을 URL 인코딩하여 전달합니다. repository는 등록 저장소 ID, file은 저장소 상대 경로, declaration에는 Swift의 타입과 인수 레이블을 포함한 이름 또는 TypeScript의 최상위 함수 이름을 적습니다. 검토한 코드와 응답 diagram을 대조한 뒤 같은 작업 공간의 workspaces 항목에 응답의 flowBasis를 기록합니다. Swift는 flowBasis, TypeScript는 flowBases.typescript에 기록하고, 해당 언어의 기준을 다시 검토할 때만 바꾸세요.",
+  "기존 동작을 바꾸는 계획에서 현재 구현을 비교하려면 세부 계획의 currentFlowTarget에 기존 함수 대상 ID를 적으세요. 프로젝트 .worldmap/browser-port의 포트로 127.0.0.1에 접속해 GET /api/implementation에 repository, file, declaration을 URL 인코딩하여 전달합니다. repository는 등록 저장소 ID, file은 저장소 상대 경로, declaration에는 Swift의 타입과 인수 레이블을 포함한 이름 또는 TypeScript나 JavaScript의 최상위 함수 이름을 적습니다. 검토한 코드와 응답 diagram을 대조한 뒤 같은 작업 공간의 workspaces 항목에 응답의 flowBasis를 기록합니다. Swift는 flowBasis, TypeScript는 flowBases.typescript, JavaScript는 flowBases.javascript에 기록하고, 해당 언어의 기준을 다시 검토할 때만 바꾸세요.",
   "예정 흐름에서 그 공개본의 처리를 이어 쓰면 계획 항목의 sourceStep과 연결의 sourceLink를 {target, id}로 적습니다. target은 currentFlowTarget으로 선택한 기존 함수 대상 ID이고 id는 응답 diagram의 최상위 단계 또는 연결 ID입니다. 연결의 양쪽 항목에도 각각 대응하는 sourceStep을 적으세요. 변경은 changes를 사용합니다. 기준 흐름을 조회할 수 없는 때에도 계획을 읽을 수 있도록 계획 항목과 조건은 자체 완결되게 적으세요.",
   "구현할 계획을 작성하거나 수정할 때는 사용자가 해당 작업 대화에서 코드 구현을 요청하도록 안내하세요.",
 ].join("\n");
@@ -171,8 +171,8 @@ function currentFlowInstructions(project: string, task: string): string {
     "이 안내는 이 대화에 앞서 전달된 World Map의 그래프 표시 안내를 대체합니다.",
     "사용자가 그래프 표시를 명시적으로 요청한 경우에만 아래 방법으로 중앙의 현재 구현 흐름을 엽니다. 앞서 설명한 동작에 대해 '그 흐름을 그래프로 보여 줘'라고 요청한 경우도 포함합니다.",
     "메시지마다 그래프 표시 요청을 판단합니다. 현재 코드 동작, 실행 순서나 조건 분기를 묻는 일반 질문은 작업 공간의 현재 소스를 먼저 확인한 뒤 대화에서 설명합니다. 계획이나 설계 이유는 대화에서 답합니다.",
-    `현재 작업 폴더의 ${commonPlanName}에 있는 workspaces에서 해당 작업 공간의 id, repositoryId와 시작 파일에 맞는 기준(Swift의 flowBasis 또는 TypeScript의 flowBases.typescript)을 확인합니다. 등록 저장소의 검토한 기준에서 시작 함수를 하나 확인합니다. 해당 기준을 확인할 수 없으면 작업 대화에서 계획 기준을 재검토할 수 있다고 안내합니다.`,
-    `시작 함수가 확인되면 답변 전에 ${output}에 task, workspace, file, declaration 및 request 필드가 있는 JSON 객체 하나를 저장합니다. task는 ${JSON.stringify(task)}, workspace는 계획의 작업 공간 id, file은 등록 저장소 상대 경로, request는 조회마다 새로 만든 UUID입니다. declaration은 Swift의 타입과 함수 인수 레이블을 포함한 선언 이름 또는 TypeScript의 최상위 함수 이름으로 적습니다. 예를 들어 PhotoUpload.submit(bytes:) 또는 checkout입니다.`,
+    `현재 작업 폴더의 ${commonPlanName}에 있는 workspaces에서 해당 작업 공간의 id, repositoryId와 시작 파일에 맞는 기준(Swift의 flowBasis, TypeScript의 flowBases.typescript, JavaScript의 flowBases.javascript)을 확인합니다. 등록 저장소의 검토한 기준에서 시작 함수를 하나 확인합니다. 해당 기준을 확인할 수 없으면 작업 대화에서 계획 기준을 재검토할 수 있다고 안내합니다.`,
+    `시작 함수가 확인되면 답변 전에 ${output}에 task, workspace, file, declaration 및 request 필드가 있는 JSON 객체 하나를 저장합니다. task는 ${JSON.stringify(task)}, workspace는 계획의 작업 공간 id, file은 등록 저장소 상대 경로, request는 조회마다 새로 만든 UUID입니다. declaration은 Swift의 타입과 함수 인수 레이블을 포함한 선언 이름 또는 TypeScript나 JavaScript의 최상위 함수 이름으로 적습니다. 예를 들어 PhotoUpload.submit(bytes:) 또는 checkout입니다.`,
     "조회 위치는 실제 파일로 저장합니다. 같은 폴더 안의 임시 파일을 만들어 완성된 JSON으로 교체합니다. 기존 권한과 승인 절차를 따르고 코드와 계획 파일은 조회를 위해 수정하지 않습니다.",
     "어느 작업 공간이나 시작 함수인지 모호하면 필요한 확인을 요청합니다. 지원 범위에서 시작 함수를 확인하지 못하거나 조회 위치를 저장할 수 없으면 그 사실을 답변에 알립니다.",
   ].join("\n");

@@ -1,5 +1,5 @@
 import type { FlowBases } from "./graph.js";
-import { isSwiftSource, isTypeScriptSource } from "./sources.js";
+import { isJavaScriptSource, isSwiftSource, isTypeScriptSource } from "./sources.js";
 
 type PlanObject = Record<string, unknown>;
 type SourceReference = { target: string; id: string };
@@ -19,6 +19,7 @@ type Workspace = FlowBases & { id: string; repositoryId: string; path: string };
 export function flowBasisForFile(bases: FlowBases | undefined, file: string): string | undefined {
   if (isSwiftSource(file)) return bases?.flowBasis;
   if (isTypeScriptSource(file)) return bases?.flowBases?.typescript;
+  if (isJavaScriptSource(file)) return bases?.flowBases?.javascript;
 }
 type ImplementationTarget = { workspace: string; baseCommit: string };
 export type PlanEffectReference = { entity: "step" | "link"; id: string };
@@ -226,9 +227,15 @@ export function parseTaskPlan(value: unknown): TaskPlan {
     let flowBases: FlowBases["flowBases"];
     if (item.flowBases !== undefined) {
       const bases = object(item.flowBases, `${at}.flowBases`);
-      const typescript = text(bases.typescript, `${at}.flowBases.typescript`);
-      if (!/^[a-f0-9]{64}$/.test(typescript)) throw new Error(`${at}.flowBases.typescript의 공개 흐름 기준을 확인해 주세요.`);
-      flowBases = { typescript };
+      flowBases = {};
+      for (const language of ["typescript", "javascript"] as const) {
+        const field = `${at}.flowBases.${language}`;
+        const basis = optionalText(bases[language], field);
+        if (!basis) continue;
+        if (!/^[a-f0-9]{64}$/.test(basis)) throw new Error(`${field}의 공개 흐름 기준을 확인해 주세요.`);
+        flowBases[language] = basis;
+      }
+      if (!Object.keys(flowBases).length) throw new Error(`${at}.flowBases에 공개 흐름 기준을 지정해 주세요.`);
     }
     return { id: text(item.id, `${at}.id`), repositoryId: text(item.repositoryId, `${at}.repositoryId`),
       path: relativePath(item.path, `${at}.path`), ...(flowBasis ? { flowBasis } : {}), ...(flowBases ? { flowBases } : {}) };

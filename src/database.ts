@@ -4,7 +4,7 @@ import type { CodeNode, CodeRelation, FlowDiagram, Graph, ProjectFlowLocation } 
 import type { HttpFileFacts } from "./http.js";
 import { indexCode, rankCode, type SearchPosting } from "./search.js";
 import type { SwiftFileFacts, SwiftSnapshot } from "./swift.js";
-import { isScriptSource, isSwiftSource, isTypeScriptSource } from "./sources.js";
+import { isJavaScriptSource, isScriptSource, isSwiftSource, isTypeScriptSource } from "./sources.js";
 
 const requireFromWorldMap = createRequire(import.meta.url);
 
@@ -257,14 +257,15 @@ export async function readPublishedImplementation(path: string, target: string |
       const file = await fileFacts(target.file);
       const matches = file?.declarations.filter(item => `${item.type.label}.${item.node.label}` === target.declaration);
       if (matches?.length === 1) node = matches[0].node;
-    } else if (!swiftOnly && isTypeScriptSource(target.file)) {
+    } else if (!swiftOnly && isScriptSource(target.file)) {
       const query = await connection.prepare("MATCH (n:Code {path: $path, label: $label, kind: 'function'}) " +
         "RETURN n.id AS id, n.kind AS kind, n.label AS label, n.path AS path, n.line AS line");
       const matches = await consume(await connection.execute(query, { path: target.file, label: target.declaration }), result => result.getAll());
       if (matches.length === 1) node = { ...matches[0], line: Number(matches[0].line) } as CodeNode;
     }
-    if (!node || (!isSwiftSource(node.path) && (swiftOnly || !isTypeScriptSource(node.path)))) return { implementation: "missing" };
-    const httpLookup = isTypeScriptSource(node.path)
+    if (!node || (!isSwiftSource(node.path) && (swiftOnly || !isScriptSource(node.path)))) return { implementation: "missing" };
+    const isStartingScriptLanguage = isTypeScriptSource(node.path) ? isTypeScriptSource : isJavaScriptSource;
+    const httpLookup = isScriptSource(node.path)
       ? await connection.prepare("MATCH (f:HttpFile {path: $path}) RETURN f.facts AS facts") : undefined;
     const relations = await connection.prepare(
       "MATCH (a:Code {id: $id})-[r:Relation]->(b:Code) WHERE r.kind = 'calls' AND r.line IN $lines " +
@@ -275,7 +276,7 @@ export async function readPublishedImplementation(path: string, target: string |
       previousRulePaths: await analysisRulePaths(connection),
       async digest(path) {
         if (!httpLookup) return (await fileFacts(path))?.digest;
-        if (!isTypeScriptSource(path)) return;
+        if (!isStartingScriptLanguage(path)) return;
         const [file] = await consume(await connection.execute(httpLookup, { path }), result => result.getAll());
         return file && (JSON.parse(String(file.facts)) as HttpFileFacts).digest;
       },

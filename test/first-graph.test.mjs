@@ -2059,17 +2059,26 @@ test("작업의 예정 흐름과 등록 저장소 기준의 현재 구현을 비
   t.diagnostic("계획 수치의 별도 변경, worktree 저장 뒤 기준 유지, 공개본 교체 때 예정 흐름과 갱신 안내, 검토 기준 갱신 후 비교 복원");
 });
 
-test("TypeScript 작업의 조기 반환과 예정 분기를 비교하고 언어별 검토 기준을 유지한다", { timeout: 45_000 }, async (t) => {
+for (const language of ["TypeScript", "JavaScript"]) {
+  test(`${language} 작업의 조기 반환과 예정 분기를 비교하고 언어별 검토 기준을 유지한다`, { timeout: 45_000 },
+    t => verifyScriptTaskComparison(t, language));
+}
+
+async function verifyScriptTaskComparison(t, language) {
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "orders");
   const tasks = join(root, "tasks");
   const folder = join(tasks, "checkout");
   const config = join(project, ".worldmap");
-  const file = "checkout.ts";
-  const helperFile = "validate.ts";
+  const typescript = language === "TypeScript";
+  const key = typescript ? "typescript" : "javascript";
+  const file = typescript ? "checkout.ts" : "main.js";
+  const helperFile = typescript ? "validate.ts" : "validate.js";
+  const otherHelper = typescript ? "validate.js" : "validate.ts";
+  const typeAnnotation = typescript ? ": number" : "";
   const swiftFile = "Receipt.swift";
   const swiftSource = "enum Receipt { static func show() -> Int { return 1 } }\n";
-  const helperSource = `export function validateOrder(items: number) {
+  const helperSource = `export function validateOrder(items${typeAnnotation}) {
   if (items < 1) return false;
   return true;
 }
@@ -2079,20 +2088,22 @@ test("TypeScript 작업의 조기 반환과 예정 분기를 비교하고 언어
   await mkdir(folder, { recursive: true });
   await mkdir(config);
   await writeFile(join(repository, file), `import { validateOrder as validate } from "./validate.js";
-export function checkout(items: number) {
+export function checkout(items${typeAnnotation}) {
   if (!validate(items)) {
     return "invalid";
   }
   return createOrder(items);
 }
-function createOrder(items: number) {
+function createOrder(items${typeAnnotation}) {
   return items;
 }
-export function ambiguous(items: number) {
+export function ambiguous(items${typeAnnotation}) {
   validate(items); createOrder(items);
 }
 `);
   await writeFile(join(repository, helperFile), helperSource);
+  const otherSource = "export function validateOrder() { return false; }\n";
+  await writeFile(join(repository, otherHelper), otherSource);
   await writeFile(join(repository, swiftFile), swiftSource);
   await writeFile(join(config, "repository.json"), JSON.stringify({ id: "orders", path: repository }));
 
@@ -2102,16 +2113,18 @@ export function ambiguous(items: number) {
   after.unshift(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, baseURL: server.url });
   page.setDefaultTimeout(7_000);
-  const screenshots = process.env.WORLDMAP_TYPESCRIPT_FLOW_QA_DIR;
+  const screenshots = typescript ? process.env.WORLDMAP_TYPESCRIPT_FLOW_QA_DIR : process.env.WORLDMAP_JAVASCRIPT_FLOW_QA_DIR;
   const capture = name => screenshots && page.screenshot({ path: join(screenshots, `${name}.png`) });
   let navigations = 0;
   page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
 
-  const typescript = await publishedFlow(page, "orders", file, "checkout");
+  const baseline = await publishedFlow(page, "orders", file, "checkout");
+  const otherBaseline = await publishedFlow(page, "orders", otherHelper, "validateOrder");
   const swift = await publishedFlow(page, "orders", swiftFile, "Receipt.show()");
-  assert.notEqual(typescript.flowBasis, swift.flowBasis);
-  assert.match(typescript.flowBasis, /^[a-f0-9]{64}$/);
-  const { diagram } = typescript;
+  assert.notEqual(baseline.flowBasis, swift.flowBasis);
+  assert.notEqual(baseline.flowBasis, otherBaseline.flowBasis);
+  assert.match(baseline.flowBasis, /^[a-f0-9]{64}$/);
+  const { diagram } = baseline;
   const branch = diagram.steps.find(step => step.label === "조건 확인 (!validate(items))");
   const failure = diagram.steps.find(step => step.label === 'return "invalid";');
   const create = diagram.steps.find(step => step.label === "createOrder(items)");
@@ -2122,13 +2135,13 @@ export function ambiguous(items: number) {
   assert.ok(diagram.links.some(link => link.from === branch.id && link.to === failure.id && link.condition === "참"));
   assert.ok(!diagram.links.some(link => link.from === failure.id), "조기 반환은 주문 생성으로 이어지지 않아야 한다");
   assert.equal(validation.implementation.path, helperFile);
-  assert.equal(validation.implementation.sourceNode, "typescript:validate.ts:validateOrder");
+  assert.equal(validation.implementation.sourceNode, `${key}:${helperFile}:validateOrder`);
   assert.ok(validation.implementation.steps.some(step => step.label === "조건 확인 (items < 1)"));
   assert.equal(create.implementation.path, file);
-  const query = new URLSearchParams({ repository: "orders", node: typescript.node, publication: typescript.publication });
+  const query = new URLSearchParams({ repository: "orders", node: baseline.node, publication: baseline.publication });
   const direct = await page.request.get(`/api/implementation?${query}`);
   assert.equal(direct.status(), 200);
-  assert.deepEqual(await direct.json(), typescript);
+  assert.deepEqual(await direct.json(), baseline);
   const projectFlow = await page.request.get(`/api/project-flow?${query}`);
   assert.match((await projectFlow.json()).error, /시작 함수를 하나로 확인할 수 없습니다/);
   const ambiguous = await publishedFlow(page, "orders", file, "ambiguous");
@@ -2141,7 +2154,7 @@ export function ambiguous(items: number) {
   const task = {
     schemaVersion: 1, id: "checkout", title: "주문 재고 검증", changesExistingBehavior: true,
     workspaces: [{ id: "orders", repositoryId: "orders", path: "code/orders", flowBasis: swift.flowBasis,
-      flowBases: { typescript: typescript.flowBasis } }],
+      flowBases: { [key]: baseline.flowBasis } }],
     initial: {
       entry: sourceId(diagram.steps[0].id),
       targets: [{ id: "checkout", kind: "existing", workspace: "orders", file, name: "checkout" },
@@ -2201,42 +2214,48 @@ export function ambiguous(items: number) {
   await helperCondition.click();
   const sourceWindow = current.getByRole("dialog", { name: "코드 원문" });
   await sourceWindow.locator(".node-source-highlight").getByText(/items < 1/).waitFor();
-  assert.match(await sourceWindow.locator("#node-source-location").textContent(), /validate\.ts:2$/);
+  assert.ok((await sourceWindow.locator("#node-source-location").textContent()).endsWith(`${helperFile}:2`));
   await capture("source");
   await page.keyboard.press("Escape");
   await capture("current");
 
-  const [currentAfterSwiftSave, newSwift] = await Promise.all([
-    page.waitForResponse(async response => {
-      if (!response.ok() || new URL(response.url()).pathname !== "/api/current-flow") return false;
-      const { source } = await response.json();
-      return source?.publication && source.publication !== typescript.publication;
-    }),
-    atomicSave(join(repository, swiftFile), swiftSource.replace("return 1", "return 2"))
-      .then(() => publishedFlow(page, "orders", swiftFile, "Receipt.show()", result => result.flowBasis !== swift.flowBasis)),
-  ]);
-  const updatedCurrentView = await currentAfterSwiftSave.json();
-  assert.equal(updatedCurrentView.source.publication, newSwift.publication);
-  assert.equal(updatedCurrentView.basis, typescript.flowBasis);
-  assert.deepEqual(updatedCurrentView.diagram, diagram);
-  const sameTypeScript = await publishedFlow(page, "orders", file, "checkout", result => result.publication === newSwift.publication);
-  assert.equal(sameTypeScript.flowBasis, typescript.flowBasis);
-  assert.deepEqual(sameTypeScript.diagram, diagram);
-  await helperCondition.waitFor();
-  assert.equal(await current.isVisible(), true);
-  await atomicSave(join(repository, swiftFile), swiftSource);
-  await publishedFlow(page, "orders", swiftFile, "Receipt.show()", result => result.flowBasis === swift.flowBasis);
+  async function saveOtherLanguage(otherFile, contents, declaration, accept) {
+    const before = await publishedFlow(page, "orders", file, "checkout");
+    const [response, updatedOther] = await Promise.all([
+      page.waitForResponse(async response => {
+        if (!response.ok() || new URL(response.url()).pathname !== "/api/current-flow") return false;
+        const { source } = await response.json();
+        return source?.publication && source.publication !== before.publication;
+      }),
+      atomicSave(join(repository, otherFile), contents)
+        .then(() => publishedFlow(page, "orders", otherFile, declaration, accept)),
+    ]);
+    const updatedCurrentView = await response.json();
+    assert.equal(updatedCurrentView.source.publication, updatedOther.publication);
+    assert.equal(updatedCurrentView.basis, baseline.flowBasis);
+    assert.deepEqual(updatedCurrentView.diagram, diagram);
+    await helperCondition.waitFor();
+    assert.equal(await current.isVisible(), true);
+  }
+  await saveOtherLanguage(swiftFile, swiftSource.replace("return 1", "return 2"), "Receipt.show()",
+    result => result.flowBasis !== swift.flowBasis);
+  await saveOtherLanguage(swiftFile, swiftSource, "Receipt.show()", result => result.flowBasis === swift.flowBasis);
+  await saveOtherLanguage(otherHelper, otherSource.replace("return false", "return true"), "validateOrder",
+    result => result.flowBasis !== otherBaseline.flowBasis);
+  const reviewedOther = await publishedFlow(page, "orders", otherHelper, "validateOrder");
 
   await atomicSave(join(repository, helperFile), helperSource.replace("items < 1", "items < 2"));
-  const changed = await publishedFlow(page, "orders", file, "checkout", result => result.flowBasis !== typescript.flowBasis);
+  const changed = await publishedFlow(page, "orders", file, "checkout", result => result.flowBasis !== baseline.flowBasis);
   const unchangedSwift = await publishedFlow(page, "orders", swiftFile, "Receipt.show()", result => result.publication === changed.publication);
   assert.equal(unchangedSwift.flowBasis, swift.flowBasis);
   assert.deepEqual(unchangedSwift.diagram, swift.diagram);
+  const unchangedOther = await publishedFlow(page, "orders", otherHelper, "validateOrder", result => result.publication === changed.publication);
+  assert.equal(unchangedOther.flowBasis, reviewedOther.flowBasis);
   await planned.getByText(/기준 코드와 계획 갱신/).waitFor();
   await planned.locator(".task-step[data-change='add']").getByText("재고 확인", { exact: true }).waitFor();
   assert.equal(await current.isVisible(), false);
   await capture("basis-unavailable");
-  task.workspaces[0].flowBases.typescript = changed.flowBasis;
+  task.workspaces[0].flowBases[key] = changed.flowBasis;
   await atomicSave(taskFile, JSON.stringify(task));
   const updatedCondition = detail.getByRole("button", { name: "조건 확인 (items < 2)", exact: true });
   await detail.locator(":scope > summary").waitFor();
@@ -2249,7 +2268,7 @@ export function ambiguous(items: number) {
   await current.locator("#task-current-flow").getByRole("button", { name: swift.diagram.steps[0].label, exact: true }).waitFor();
   assert.equal(navigations, 1);
   t.diagnostic(`Chrome ${browser.version()}에서 현재, 예정 흐름, 원문, 언어별 기준 유지와 복원을 같은 탭에서 확인`);
-});
+}
 
 test("구현 승인은 수정 대상만 준비하며 작업 화면은 같은 공개본과 계획 변경을 비교한다", { timeout: 40_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);

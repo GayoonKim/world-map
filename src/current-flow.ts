@@ -5,7 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { watch } from "chokidar";
 import type { CurrentFlowView, FlowDiagram, FlowLocation, ProjectFlowLocation } from "./graph.js";
 import { flowBasisForFile, relativePath } from "./plan.js";
-import { isSwiftSource, isTypeScriptSource, readSource } from "./sources.js";
+import { isAnalyzedSource, readSource } from "./sources.js";
 import type { TaskCatalog } from "./tasks.js";
 
 type Scope = { repository: string; basis: string; state: "waiting" | "ready" | "unavailable"; publication?: string };
@@ -153,8 +153,8 @@ export async function openCurrentFlow(
     if (!scope || scope.state === "unavailable") {
       entry.unavailable = true;
       const { file } = entry.location;
-      entry.error = isSwiftSource(file) || isTypeScriptSource(file) ? updateBasis
-        : "현재 구현의 비교는 등록된 Swift와 TypeScript 소스를 지원합니다.";
+      entry.error = isAnalyzedSource(file) ? updateBasis
+        : "현재 구현의 비교는 등록된 Swift, TypeScript와 JavaScript 소스를 지원합니다.";
       return;
     }
     const publication = scope.publication;
