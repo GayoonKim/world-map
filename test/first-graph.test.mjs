@@ -17,7 +17,7 @@ import { openCurrentFlow, taskFlowRequestPath } from "../dist/current-flow.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { composePreview, parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
 import { analyzeSwift, analyzeSwiftFlow, analyzeSwiftImplementation } from "../dist/swift.js";
-import { analyzeScriptImplementation } from "../dist/typescript.js";
+import { analyzeScriptImplementation, resolveScriptGraph } from "../dist/typescript.js";
 import { projectKeyFlow } from "../dist/project-flow.js";
 import { startEventStreamProxy } from "./support/event-stream-proxy.mjs";
 
@@ -2641,6 +2641,205 @@ test("반복을 중단하거나 반환할 때 종료가 실패하면 보류된 �
       .some(([condition, label]) => condition === "반복의 종료 처리에 실패할 때" && label === ending));
   }
 });
+
+test("정적으로 확인한 클래스와 객체의 메서드를 호출과 시작점에서 상세 분석한다", async () => {
+  for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]) {
+    const file = "order." + extension;
+    const policy = "policy." + extension;
+    const sources = new Map([
+      [policy, `export class Rules {
+  static check(value) {
+    if (value > 0) return true;
+    return false;
+  }
+  static other(value) { return value !== 0; }
+  check(value) { return value < 0; }
+}
+export const options = {
+  record(value) { return value; },
+};
+export class Replaced { static check(value) { return value; } }
+const alias = Replaced;
+alias.check = value => !value;
+export const changed = { record(value) { return value; } };
+Object.defineProperty(changed, "record", { value: value => !value });
+export class FromNamespace { static check(value) { return value; } }
+`],
+      ["mutator." + extension, `import * as namespace from "./policy.js";
+namespace.FromNamespace.check = value => !value;
+`],
+      [file, `import { Rules as Policy, options, Replaced, changed, FromNamespace } from "./policy.js";
+export function process(value) {
+  if (!Policy.check(value)) return false;
+  return options.record(value);
+}
+export async function delayed(value) {
+  return await Policy.check(value);
+}
+export function ambiguous(value, key) {
+  Replaced.check(value);
+  Policy[key](value);
+  changed.record(value);
+  FromNamespace.check(value);
+  Policy.check(value); options.record(value);
+}
+export function unmodified(value) { return value; }
+`],
+    ]);
+    const graph = resolveScriptGraph(sources, language);
+    const find = label => {
+      const node = graph.nodes.find(node => node.label === label);
+      assert.ok(node, language + " " + label);
+      return node;
+    };
+    const calls = async (node, lines) => graph.relations.filter(link =>
+      link.from === node.id && link.kind === "calls" && lines.includes(link.line))
+      .map(link => ({ line: link.line, target: graph.nodes.find(node => node.id === link.to) }));
+    const read = async path => sources.get(path) ?? null;
+    const check = find("Rules.check");
+    const record = find("options.record");
+    assert.equal(check.line, 2);
+    assert.equal(record.line, 10);
+    assert.deepEqual((await calls(find("process"), [3, 4])).map(({ target }) => target.id), [check.id, record.id]);
+    assert.deepEqual(await calls(find("ambiguous"), [10, 11, 12, 13]), []);
+
+    const implementation = await analyzeScriptImplementation(find("process"), read, calls);
+    assert.deepEqual(destinations(implementation, "조건 확인 (!Policy.check(value))"), [
+      ["참", "return false;"], ["거짓", "options.record(value)"],
+    ]);
+    assert.equal(implementation.steps.find(step => step.label === "Policy.check(value)").implementation.sourceNode, check.id);
+    assert.equal(implementation.steps.find(step => step.label === "options.record(value)").implementation.sourceNode, record.id);
+    const selected = await analyzeScriptImplementation(check, read, calls);
+    assert.deepEqual(destinations(selected, "조건 확인 (value > 0)"), [
+      ["참", "return true;"], ["거짓", "return false;"],
+    ]);
+    const asyncCall = await analyzeScriptImplementation(find("delayed"), read, calls);
+    assert.equal(asyncCall.steps.find(step => step.label === "await Policy.check(value)").implementation.sourceNode, check.id);
+    const ambiguous = await analyzeScriptImplementation(find("ambiguous"), read, calls);
+    assert.ok(ambiguous.steps.every(step => !step.implementation));
+    const same = await analyzeScriptImplementation(find("unmodified"), read, calls);
+    assert.deepEqual(same.steps.map(step => step.id), ["0", "1"]);
+  }
+});
+
+for (const [language, extension] of [["typescript", "ts"], ["javascript", "js"]]) {
+  test(language + " 정적 및 객체 메서드의 상세 흐름을 같은 탭에서 계획과 비교한다", { timeout: 35_000 }, async t => {
+    const { root, project, after } = await makeWorkspace(t);
+    const repository = join(root, "orders");
+    const tasks = join(root, "tasks");
+    const folder = join(tasks, "checkout");
+    const config = join(project, ".worldmap");
+    await mkdir(repository);
+    await mkdir(folder, { recursive: true });
+    await mkdir(config);
+    execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+    await writeFile(join(config, "repository.json"), JSON.stringify({ id: "orders", path: repository }));
+    const file = "checkout." + extension;
+    const helper = "rules." + extension;
+    const arg = extension === "ts" ? "value: number" : "value";
+    const source = [
+      'import { Rules, policy } from "./rules.js";',
+      "export function checkout(" + arg + ") {",
+      "  if (!Rules.check(value)) return false;",
+      "  return policy.record(value);",
+      "}",
+    ].join("\n");
+    await writeFile(join(repository, file), source);
+    await writeFile(join(repository, helper), [
+      "export class Rules {",
+      "  static check(" + arg + ") {",
+      "    if (value > 10) return true;",
+      "    return false;",
+      "  }",
+      "  static recheck(" + arg + ") { return value > 20; }",
+      "}",
+      "export const policy = {",
+      "  record(" + arg + ") { return value; },",
+      "};",
+    ].join("\n"));
+    const server = await startServer(project, undefined, ["--tasks-dir", tasks]);
+    after.push(() => server.stop());
+    const browser = await chromium.launch({ executablePath: chrome });
+    after.unshift(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1280, height: 900 }, baseURL: server.url });
+    page.setDefaultTimeout(7_000);
+    const { diagram, flowBasis } = await publishedFlow(page, "orders", file, "checkout");
+    const selected = await publishedFlow(page, "orders", helper, "Rules.check");
+    const check = diagram.steps.find(step => step.label === "Rules.check(value)");
+    const record = diagram.steps.find(step => step.label === "policy.record(value)");
+    assert.equal(check?.implementation?.sourceNode, selected.diagram.sourceNode);
+    assert.equal(record?.implementation?.path, helper);
+    const reference = id => ({ target: "checkout", id });
+    const target = { id: "checkout", kind: "existing", workspace: "orders", file, name: "checkout" };
+    const task = {
+      schemaVersion: 1, id: "checkout", title: language + " 메서드 비교", changesExistingBehavior: true,
+      workspaces: [{ id: "orders", repositoryId: "orders", path: "code/orders", flowBases: { [language]: flowBasis } }],
+      initial: {
+        entry: "step-" + diagram.steps[0].id, targets: [target],
+        steps: diagram.steps.map(step => ({ id: "step-" + step.id, label: step.label, sourceStep: reference(step.id) })),
+        links: diagram.links.map(link => ({
+          id: "link-" + link.id, from: "step-" + link.from, to: "step-" + link.to, sourceLink: reference(link.id),
+        })),
+      },
+      phases: [{ id: "audit", title: "검증 결과 기록", file: "worldmap-plan-audit.json", dependsOn: [] }],
+    };
+    const phase = { id: "audit", summary: "정책 확인 다음에 결과를 기록합니다.", currentFlowTarget: target.id };
+    const planFile = join(folder, task.phases[0].file);
+    const taskFile = join(folder, "worldmap-task.json");
+    await writeFile(planFile, JSON.stringify({ ...phase, changes: [] }));
+    await writeFile(taskFile, JSON.stringify({
+      ...task,
+      initial: {
+        entry: "start", targets: [target],
+        steps: [{ id: "start", label: "기존 주문 확인", sourceStep: reference("0") }],
+        links: [],
+      },
+    }));
+    let navigations = 0;
+    page.on("framenavigated", frame => { if (page.mainFrame() === frame) navigations++; });
+    await page.goto(server.url);
+    await showTasks(page);
+    await page.getByRole("button", { name: task.title, exact: true }).click();
+    const planned = page.locator("#task-planned-panel");
+    const unavailable = planned.getByText(/계획에서 지정한 일부 코드 흐름을 연결할 수 없습니다/);
+    await unavailable.waitFor();
+    await planned.locator(".task-step").getByText("기존 주문 확인", { exact: true }).waitFor();
+    await atomicSave(taskFile, JSON.stringify(task));
+    await unavailable.waitFor({ state: "hidden" });
+    await atomicSave(planFile, JSON.stringify({
+      ...phase,
+      steps: [{ id: "log", label: "검증 결과 기록" }],
+      links: [{ id: "audit-after-check", from: "step-" + check.id, to: "log" }],
+      changes: [{ id: "log-result", reason: phase.summary, effects: [
+        { operation: "add", entity: "step", id: "log" },
+        { operation: "add", entity: "link", id: "audit-after-check" },
+      ] }],
+    }));
+    await planned.locator(".task-step[data-change='add']").getByText("검증 결과 기록", { exact: true }).waitFor();
+    await page.getByRole("button", { name: "현재 구현 보기", exact: true }).click();
+    const current = page.locator("#task-current-panel");
+    const sourceWindow = current.getByRole("dialog", { name: "코드 원문" });
+    const details = current.locator("#task-current-flow > li").filter({
+      has: page.locator(".task-step").getByText("Rules.check(value)", { exact: true }),
+    });
+    await details.locator("summary").click();
+    await details.locator(".task-step").getByText("조건 확인 (value > 10)", { exact: true }).click();
+    await sourceWindow.locator(".node-source-highlight").getByText("if (value > 10) return true;", { exact: true }).waitFor();
+    assert.ok((await sourceWindow.locator("#node-source-location").textContent()).endsWith(helper + ":3"));
+    await page.keyboard.press("Escape");
+    const screenshots = process.env.WORLDMAP_METHOD_QA_DIR;
+    if (screenshots) await page.screenshot({ path: join(screenshots, language + "-current.png") });
+    await atomicSave(join(repository, file), source.replace("Rules.check", "Rules.recheck"));
+    const updated = await publishedFlow(page, "orders", file, "checkout", result => result.flowBasis !== flowBasis);
+    assert.ok(updated.diagram.steps.some(step => step.label === "Rules.recheck(value)" && step.implementation?.path === helper));
+    await planned.getByText(/기준 코드와 계획 갱신/).waitFor();
+    task.workspaces[0].flowBases[language] = updated.flowBasis;
+    await atomicSave(taskFile, JSON.stringify(task));
+    await current.locator(".task-step").getByText("Rules.recheck(value)", { exact: true }).waitFor();
+    assert.equal(navigations, 1);
+    t.diagnostic("Chrome " + browser.version() + "에서 메서드 본문, 원문과 계획 비교, 같은 탭 갱신 확인");
+  });
+}
 
 test("반복의 반환 대기와 catch를 거친 뒤 finally가 기존 결과를 정리한다", async () => {
   const path = "orders.js";

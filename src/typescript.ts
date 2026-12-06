@@ -8,6 +8,7 @@ type NamedFunction = ts.FunctionDeclaration & { name: ts.Identifier; body: ts.Bl
 type NamedMethod = ts.MethodDeclaration & { name: ts.Identifier; body: ts.Block };
 type Callable = NamedFunction | NamedMethod;
 type ScriptLanguage = "typescript" | "javascript";
+type MethodReceiver = ts.VariableDeclaration | ts.ClassDeclaration;
 
 function topLevelFunctions(source: ts.SourceFile): NamedFunction[] {
   const names = new Map<string, NamedFunction[]>();
@@ -57,20 +58,26 @@ function fileCallables(source: ts.SourceFile, path: string, language: ScriptLang
     for (const property of object.properties) {
       if (!ts.isMethodDeclaration(property) || !ts.isIdentifier(property.name) || !property.body) continue;
       const name = property.name.text;
-      add(property as NamedMethod, owner + "." + name, "typescript-method:" + JSON.stringify([path, owner, name]));
+      add(property as NamedMethod, owner + "." + name, language + "-method:" + JSON.stringify([path, owner, name]));
     }
   }
 
   for (const declaration of functions) {
     const name = declaration.name.text;
     add(declaration, name, language + ":" + path + ":" + name);
-    const object = language === "typescript" && returnedObject(declaration);
+    const object = returnedObject(declaration);
     if (object) addMethods(name, object);
   }
 
-  if (language === "javascript") return entries;
-
   for (const item of source.statements) {
+    if (ts.isClassDeclaration(item) && item.name) {
+      const owner = item.name.text;
+      for (const member of item.members) {
+        if (!ts.isMethodDeclaration(member) || !ts.isIdentifier(member.name) || !member.body || !staticMember(member)) continue;
+        const name = member.name.text;
+        add(member as NamedMethod, owner + "." + name, language + "-static-method:" + JSON.stringify([path, owner, name]));
+      }
+    }
     if (!ts.isVariableStatement(item) || !(item.declarationList.flags & ts.NodeFlags.Const)) continue;
     for (const binding of item.declarationList.declarations) {
       if (ts.isIdentifier(binding.name) && binding.initializer && ts.isObjectLiteralExpression(binding.initializer)) {
@@ -135,30 +142,63 @@ function functionTarget(
   return result;
 }
 
-function constReceiver(checker: ts.TypeChecker, name: ts.Identifier): ts.VariableDeclaration | undefined {
-  const binding = valueBinding(checker, name);
-  const declaration = binding?.symbol.valueDeclaration;
-  if (binding && declaration?.getSourceFile() === binding.source && ts.isVariableDeclaration(declaration) &&
-      ts.isVariableDeclarationList(declaration.parent) && (declaration.parent.flags & ts.NodeFlags.Const)) return declaration;
+function constDeclaration(declaration: ts.VariableDeclaration): boolean {
+  return ts.isVariableDeclarationList(declaration.parent) && Boolean(declaration.parent.flags & ts.NodeFlags.Const);
 }
 
-function receiversWithPropertyWrites(program: ts.Program, checker: ts.TypeChecker): Set<ts.VariableDeclaration> {
-  const receivers = new Set<ts.VariableDeclaration>();
+function methodReceiver(declaration: ts.Declaration | undefined): MethodReceiver | undefined {
+  if (!declaration) return;
+  if (ts.isClassDeclaration(declaration) && ts.isSourceFile(declaration.parent)) return declaration;
+  if (ts.isVariableDeclaration(declaration) && constDeclaration(declaration)) return declaration;
+}
 
+function receiverDeclaration(checker: ts.TypeChecker, name: ts.Identifier): MethodReceiver | undefined {
+  const binding = valueBinding(checker, name);
+  const declaration = binding?.symbol.valueDeclaration;
+  if (binding && declaration?.getSourceFile() === binding.source) return methodReceiver(declaration);
+}
+
+function staticMember(member: ts.ClassElement): boolean {
+  return Boolean(ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static);
+}
+
+function changesProperty(node: ts.Expression): boolean {
+  while (ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent) ||
+    ts.isTypeAssertionExpression(node.parent) || ts.isNonNullExpression(node.parent)) node = node.parent;
+  const parent = node.parent;
+  return ts.isBinaryExpression(parent) && parent.left === node &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment ||
+    (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+    (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken) ||
+    ts.isDeleteExpression(parent);
+}
+
+function safeReceiverUse(name: ts.Identifier): boolean {
+  const parent = name.parent;
+  let typeName: ts.Node = name;
+  while (ts.isQualifiedName(typeName.parent)) typeName = typeName.parent;
+  return ts.isVariableDeclaration(parent) &&
+      (parent.name === name || parent.initializer === name && constDeclaration(parent)) ||
+    ts.isClassDeclaration(parent) && parent.name === name ||
+    ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isExportSpecifier(parent) ||
+    ts.isPartOfTypeNode(name) || ts.isTypeQueryNode(typeName.parent) || ts.isTypeOfExpression(parent) ||
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === name &&
+      !changesProperty(parent) && (!ts.isPropertyAccessExpression(parent) || parent.name.text !== "prototype");
+}
+
+function unverifiedReceivers(program: ts.Program, checker: ts.TypeChecker): Set<MethodReceiver> {
+  const receivers = new Set<MethodReceiver>();
   function visit(node: ts.Node): void {
-    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && ts.isIdentifier(node.expression)) {
+    if (ts.isIdentifier(node) && !safeReceiverUse(node)) {
       const parent = node.parent;
-      const assigned = ts.isBinaryExpression(parent) && parent.left === node &&
-        parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
-      const incremented = (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
-        (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken);
-      if (assigned || incremented || ts.isDeleteExpression(parent)) {
-        let receiver = constReceiver(checker, node.expression);
-        while (receiver && !receivers.has(receiver)) {
-          receivers.add(receiver);
-          const initializer = receiver.initializer;
-          receiver = initializer && ts.isIdentifier(initializer) ? constReceiver(checker, initializer) : undefined;
-        }
+      const symbol = ts.isShorthandPropertyAssignment(parent)
+        ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
+      const binding = symbol && (symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+      let receiver = methodReceiver(binding?.valueDeclaration);
+      while (receiver && !receivers.has(receiver)) {
+        receivers.add(receiver);
+        const value = ts.isVariableDeclaration(receiver) ? receiver.initializer : undefined;
+        receiver = value && ts.isIdentifier(value) ? receiverDeclaration(checker, value) : undefined;
       }
     }
     ts.forEachChild(node, visit);
@@ -168,13 +208,42 @@ function receiversWithPropertyWrites(program: ts.Program, checker: ts.TypeChecke
   return receivers;
 }
 
+function usesThisOrSuper(node: ts.Node): boolean {
+  return node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword ||
+    ts.forEachChild(node, usesThisOrSuper) === true;
+}
+
+function uniqueMethod(
+  members: readonly (ts.ClassElement | ts.ObjectLiteralElementLike)[], name: string,
+  declarations: ReadonlyMap<ts.Node, CodeNode>,
+): ts.MethodDeclaration | undefined {
+  let target: ts.MethodDeclaration | undefined;
+  for (const member of members) {
+    if (ts.isSpreadAssignment(member) || member.name && ts.isComputedPropertyName(member.name)) return;
+    if (!member.name || (!ts.isIdentifier(member.name) && !ts.isStringLiteral(member.name)) || member.name.text !== name) continue;
+    if (target || !ts.isMethodDeclaration(member) || !declarations.has(member)) return;
+    target = member;
+  }
+  return target;
+}
+
 function methodTarget(
   checker: ts.TypeChecker, access: ts.PropertyAccessExpression, declarations: ReadonlyMap<ts.Node, CodeNode>,
-  writtenReceivers: ReadonlySet<ts.VariableDeclaration>,
+  unverified: ReadonlySet<MethodReceiver>,
 ): ts.MethodDeclaration | undefined {
   if (!ts.isIdentifier(access.expression) || ts.isOptionalChain(access)) return;
-  const receiver = constReceiver(checker, access.expression);
-  if (!receiver?.initializer || writtenReceivers.has(receiver)) return;
+  const receiver = receiverDeclaration(checker, access.expression);
+  if (!receiver || unverified.has(receiver)) return;
+  if (ts.isClassDeclaration(receiver)) {
+    if (receiver.heritageClauses?.some(clause => clause.token === ts.SyntaxKind.ExtendsKeyword) ||
+        ts.getDecorators(receiver)?.length || usesThisOrSuper(receiver) ||
+        receiver.members.some(member => ts.isClassStaticBlockDeclaration(member) ||
+          member.name && ts.isComputedPropertyName(member.name) ||
+          staticMember(member) && ts.isPropertyDeclaration(member) ||
+          ts.canHaveDecorators(member) && ts.getDecorators(member)?.length)) return;
+    return uniqueMethod(receiver.members.filter(staticMember), access.name.text, declarations);
+  }
+  if (!receiver.initializer) return;
   const initializer = receiver.initializer;
   let object: ts.ObjectLiteralExpression | undefined;
   if (ts.isObjectLiteralExpression(initializer)) object = initializer;
@@ -182,18 +251,7 @@ function methodTarget(
     const factory = functionTarget(checker, initializer.expression, declarations);
     if (factory) object = returnedObject(factory);
   }
-  if (!object) return;
-
-  // 인터페이스의 선언 대신 수신 객체의 리터럴에서 유일한 실제 본문을 찾는다.
-  let target: ts.MethodDeclaration | undefined;
-  for (const property of object.properties) {
-    if (ts.isSpreadAssignment(property) || (property.name && ts.isComputedPropertyName(property.name))) return;
-    if (!property.name || (!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name)) ||
-        property.name.text !== access.name.text) continue;
-    if (target || !ts.isMethodDeclaration(property) || !declarations.has(property)) return;
-    target = property;
-  }
-  return target;
+  if (object && !usesThisOrSuper(object)) return uniqueMethod(object.properties, access.name.text, declarations);
 }
 
 function visitRuntimeSyntax(node: ts.Node, visit: (node: ts.Node) => void): void {
@@ -246,7 +304,7 @@ export function resolveScriptGraph(
   }
 
   const checker = program.getTypeChecker();
-  const writtenReceivers = language === "typescript" ? receiversWithPropertyWrites(program, checker) : undefined;
+  const unverified = unverifiedReceivers(program, checker);
   const relations: CodeRelation[] = [];
   let unresolvedCalls = 0;
   for (const [declaration, node] of declarations) {
@@ -256,8 +314,8 @@ export function resolveScriptGraph(
       let targetDeclaration: ts.Node | undefined;
       if (!child.questionDotToken) {
         if (ts.isIdentifier(child.expression)) targetDeclaration = functionTarget(checker, child.expression, declarations);
-        else if (writtenReceivers && ts.isPropertyAccessExpression(child.expression)) {
-          targetDeclaration = methodTarget(checker, child.expression, declarations, writtenReceivers);
+        else if (ts.isPropertyAccessExpression(child.expression)) {
+          targetDeclaration = methodTarget(checker, child.expression, declarations, unverified);
         }
       }
       const target = targetDeclaration && declarations.get(targetDeclaration as Callable);
@@ -291,12 +349,12 @@ function hasParseError(node: ts.Node): boolean {
   return Boolean(node.flags & ts.NodeFlags.ThisNodeHasError) || ts.forEachChild(node, hasParseError) === true;
 }
 
-function directCall(expression: ts.Expression): ts.CallExpression | undefined {
+function withoutConditionPrefix(expression: ts.Expression): ts.Expression {
   while (ts.isParenthesizedExpression(expression) ||
       (ts.isPrefixUnaryExpression(expression) && expression.operator === ts.SyntaxKind.ExclamationToken)) {
     expression = ts.isParenthesizedExpression(expression) ? expression.expression : expression.operand;
   }
-  if (ts.isCallExpression(expression) && !expression.questionDotToken && ts.isIdentifier(expression.expression)) return expression;
+  return expression;
 }
 
 function containsInvocation(expression: ts.Expression, except?: ts.CallExpression): boolean {
@@ -348,7 +406,7 @@ export async function analyzeScriptImplementation(
   readSource: (path: string) => Promise<string | null>,
   calls: (node: CodeNode, lines: number[]) => Promise<{ line: number; target: CodeNode }[]>,
 ): Promise<FlowDiagram | "missing" | null> {
-  const files = new Map<string, ts.SourceFile | undefined>();
+  const files = new Map<string, { source: ts.SourceFile; declarations: Map<string, Callable> } | undefined>();
   const active = new Set<string>();
   const changed = new Error("상세 분석 중 소스가 바뀌었습니다.");
   let remaining = 256;
@@ -358,12 +416,17 @@ export async function analyzeScriptImplementation(
       const text = await readSource(node.path);
       if (text === null) throw changed;
       const source = ts.createSourceFile(node.path, text, ts.ScriptTarget.Latest, true);
-      files.set(node.path, hasParseError(source) ? undefined : source);
+      const language = node.path.endsWith(".js") ? "javascript" : "typescript";
+      files.set(node.path, hasParseError(source) ? undefined : {
+        source,
+        declarations: new Map(fileCallables(source, node.path, language).map(entry => [entry.node.id, entry.declaration])),
+      });
     }
-    const source = files.get(node.path);
-    if (!source) return;
-    const declaration = topLevelFunctions(source).find(item => item.name.text === node.label && lineOf(source, item) === node.line);
-    if (!declaration || declaration.asteriskToken) return;
+    const file = files.get(node.path);
+    if (!file) return;
+    const { source, declarations } = file;
+    const declaration = declarations.get(node.id);
+    if (!declaration || declaration.asteriskToken || lineOf(source, declaration) !== node.line) return;
     const asyncFunction = Boolean(ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Async);
     if (asyncFunction && !allowAsync) return;
     const diagram: FlowDiagram = { path: node.path, sourceNode: node.id, steps: [], links: [] };
@@ -373,16 +436,34 @@ export async function analyzeScriptImplementation(
     let hasLoopReturnAwaitFlow = false;
     let hasFinallyFlow = false;
     let hasCatchFinallyFlow = false;
+    let hasMethodFlow = ts.isMethodDeclaration(declaration);
     const sites: { line: number; step: FlowStep; awaited: boolean }[] = [];
     const callCounts = new Map<number, number>();
+    const memberLines = new Set<number>();
     function countCall(node: ts.Node): void {
       if (ts.isCallExpression(node)) {
         const line = lineOf(node.getSourceFile(), node);
         callCounts.set(line, (callCounts.get(line) ?? 0) + 1);
+        if (ts.isPropertyAccessExpression(node.expression) && !ts.isOptionalChain(node)) memberLines.add(line);
       }
     }
     for (const parameter of declaration.parameters) visitRuntimeSyntax(parameter, countCall);
     visitRuntimeSyntax(declaration.body, countCall);
+    const methodLines = [...memberLines].filter(line => callCounts.get(line) === 1);
+    const memberMatches = methodLines.length ? await calls(node, methodLines) : [];
+
+    function recognizedCall(expression: ts.Expression): ts.CallExpression | undefined {
+      if (!ts.isCallExpression(expression) || ts.isOptionalChain(expression)) return;
+      if (ts.isIdentifier(expression.expression)) return expression;
+      if (!ts.isPropertyAccessExpression(expression.expression)) return;
+      const line = lineOf(source, expression);
+      const matches = memberMatches.filter(match => match.line === line);
+      if (matches.length === 1 && /^(typescript|javascript)-(static-)?method:/.test(matches[0].target.id)) return expression;
+    }
+
+    function directCall(expression: ts.Expression): ts.CallExpression | undefined {
+      return recognizedCall(withoutConditionPrefix(expression));
+    }
 
     function connect(incoming: Incoming[], to: string): void {
       for (const edge of incoming) diagram.links.push({ id: String(diagram.links.length), ...edge, to });
@@ -402,6 +483,7 @@ export async function analyzeScriptImplementation(
 
     function recordCall(call: ts.CallExpression, step: FlowStep, awaited: boolean): void {
       const line = lineOf(call.getSourceFile(), call);
+      hasMethodFlow ||= ts.isPropertyAccessExpression(call.expression);
       step.unresolved = "공개본에서 직접 호출의 대상을 확인할 수 없습니다.";
       if (callCounts.get(line) === 1) sites.push({ line, step, awaited });
       else step.unresolved = "같은 줄의 여러 호출은 각각의 대상을 확인할 수 없습니다.";
@@ -421,8 +503,8 @@ export async function analyzeScriptImplementation(
     function awaitFlow(awaited: ts.AwaitExpression, incoming: Incoming[], failures: Incoming[], cleanup?: string): Incoming[] {
       if (!incoming.length) return [];
       const operand = withoutParentheses(awaited.expression);
-      const call = ts.isCallExpression(operand) && !operand.questionDotToken && ts.isIdentifier(operand.expression) &&
-        !containsInvocation(operand, operand) ? operand : undefined;
+      const candidate = recognizedCall(operand);
+      const call = candidate && !containsInvocation(operand, candidate) ? candidate : undefined;
       const label = cleanup ? cleanup + " (" + shortText(awaited) + ")" : shortText(awaited);
       const step = add(lineOf(awaited.getSourceFile(), awaited), label, incoming, !call && containsInvocation(operand)
         ? "대기 대상 식의 상세 실행 순서는 확인할 수 없습니다." : undefined);
@@ -653,7 +735,7 @@ export async function analyzeScriptImplementation(
       return incoming;
     }
 
-    const start = add(node.line, declaration.name.text, [], declaration.parameters.some(item => item.initializer)
+    const start = add(node.line, node.label, [], declaration.parameters.some(item => item.initializer)
       ? "매개변수 기본값의 실행 순서는 확인할 수 없습니다." : undefined);
     if (!start) return;
     const failures: Incoming[] = [];
@@ -661,7 +743,8 @@ export async function analyzeScriptImplementation(
     if (pending.length) add(source.getLineAndCharacterOfPosition(declaration.body.end - 1).line + 1, "함수 끝", pending);
     if (failures.length) add(undefined, asyncFunction ? "함수가 반환한 Promise 거절" : "함수가 예외를 던져 종료", failures);
     active.add(node.id);
-    const matches = sites.length ? await calls(node, sites.map(({ line }) => line)) : [];
+    const directLines = sites.map(({ line }) => line).filter(line => !memberLines.has(line));
+    const matches = directLines.length ? memberMatches.concat(await calls(node, directLines)) : memberMatches;
     for (const { line, step, awaited } of sites) {
       const targets = matches.filter(match => match.line === line);
       if (targets.length !== 1) continue;
@@ -679,9 +762,10 @@ export async function analyzeScriptImplementation(
       }
     }
     active.delete(node.id);
-    if (asyncFunction || hasLoopFlow || hasLoopExitFlow) {
+    if (asyncFunction || hasLoopFlow || hasLoopExitFlow || hasMethodFlow) {
       // 이전 계획의 참조가 새 분석 단계에 잘못 연결되는 것을 막습니다.
-      const prefix = hasCatchFinallyFlow ? "async-catch-finally-v1:"
+      const prefix = hasMethodFlow ? "method-flow-v1:"
+        : hasCatchFinallyFlow ? "async-catch-finally-v1:"
         : hasLoopReturnAwaitFlow ? "async-loop-return-v1:"
         : hasLoopExitFlow ? "loop-exit-v1:"
         : hasLoopAwaitFlow ? "async-loop-await-v1:"
