@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { watch } from "chokidar";
 import type { FlowDiagram, KeyFlow, ProjectFlowLocation } from "./graph.js";
 import { relativePath } from "./plan.js";
-import { isSwiftSource, readSource } from "./sources.js";
+import { isAnalyzedSource, readSource } from "./sources.js";
 
 type Request = { request: string; location?: ProjectFlowLocation; error?: string };
 
@@ -19,7 +19,7 @@ export async function watchProjectFlow(config: string, changed: () => void) {
       const { request, repository, file, declaration } = JSON.parse(await readSource(config, filename));
       if (typeof request !== "string" || !/^[\da-f]{8}-(?:[\da-f]{4}-){3}[\da-f]{12}$/i.test(request) ||
           [repository, file, declaration].some(value => typeof value !== "string" || !value.trim() ||
-            value.length > 1024 || /[\u0000-\u001f]/.test(value)) || !isSwiftSource(file)) throw new Error();
+            value.length > 1024 || /[\u0000-\u001f]/.test(value)) || !isAnalyzedSource(file)) throw new Error();
       result = { request, location: { repository, file: relativePath(file, "file"), declaration } };
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
@@ -63,7 +63,7 @@ export function projectKeyFlow(diagram: FlowDiagram): { flow: KeyFlow; files: st
   function reduce(source: FlowDiagram): KeyFlow {
     if (source.path) files.add(source.path);
     const chosen: KeyFlow["steps"] = [];
-    let partial = source.steps.some(step => step.unresolved && !step.implementation);
+    let partial = Boolean(source.partial) || source.steps.some(step => step.unresolved && !step.implementation);
     const outgoing = new Map<string, FlowDiagram["links"]>();
     for (const link of source.links) {
       const links = outgoing.get(link.from) ?? [];
@@ -84,7 +84,9 @@ export function projectKeyFlow(diagram: FlowDiagram): { flow: KeyFlow; files: st
     for (const step of chosen) {
       for (const outgoingLink of outgoing.get(step.id) ?? []) {
         let { to, condition } = outgoingLink;
-        while (!ids.has(to)) {
+        const seen = new Set<string>();
+        while (!ids.has(to) && !seen.has(to)) {
+          seen.add(to);
           const next = outgoing.get(to);
           if (next?.length !== 1 || (condition && next[0].condition)) break;
           condition ??= next[0].condition;

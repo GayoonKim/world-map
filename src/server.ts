@@ -850,7 +850,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       try {
         const result = await readPublished(database, databasePath => runAnalysis({
           target, databasePath,
-          analysisId: randomUUID(), mode: "implementation", sourcePath: repository.state.path, rootIdentity, swiftOnly: true,
+          analysisId: randomUUID(), mode: "implementation", sourcePath: repository.state.path, rootIdentity,
         }));
         if ((!direct && current !== projectFlow?.view()) || database !== repository.database || repository.state.watch ||
             !("implementation" in result) || result.implementation === null) {

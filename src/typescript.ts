@@ -1,4 +1,5 @@
-import { posix } from "node:path";
+import { readFileSync } from "node:fs";
+import { dirname, join, posix } from "node:path";
 import ts from "typescript";
 import type { CodeNode, CodeRelation, FlowDiagram, Graph } from "./graph.js";
 
@@ -8,6 +9,7 @@ type NamedFunction = ts.FunctionDeclaration & { name: ts.Identifier; body: ts.Bl
 type NamedMethod = ts.MethodDeclaration & { name: ts.Identifier; body: ts.Block };
 type Callable = NamedFunction | NamedMethod;
 type ScriptLanguage = "typescript" | "javascript";
+type MethodReceiver = ts.VariableDeclaration | ts.ClassDeclaration;
 
 function topLevelFunctions(source: ts.SourceFile): NamedFunction[] {
   const names = new Map<string, NamedFunction[]>();
@@ -57,20 +59,26 @@ function fileCallables(source: ts.SourceFile, path: string, language: ScriptLang
     for (const property of object.properties) {
       if (!ts.isMethodDeclaration(property) || !ts.isIdentifier(property.name) || !property.body) continue;
       const name = property.name.text;
-      add(property as NamedMethod, owner + "." + name, "typescript-method:" + JSON.stringify([path, owner, name]));
+      add(property as NamedMethod, owner + "." + name, language + "-method:" + JSON.stringify([path, owner, name]));
     }
   }
 
   for (const declaration of functions) {
     const name = declaration.name.text;
     add(declaration, name, language + ":" + path + ":" + name);
-    const object = language === "typescript" && returnedObject(declaration);
+    const object = returnedObject(declaration);
     if (object) addMethods(name, object);
   }
 
-  if (language === "javascript") return entries;
-
   for (const item of source.statements) {
+    if (ts.isClassDeclaration(item) && item.name) {
+      const owner = item.name.text;
+      for (const member of item.members) {
+        if (!ts.isMethodDeclaration(member) || !ts.isIdentifier(member.name) || !member.body || !staticMember(member)) continue;
+        const name = member.name.text;
+        add(member as NamedMethod, owner + "." + name, language + "-static-method:" + JSON.stringify([path, owner, name]));
+      }
+    }
     if (!ts.isVariableStatement(item) || !(item.declarationList.flags & ts.NodeFlags.Const)) continue;
     for (const binding of item.declarationList.declarations) {
       if (ts.isIdentifier(binding.name) && binding.initializer && ts.isObjectLiteralExpression(binding.initializer)) {
@@ -135,30 +143,63 @@ function functionTarget(
   return result;
 }
 
-function constReceiver(checker: ts.TypeChecker, name: ts.Identifier): ts.VariableDeclaration | undefined {
-  const binding = valueBinding(checker, name);
-  const declaration = binding?.symbol.valueDeclaration;
-  if (binding && declaration?.getSourceFile() === binding.source && ts.isVariableDeclaration(declaration) &&
-      ts.isVariableDeclarationList(declaration.parent) && (declaration.parent.flags & ts.NodeFlags.Const)) return declaration;
+function constDeclaration(declaration: ts.VariableDeclaration): boolean {
+  return ts.isVariableDeclarationList(declaration.parent) && Boolean(declaration.parent.flags & ts.NodeFlags.Const);
 }
 
-function receiversWithPropertyWrites(program: ts.Program, checker: ts.TypeChecker): Set<ts.VariableDeclaration> {
-  const receivers = new Set<ts.VariableDeclaration>();
+function methodReceiver(declaration: ts.Declaration | undefined): MethodReceiver | undefined {
+  if (!declaration) return;
+  if (ts.isClassDeclaration(declaration) && ts.isSourceFile(declaration.parent)) return declaration;
+  if (ts.isVariableDeclaration(declaration) && constDeclaration(declaration)) return declaration;
+}
 
+function receiverDeclaration(checker: ts.TypeChecker, name: ts.Identifier): MethodReceiver | undefined {
+  const binding = valueBinding(checker, name);
+  const declaration = binding?.symbol.valueDeclaration;
+  if (binding && declaration?.getSourceFile() === binding.source) return methodReceiver(declaration);
+}
+
+function staticMember(member: ts.ClassElement): boolean {
+  return Boolean(ts.getCombinedModifierFlags(member) & ts.ModifierFlags.Static);
+}
+
+function changesProperty(node: ts.Expression): boolean {
+  while (ts.isParenthesizedExpression(node.parent) || ts.isAsExpression(node.parent) ||
+    ts.isTypeAssertionExpression(node.parent) || ts.isNonNullExpression(node.parent)) node = node.parent;
+  const parent = node.parent;
+  return ts.isBinaryExpression(parent) && parent.left === node &&
+    parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment ||
+    (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
+    (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken) ||
+    ts.isDeleteExpression(parent);
+}
+
+function safeReceiverUse(name: ts.Identifier): boolean {
+  const parent = name.parent;
+  let typeName: ts.Node = name;
+  while (ts.isQualifiedName(typeName.parent)) typeName = typeName.parent;
+  return ts.isVariableDeclaration(parent) &&
+      (parent.name === name || parent.initializer === name && constDeclaration(parent)) ||
+    ts.isClassDeclaration(parent) && parent.name === name ||
+    ts.isImportSpecifier(parent) || ts.isImportClause(parent) || ts.isExportSpecifier(parent) ||
+    ts.isPartOfTypeNode(name) || ts.isTypeQueryNode(typeName.parent) || ts.isTypeOfExpression(parent) ||
+    (ts.isPropertyAccessExpression(parent) || ts.isElementAccessExpression(parent)) && parent.expression === name &&
+      !changesProperty(parent) && (!ts.isPropertyAccessExpression(parent) || parent.name.text !== "prototype");
+}
+
+function unverifiedReceivers(program: ts.Program, checker: ts.TypeChecker): Set<MethodReceiver> {
+  const receivers = new Set<MethodReceiver>();
   function visit(node: ts.Node): void {
-    if ((ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) && ts.isIdentifier(node.expression)) {
+    if (ts.isIdentifier(node) && !safeReceiverUse(node)) {
       const parent = node.parent;
-      const assigned = ts.isBinaryExpression(parent) && parent.left === node &&
-        parent.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && parent.operatorToken.kind <= ts.SyntaxKind.LastAssignment;
-      const incremented = (ts.isPrefixUnaryExpression(parent) || ts.isPostfixUnaryExpression(parent)) &&
-        (parent.operator === ts.SyntaxKind.PlusPlusToken || parent.operator === ts.SyntaxKind.MinusMinusToken);
-      if (assigned || incremented || ts.isDeleteExpression(parent)) {
-        let receiver = constReceiver(checker, node.expression);
-        while (receiver && !receivers.has(receiver)) {
-          receivers.add(receiver);
-          const initializer = receiver.initializer;
-          receiver = initializer && ts.isIdentifier(initializer) ? constReceiver(checker, initializer) : undefined;
-        }
+      const symbol = ts.isShorthandPropertyAssignment(parent)
+        ? checker.getShorthandAssignmentValueSymbol(parent) : checker.getSymbolAtLocation(node);
+      const binding = symbol && (symbol.flags & ts.SymbolFlags.Alias ? checker.getAliasedSymbol(symbol) : symbol);
+      let receiver = methodReceiver(binding?.valueDeclaration);
+      while (receiver && !receivers.has(receiver)) {
+        receivers.add(receiver);
+        const value = ts.isVariableDeclaration(receiver) ? receiver.initializer : undefined;
+        receiver = value && ts.isIdentifier(value) ? receiverDeclaration(checker, value) : undefined;
       }
     }
     ts.forEachChild(node, visit);
@@ -168,13 +209,42 @@ function receiversWithPropertyWrites(program: ts.Program, checker: ts.TypeChecke
   return receivers;
 }
 
+function usesThisOrSuper(node: ts.Node): boolean {
+  return node.kind === ts.SyntaxKind.ThisKeyword || node.kind === ts.SyntaxKind.SuperKeyword ||
+    ts.forEachChild(node, usesThisOrSuper) === true;
+}
+
+function uniqueMethod(
+  members: readonly (ts.ClassElement | ts.ObjectLiteralElementLike)[], name: string,
+  declarations: ReadonlyMap<ts.Node, CodeNode>,
+): ts.MethodDeclaration | undefined {
+  let target: ts.MethodDeclaration | undefined;
+  for (const member of members) {
+    if (ts.isSpreadAssignment(member) || member.name && ts.isComputedPropertyName(member.name)) return;
+    if (!member.name || (!ts.isIdentifier(member.name) && !ts.isStringLiteral(member.name)) || member.name.text !== name) continue;
+    if (target || !ts.isMethodDeclaration(member) || !declarations.has(member)) return;
+    target = member;
+  }
+  return target;
+}
+
 function methodTarget(
   checker: ts.TypeChecker, access: ts.PropertyAccessExpression, declarations: ReadonlyMap<ts.Node, CodeNode>,
-  writtenReceivers: ReadonlySet<ts.VariableDeclaration>,
+  unverified: ReadonlySet<MethodReceiver>,
 ): ts.MethodDeclaration | undefined {
   if (!ts.isIdentifier(access.expression) || ts.isOptionalChain(access)) return;
-  const receiver = constReceiver(checker, access.expression);
-  if (!receiver?.initializer || writtenReceivers.has(receiver)) return;
+  const receiver = receiverDeclaration(checker, access.expression);
+  if (!receiver || unverified.has(receiver)) return;
+  if (ts.isClassDeclaration(receiver)) {
+    if (receiver.heritageClauses?.some(clause => clause.token === ts.SyntaxKind.ExtendsKeyword) ||
+        ts.getDecorators(receiver)?.length || usesThisOrSuper(receiver) ||
+        receiver.members.some(member => ts.isClassStaticBlockDeclaration(member) ||
+          member.name && ts.isComputedPropertyName(member.name) ||
+          staticMember(member) && ts.isPropertyDeclaration(member) ||
+          ts.canHaveDecorators(member) && ts.getDecorators(member)?.length)) return;
+    return uniqueMethod(receiver.members.filter(staticMember), access.name.text, declarations);
+  }
+  if (!receiver.initializer) return;
   const initializer = receiver.initializer;
   let object: ts.ObjectLiteralExpression | undefined;
   if (ts.isObjectLiteralExpression(initializer)) object = initializer;
@@ -182,18 +252,7 @@ function methodTarget(
     const factory = functionTarget(checker, initializer.expression, declarations);
     if (factory) object = returnedObject(factory);
   }
-  if (!object) return;
-
-  // 인터페이스의 선언 대신 수신 객체의 리터럴에서 유일한 실제 본문을 찾는다.
-  let target: ts.MethodDeclaration | undefined;
-  for (const property of object.properties) {
-    if (ts.isSpreadAssignment(property) || (property.name && ts.isComputedPropertyName(property.name))) return;
-    if (!property.name || (!ts.isIdentifier(property.name) && !ts.isStringLiteral(property.name)) ||
-        property.name.text !== access.name.text) continue;
-    if (target || !ts.isMethodDeclaration(property) || !declarations.has(property)) return;
-    target = property;
-  }
-  return target;
+  if (object && !usesThisOrSuper(object)) return uniqueMethod(object.properties, access.name.text, declarations);
 }
 
 function visitRuntimeSyntax(node: ts.Node, visit: (node: ts.Node) => void): void {
@@ -203,10 +262,11 @@ function visitRuntimeSyntax(node: ts.Node, visit: (node: ts.Node) => void): void
   ts.forEachChild(node, child => visitRuntimeSyntax(child, visit));
 }
 
-export function resolveScriptGraph(
-  sources: ReadonlyMap<string, string>, language: ScriptLanguage,
-): Pick<Graph, "nodes" | "relations" | "unresolvedCalls"> {
+function scriptProgram(
+  sources: ReadonlyMap<string, string>, language: ScriptLanguage, library?: { path: string; text: string },
+): ts.Program {
   const files = new Map([...sources].map(([path, text]) => [sourceRoot + "/" + path, text]));
+  if (library) files.set(library.path, library.text);
   const options: ts.CompilerOptions = {
     noEmit: true,
     noLib: true,
@@ -237,7 +297,13 @@ export function resolveScriptGraph(
       });
     },
   };
-  const program = ts.createProgram([...files.keys()], options, host);
+  return ts.createProgram([...files.keys()], options, host);
+}
+
+export function resolveScriptGraph(
+  sources: ReadonlyMap<string, string>, language: ScriptLanguage,
+): Pick<Graph, "nodes" | "relations" | "unresolvedCalls"> {
+  const program = scriptProgram(sources, language);
   const declarations = new Map<Callable, CodeNode>();
   for (const path of sources.keys()) {
     const source = program.getSourceFile(sourceRoot + "/" + path);
@@ -246,7 +312,7 @@ export function resolveScriptGraph(
   }
 
   const checker = program.getTypeChecker();
-  const writtenReceivers = language === "typescript" ? receiversWithPropertyWrites(program, checker) : undefined;
+  const unverified = unverifiedReceivers(program, checker);
   const relations: CodeRelation[] = [];
   let unresolvedCalls = 0;
   for (const [declaration, node] of declarations) {
@@ -256,8 +322,8 @@ export function resolveScriptGraph(
       let targetDeclaration: ts.Node | undefined;
       if (!child.questionDotToken) {
         if (ts.isIdentifier(child.expression)) targetDeclaration = functionTarget(checker, child.expression, declarations);
-        else if (writtenReceivers && ts.isPropertyAccessExpression(child.expression)) {
-          targetDeclaration = methodTarget(checker, child.expression, declarations, writtenReceivers);
+        else if (ts.isPropertyAccessExpression(child.expression)) {
+          targetDeclaration = methodTarget(checker, child.expression, declarations, unverified);
         }
       }
       const target = targetDeclaration && declarations.get(targetDeclaration as Callable);
@@ -271,6 +337,90 @@ export function resolveScriptGraph(
   return { nodes: [...declarations.values()], relations, unresolvedCalls };
 }
 
+function promiseAllAccess(node: ts.Node): node is ts.PropertyAccessExpression & { expression: ts.Identifier } {
+  return ts.isPropertyAccessExpression(node) && !ts.isOptionalChain(node) && node.name.text === "all" &&
+    ts.isIdentifier(node.expression) && node.expression.text === "Promise";
+}
+
+export function collectStandardPromiseAll(
+  sources: ReadonlyMap<string, string>, language: ScriptLanguage,
+): Map<string, number[]> {
+  const positions = new Map<string, number[]>();
+  if (![...sources.values()].some(source => source.includes("Promise") && source.includes("all"))) return positions;
+  const name = "lib.es2015.promise.d.ts";
+  const path = "/worldmap-language/" + name;
+  const text = readFileSync(join(dirname(ts.getDefaultLibFilePath({})), name), "utf8");
+  const program = scriptProgram(sources, language, { path, text });
+  const checker = program.getTypeChecker();
+  let possiblyReplaced = false;
+
+  function binding(node: ts.Node): readonly ts.Declaration[] {
+    return checker.getSymbolAtLocation(node)?.declarations ?? [];
+  }
+
+  for (const file of sources.keys()) {
+    const source = program.getSourceFile(sourceRoot + "/" + file)!;
+    const calls: number[] = [];
+    function visit(node: ts.Node): void {
+      if (ts.isIdentifier(node) && node.text === "Promise") {
+        const parent = node.parent;
+        const declarations = binding(node);
+        if (declarations.some(item => item.getSourceFile().fileName === path) &&
+            (declarations.some(item => item.getSourceFile().fileName !== path) ||
+             !ts.isPartOfTypeNode(node) && !ts.isTypeQueryNode(parent) &&
+             !(ts.isPropertyAccessExpression(parent) && parent.expression === node &&
+               parent.name.text !== "prototype" && !changesProperty(parent)) &&
+             !(ts.isNewExpression(parent) && parent.expression === node))) {
+          possiblyReplaced = true;
+        }
+      }
+      if (ts.isIdentifier(node) && ["globalThis", "global", "window", "self"].includes(node.text) &&
+          !ts.isPartOfTypeNode(node) && !ts.isTypeQueryNode(node.parent)) {
+        const parent = node.parent;
+        // 전역 객체를 넘기거나 표준 생성자를 읽어 별칭을 만들면 교체 가능성을 배제할 수 없다.
+        if (ts.isPropertyAccessExpression(parent) && parent.expression === node) {
+          if (parent.name.text === "Promise" || parent.name.text === "Array") possiblyReplaced = true;
+        } else if (ts.isElementAccessExpression(parent) && parent.expression === node ||
+          ts.isCallExpression(parent) && parent.arguments.includes(node) ||
+          ts.isVariableDeclaration(parent) && parent.initializer === node) possiblyReplaced = true;
+      }
+      if (ts.isIdentifier(node) && node.text === "Array") {
+        const prototype = node.parent;
+        const accessesPrototype = ts.isPropertyAccessExpression(prototype) && prototype.name.text === "prototype" ||
+          ts.isElementAccessExpression(prototype) &&
+            ts.isStringLiteral(prototype.argumentExpression) && prototype.argumentExpression.text === "prototype";
+        if (accessesPrototype && prototype.expression === node) {
+          const use = prototype.parent;
+          const readsMember = (ts.isPropertyAccessExpression(use) || ts.isElementAccessExpression(use)) &&
+            use.expression === prototype && !changesProperty(use);
+          if (!readsMember && !ts.isTypeOfExpression(use)) possiblyReplaced = true;
+        } else if (ts.isVariableDeclaration(prototype) && prototype.initializer === node ||
+          ts.isCallExpression(prototype) && prototype.arguments.includes(node) ||
+          ts.isReturnStatement(prototype) || changesProperty(node)) possiblyReplaced = true;
+      }
+      if (ts.isPropertyAccessExpression(node) || ts.isElementAccessExpression(node)) {
+        const receiver = node.expression;
+        const member = ts.isPropertyAccessExpression(node) ? node.name.text
+          : ts.isStringLiteral(node.argumentExpression) ? node.argumentExpression.text : undefined;
+        const reflected = ts.isIdentifier(receiver) ? receiver.text
+          : ts.isPropertyAccessExpression(receiver) && ts.isIdentifier(receiver.expression) &&
+            ["globalThis", "global", "window", "self"].includes(receiver.expression.text) ? receiver.name.text : undefined;
+        if ((reflected === "Object" || reflected === "Reflect") &&
+            (member === "getPrototypeOf" || member === "setPrototypeOf")) possiblyReplaced = true;
+      }
+      if (ts.isCallExpression(node) && !ts.isOptionalChain(node) && promiseAllAccess(node.expression) &&
+          binding(node.expression.expression).some(item => item.getSourceFile().fileName === path) &&
+          binding(node.expression.name).some(item => item.getSourceFile().fileName === path)) {
+        calls.push(node.getStart(source));
+      }
+      ts.forEachChild(node, visit);
+    }
+    visit(source);
+    if (calls.length) positions.set(file, calls);
+  }
+  return possiblyReplaced ? new Map() : positions;
+}
+
 export function readScriptDeclaration(text: string, node: CodeNode): { line: number; text: string } | undefined {
   const source = ts.createSourceFile(node.path, text, ts.ScriptTarget.Latest, true);
   const language = node.path.endsWith(".js") ? "javascript" : "typescript";
@@ -280,8 +430,16 @@ export function readScriptDeclaration(text: string, node: CodeNode): { line: num
 
 type FlowStep = FlowDiagram["steps"][number];
 type Incoming = Pick<FlowDiagram["links"][number], "from" | "condition">;
-type LoopScope = { breaks: Incoming[]; exits: { step: FlowStep; returning: boolean }[]; hasAwait: boolean };
-type FlowScope = { loop?: LoopScope; failures?: Incoming[]; returns?: Incoming[] };
+type FlowScope = { breaks?: Incoming[]; failures: Incoming[]; returns?: Incoming[] };
+type Overview = { label: string; kind?: "condition" | "call" | "await" | "operation" | "error" | "exit"; sentence?: string };
+
+function scriptSummary(facts: Overview[]): string | undefined {
+  const first = (kind: Overview["kind"]) => facts.find(fact => fact.kind === kind && fact.sentence)?.sentence;
+  const checks = first("condition");
+  const processing = first("await") ?? first("call") ?? first("operation");
+  const ending = first("error") ?? first("exit");
+  return [checks, processing, ending].filter(Boolean).join(" ") || undefined;
+}
 
 function shortText(node: ts.Node): string {
   const text = node.getText();
@@ -292,12 +450,12 @@ function hasParseError(node: ts.Node): boolean {
   return Boolean(node.flags & ts.NodeFlags.ThisNodeHasError) || ts.forEachChild(node, hasParseError) === true;
 }
 
-function directCall(expression: ts.Expression): ts.CallExpression | undefined {
+function withoutConditionPrefix(expression: ts.Expression): ts.Expression {
   while (ts.isParenthesizedExpression(expression) ||
       (ts.isPrefixUnaryExpression(expression) && expression.operator === ts.SyntaxKind.ExclamationToken)) {
     expression = ts.isParenthesizedExpression(expression) ? expression.expression : expression.operand;
   }
-  if (ts.isCallExpression(expression) && !expression.questionDotToken && ts.isIdentifier(expression.expression)) return expression;
+  return expression;
 }
 
 function containsInvocation(expression: ts.Expression, except?: ts.CallExpression): boolean {
@@ -313,6 +471,15 @@ function containsRuntimeSyntax(node: ts.Node, matches: (child: ts.Node) => boole
   let found = false;
   visitRuntimeSyntax(node, child => { if (matches(child)) found = true; });
   return found;
+}
+
+function containsLoopExit(node: ts.Node): boolean {
+  return containsRuntimeSyntax(node, child => ts.isForOfStatement(child) && !child.awaitModifier &&
+    !(child.initializer.flags & ts.NodeFlags.Using) &&
+    containsRuntimeSyntax(child.statement, statement =>
+      ts.isBreakStatement(statement) && !statement.label ||
+      ts.isReturnStatement(statement) &&
+        (!statement.expression || !containsRuntimeSyntax(statement.expression, ts.isAwaitExpression))));
 }
 
 function withoutParentheses(expression: ts.Expression): ts.Expression {
@@ -339,8 +506,9 @@ export async function analyzeScriptImplementation(
   entry: CodeNode,
   readSource: (path: string) => Promise<string | null>,
   calls: (node: CodeNode, lines: number[]) => Promise<{ line: number; target: CodeNode }[]>,
+  standardPromiseAll: (path: string) => Promise<readonly number[]> = async () => [],
 ): Promise<FlowDiagram | "missing" | null> {
-  const files = new Map<string, ts.SourceFile | undefined>();
+  const files = new Map<string, { source: ts.SourceFile; declarations: Map<string, Callable>; promiseAll: Set<number> } | undefined>();
   const active = new Set<string>();
   const changed = new Error("상세 분석 중 소스가 바뀌었습니다.");
   let remaining = 256;
@@ -350,49 +518,84 @@ export async function analyzeScriptImplementation(
       const text = await readSource(node.path);
       if (text === null) throw changed;
       const source = ts.createSourceFile(node.path, text, ts.ScriptTarget.Latest, true);
-      files.set(node.path, hasParseError(source) ? undefined : source);
+      const language = node.path.endsWith(".js") ? "javascript" : "typescript";
+      files.set(node.path, hasParseError(source) ? undefined : {
+        source, promiseAll: new Set(await standardPromiseAll(node.path)),
+        declarations: new Map(fileCallables(source, node.path, language).map(entry => [entry.node.id, entry.declaration])),
+      });
     }
-    const source = files.get(node.path);
-    if (!source) return;
-    const declaration = topLevelFunctions(source).find(item => item.name.text === node.label && lineOf(source, item) === node.line);
-    if (!declaration || declaration.asteriskToken) return;
+    const file = files.get(node.path);
+    if (!file) return;
+    const { source, declarations, promiseAll } = file;
+    const declaration = declarations.get(node.id);
+    if (!declaration || declaration.asteriskToken || lineOf(source, declaration) !== node.line) return;
     const asyncFunction = Boolean(ts.getCombinedModifierFlags(declaration) & ts.ModifierFlags.Async);
     if (asyncFunction && !allowAsync) return;
     const diagram: FlowDiagram = { path: node.path, sourceNode: node.id, steps: [], links: [] };
     let hasLoopFlow = false;
     let hasLoopAwaitFlow = false;
+    let hasLoopExitFlow = false;
+    let hasLoopReturnAwaitFlow = false;
     let hasFinallyFlow = false;
-    const sites: { line: number; step: FlowStep; awaited: boolean }[] = [];
+    let hasCatchFinallyFlow = false;
+    let hasMethodFlow = ts.isMethodDeclaration(declaration);
+    let hasParallelFlow = false;
+    const overviewFacts: Overview[] = [];
+    const sites: { line: number; step: FlowStep; allowAsync: boolean }[] = [];
     const callCounts = new Map<number, number>();
+    const memberLines = new Set<number>();
     function countCall(node: ts.Node): void {
       if (ts.isCallExpression(node)) {
         const line = lineOf(node.getSourceFile(), node);
         callCounts.set(line, (callCounts.get(line) ?? 0) + 1);
+        if (ts.isPropertyAccessExpression(node.expression) && !ts.isOptionalChain(node)) memberLines.add(line);
       }
     }
     for (const parameter of declaration.parameters) visitRuntimeSyntax(parameter, countCall);
     visitRuntimeSyntax(declaration.body, countCall);
+    const methodLines = [...memberLines].filter(line => callCounts.get(line) === 1);
+    const memberMatches = methodLines.length ? await calls(node, methodLines) : [];
+
+    function recognizedCall(expression: ts.Expression): ts.CallExpression | undefined {
+      if (!ts.isCallExpression(expression) || ts.isOptionalChain(expression)) return;
+      if (ts.isIdentifier(expression.expression)) return expression;
+      if (!ts.isPropertyAccessExpression(expression.expression)) return;
+      const line = lineOf(source, expression);
+      const matches = memberMatches.filter(match => match.line === line);
+      if (matches.length === 1 && /^(typescript|javascript)-(static-)?method:/.test(matches[0].target.id)) return expression;
+    }
+
+    function directCall(expression: ts.Expression): ts.CallExpression | undefined {
+      return recognizedCall(withoutConditionPrefix(expression));
+    }
 
     function connect(incoming: Incoming[], to: string): void {
       for (const edge of incoming) diagram.links.push({ id: String(diagram.links.length), ...edge, to });
     }
 
-    function add(line: number | undefined, label: string, incoming: Incoming[], unresolved?: string): FlowStep | undefined {
+    function add(line: number | undefined, label: string, incoming: Incoming[], unresolved?: string,
+      overview?: Overview): FlowStep | undefined {
       if (remaining <= 0) {
         diagram.summary = "분석 단계 한도까지 표시했습니다.";
+        diagram.partial = true;
         return;
       }
       remaining--;
-      const step = { id: String(diagram.steps.length), line, label, unresolved };
+      const step: FlowStep = { id: String(diagram.steps.length), line, label, unresolved };
+      if (overview) {
+        step.overviewLabel = overview.label;
+        overviewFacts.push(overview);
+      }
       diagram.steps.push(step);
       connect(incoming, step.id);
       return step;
     }
 
-    function recordCall(call: ts.CallExpression, step: FlowStep, awaited: boolean): void {
+    function recordCall(call: ts.CallExpression, step: FlowStep, allowAsync: boolean): void {
       const line = lineOf(call.getSourceFile(), call);
+      hasMethodFlow ||= ts.isPropertyAccessExpression(call.expression);
       step.unresolved = "공개본에서 직접 호출의 대상을 확인할 수 없습니다.";
-      if (callCounts.get(line) === 1) sites.push({ line, step, awaited });
+      if (callCounts.get(line) === 1) sites.push({ line, step, allowAsync });
       else step.unresolved = "같은 줄의 여러 호출은 각각의 대상을 확인할 수 없습니다.";
     }
 
@@ -401,7 +604,10 @@ export async function analyzeScriptImplementation(
       const call = directCall(expression);
       if (!call || containsInvocation(expression, call)) return incoming;
       const line = lineOf(call.getSourceFile(), call);
-      const step = add(line, shortText(call), incoming);
+      const label = shortText(call);
+      const step = add(line, label, incoming, undefined, {
+        label, kind: "call", sentence: `‘${label}’ 호출로 이어지는 경로가 있습니다.`,
+      });
       if (!step) return [];
       recordCall(call, step, false);
       return [{ from: step.id }];
@@ -410,11 +616,16 @@ export async function analyzeScriptImplementation(
     function awaitFlow(awaited: ts.AwaitExpression, incoming: Incoming[], failures: Incoming[], cleanup?: string): Incoming[] {
       if (!incoming.length) return [];
       const operand = withoutParentheses(awaited.expression);
-      const call = ts.isCallExpression(operand) && !operand.questionDotToken && ts.isIdentifier(operand.expression) &&
-        !containsInvocation(operand, operand) ? operand : undefined;
+      const group = !cleanup && promiseAll.has(operand.getStart(source)) && promiseCalls(operand);
+      if (group && remaining >= group.length + 1) return awaitCalls(awaited, group, incoming, failures);
+      const candidate = recognizedCall(operand);
+      const call = candidate && !containsInvocation(operand, candidate) ? candidate : undefined;
       const label = cleanup ? cleanup + " (" + shortText(awaited) + ")" : shortText(awaited);
       const step = add(lineOf(awaited.getSourceFile(), awaited), label, incoming, !call && containsInvocation(operand)
-        ? "대기 대상 식의 상세 실행 순서는 확인할 수 없습니다." : undefined);
+        ? "대기 대상 식의 상세 실행 순서는 확인할 수 없습니다." : undefined, {
+        label: cleanup ?? shortText(operand) + " 결과 대기", kind: "await",
+        sentence: `‘${shortText(operand)}’의 결과를 기다리는 경로가 있습니다.`,
+      });
       if (!step) return [];
       if (call) recordCall(call, step, true);
       if (!primitiveLiteral(operand)) {
@@ -423,8 +634,40 @@ export async function analyzeScriptImplementation(
       return [{ from: step.id, condition: cleanup ? "정리가 정상 완료된 뒤" : "대기가 정상 완료된 뒤" }];
     }
 
+    function promiseCalls(expression: ts.Expression): ts.CallExpression[] | undefined {
+      if (!ts.isCallExpression(expression) || expression.arguments.length !== 1) return;
+      const array = withoutParentheses(expression.arguments[0]);
+      if (!ts.isArrayLiteralExpression(array) || array.elements.length < 2) return;
+      const started: ts.CallExpression[] = [];
+      for (const item of array.elements) {
+        const call = recognizedCall(withoutParentheses(item));
+        if (!call || containsInvocation(call, call)) return;
+        started.push(call);
+      }
+      return started;
+    }
+
+    function awaitCalls(awaited: ts.AwaitExpression, group: ts.CallExpression[], incoming: Incoming[],
+      failures: Incoming[]): Incoming[] {
+      hasParallelFlow = true;
+      for (const call of group) {
+        const label = "호출 시작 (" + shortText(call) + ")";
+        const step = add(lineOf(source, call), label, incoming, undefined, { label })!;
+        recordCall(call, step, true);
+        failures.push({ from: step.id, condition: "호출을 평가하거나 시작하다 예외가 발생할 때" });
+        incoming = [{ from: step.id, condition: "호출이 반환된 뒤" }];
+      }
+      const wait = add(lineOf(source, awaited), `작업 ${group.length}개의 결과를 기다림 (Promise.all)`, incoming, undefined, {
+        label: `작업 ${group.length}개 결과 대기`, kind: "await",
+        sentence: `${group.length}개 호출이 반환한 결과를 Promise.all에서 함께 기다립니다.`,
+      })!;
+      wait.note = "표준 Promise.all과 기본 배열 순회 기준입니다. 묶음이 거절돼도 이미 시작한 다른 작업은 계속 진행할 수 있습니다.";
+      failures.push({ from: wait.id, condition: "묶음 생성 또는 대기에 실패할 때" });
+      return [{ from: wait.id, condition: "모든 결과가 준비된 뒤" }];
+    }
+
     function expressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope, allowAwait: boolean): Incoming[] {
-      if (!scope.failures || !containsRuntimeSyntax(expression, ts.isAwaitExpression)) return expressionCall(expression, incoming);
+      if (!asyncFunction || !containsRuntimeSyntax(expression, ts.isAwaitExpression)) return expressionCall(expression, incoming);
       const awaited = withoutParentheses(expression);
       if (!allowAwait || !ts.isAwaitExpression(awaited) ||
           containsRuntimeSyntax(awaited.expression, ts.isAwaitExpression)) {
@@ -433,14 +676,18 @@ export async function analyzeScriptImplementation(
         return [];
       }
       const completed = awaitFlow(awaited, incoming, scope.failures);
-      if (scope.loop && completed.length) scope.loop.hasAwait = true;
+      if (scope.breaks && completed.length) hasLoopAwaitFlow = true;
       return completed;
     }
 
     function returnExpressionFlow(expression: ts.Expression, incoming: Incoming[], scope: FlowScope): Incoming[] {
       const value = withoutParentheses(expression);
-      if (!scope.returns || !scope.failures || primitiveLiteral(value) ||
-          containsRuntimeSyntax(value, ts.isAwaitExpression)) return expressionFlow(expression, incoming, scope, !scope.loop);
+      if (!scope.returns || primitiveLiteral(value) ||
+          containsRuntimeSyntax(value, ts.isAwaitExpression)) {
+        const evaluated = expressionFlow(expression, incoming, scope, true);
+        if (asyncFunction && scope.breaks && evaluated.length && ts.isAwaitExpression(value)) hasLoopReturnAwaitFlow = true;
+        return evaluated;
+      }
       const line = lineOf(value.getSourceFile(), value);
       const label = "반환식 평가 (" + shortText(value) + ")";
       if (!ts.isIdentifier(value) && !ts.isPropertyAccessExpression(value) &&
@@ -448,7 +695,7 @@ export async function analyzeScriptImplementation(
         add(line, label, incoming, "반환식의 평가와 정리 흐름을 확인할 수 없습니다.");
         return [];
       }
-      const step = add(line, label, incoming, unmodeledExpression(value));
+      const step = add(line, label, incoming, unmodeledExpression(value), { label });
       if (!step) return [];
       const call = directCall(value);
       if (call && !containsInvocation(value, call)) recordCall(call, step, false);
@@ -456,46 +703,46 @@ export async function analyzeScriptImplementation(
       return [{ from: step.id, condition: "반환식이 값을 산출한 뒤" }];
     }
 
-    function advanceFinally(body: ts.Block, cleanup: ts.AwaitExpression, incoming: Incoming[],
-      scope: FlowScope, outerFailures: Incoming[]): Incoming[] {
+    function resumeReturn(returning: Incoming[], scope: FlowScope): void {
+      if (!returning.length) return;
+      if (scope.returns) scope.returns.push(...returning);
+      else add(undefined, "보류한 반환 처리 재개", returning, undefined, {
+        label: "결과 반환", kind: "exit", sentence: "정상 정리 뒤 보류한 반환을 재개하는 경로가 있습니다.",
+      });
+    }
+
+    function advanceCatch(body: ts.Block, handler: ts.CatchClause, incoming: Incoming[], scope: FlowScope): Incoming[] {
+      const caught: Incoming[] = [];
+      const normal = advance(body, incoming, { ...scope, failures: caught });
+      if (!caught.length) return normal;
+      const binding = handler.variableDeclaration?.name;
+      const label = binding ? "catch (" + shortText(binding) + ")" : "catch";
+      const entry = add(lineOf(handler.getSourceFile(), handler), label, caught, undefined, { label: "예외 처리" });
+      return entry ? normal.concat(advance(handler.block, [{ from: entry.id }], scope)) : normal;
+    }
+
+    function advanceFinally(statement: ts.TryStatement, cleanup: ts.AwaitExpression, incoming: Incoming[],
+      scope: FlowScope): Incoming[] {
       const before = diagram.steps.length;
       const failures: Incoming[] = [];
       const returns: Incoming[] = [];
-      const normal = advance(body, incoming, { ...scope, failures, returns });
+      const local = { ...scope, failures, returns };
+      const { tryBlock, catchClause } = statement;
+      const normal = catchClause ? advanceCatch(tryBlock, catchClause, incoming, local) : advance(tryBlock, incoming, local);
 
-      const continued = awaitFlow(cleanup, normal, outerFailures, "정상 진행 후 정리");
-      const returning = awaitFlow(cleanup, returns, outerFailures, "반환 전 정리");
-      if (returning.length) {
-        if (scope.returns) scope.returns.push(...returning);
-        else add(undefined, "보류한 반환 처리 재개", returning);
+      const continued = awaitFlow(cleanup, normal, scope.failures, "정상 진행 후 정리");
+      resumeReturn(awaitFlow(cleanup, returns, scope.failures, "반환 전 정리"), scope);
+      const failed = awaitFlow(cleanup, failures, scope.failures, "실패 후 정리");
+      for (const { from } of failed) scope.failures.push({ from, condition: "정리가 정상 완료돼 기존 오류를 전달할 때" });
+      if (diagram.steps.length !== before) {
+        hasFinallyFlow = true;
+        hasCatchFinallyFlow ||= !!catchClause;
       }
-      const failed = awaitFlow(cleanup, failures, outerFailures, "실패 후 정리");
-      for (const { from } of failed) outerFailures.push({ from, condition: "정리가 정상 완료돼 기존 오류를 전달할 때" });
-      hasFinallyFlow ||= diagram.steps.length !== before;
       return continued;
     }
 
     function unmodeledExpression(expression: ts.Expression): string | undefined {
       return containsInvocation(expression, directCall(expression)) ? "이 식 안의 실행 순서는 확인할 수 없습니다." : undefined;
-    }
-
-    function preserveLoopExits(loop: LoopScope, outer: LoopScope | undefined): void {
-      if (loop.hasAwait) {
-        hasLoopAwaitFlow = true;
-        for (const { step, returning } of loop.exits) {
-          if (returning) {
-            const note = "반복 종료 처리와 최종 반환은 확인할 수 없습니다.";
-            if (step.note !== note) step.label = "반환 준비 (" + step.label + ")";
-            step.note = note;
-          } else {
-            step.note = "반복 종료 처리에서 오류가 나는 경로는 확인할 수 없습니다.";
-          }
-        }
-      }
-      if (outer) {
-        outer.hasAwait ||= loop.hasAwait;
-        outer.exits.push(...loop.exits.filter(exit => exit.returning));
-      }
     }
 
     function advance(statement: ts.Statement, incoming: Incoming[], scope: FlowScope): Incoming[] {
@@ -505,7 +752,11 @@ export async function analyzeScriptImplementation(
       if (ts.isIfStatement(statement)) {
         const edges = expressionFlow(statement.expression, incoming, scope, false);
         if (!edges.length) return [];
-        const step = add(line, `조건 확인 (${shortText(statement.expression)})`, edges, unmodeledExpression(statement.expression));
+        const condition = shortText(statement.expression);
+        const label = `조건 확인 (${condition})`;
+        const step = add(line, label, edges, unmodeledExpression(statement.expression), {
+          label, kind: "condition", sentence: `‘${condition}’의 참과 거짓에 따라 경로가 나뉩니다.`,
+        });
         if (!step) return [];
         const yes = advance(statement.thenStatement, [{ from: step.id, condition: "참" }], scope);
         const no = [{ from: step.id, condition: "거짓" }];
@@ -514,7 +765,7 @@ export async function analyzeScriptImplementation(
       if (ts.isForOfStatement(statement) && !statement.awaitModifier &&
           !(statement.initializer.flags & ts.NodeFlags.Using)) {
         const { expression, initializer } = statement;
-        if (scope.failures && containsRuntimeSyntax(initializer, ts.isAwaitExpression)) {
+        if (asyncFunction && containsRuntimeSyntax(initializer, ts.isAwaitExpression)) {
           add(line, shortText(statement), incoming, "반복 항목을 바인딩할 때의 대기 흐름은 확인할 수 없습니다.");
           return [];
         }
@@ -523,69 +774,89 @@ export async function analyzeScriptImplementation(
           item && ts.isIdentifier(item) ? undefined : "항목을 바인딩하는 상세 흐름은 확인할 수 없습니다."].filter(Boolean).join(" ");
         const edges = expressionFlow(expression, incoming, scope, false);
         if (!edges.length) return [];
-        const loop = add(line, `${shortText(expression)}의 항목을 하나씩 순회`, edges, unresolved || undefined);
+        const list = shortText(expression);
+        const loop = add(line, `${list}의 항목을 하나씩 순회`, edges, unresolved || undefined, {
+          label: "항목을 하나씩 처리", kind: "operation", sentence: `‘${list}’의 항목을 하나씩 처리합니다.`,
+        });
         hasLoopFlow ||= loop !== undefined || edges !== incoming;
         if (!loop) return [];
-        const body: LoopScope = { breaks: [], exits: [], hasAwait: false };
-        const loopFailures: Incoming[] | undefined = scope.failures && [];
+        const breaks: Incoming[] = [];
+        const returns: Incoming[] = [];
+        const failures: Incoming[] = [];
         const bodyEnds = advance(statement.statement, [{ from: loop.id, condition: "항목을 가져와 바인딩을 마친 뒤" }],
-          { ...scope, loop: body, failures: loopFailures });
-        preserveLoopExits(body, scope.loop);
+          { breaks, returns, failures });
         connect(bodyEnds.map(({ from, condition }) => ({
           from, condition: condition ? `${condition}, 다음 항목 확인` : "다음 항목 확인",
         })), loop.id);
-        if (loopFailures?.length) {
-          const close = add(line, `실패 후 반복 종료 처리 (${shortText(expression)})`, loopFailures);
-          if (close) {
-            close.note = "반복기에 종료 메서드가 있으면 호출합니다.";
-            scope.failures?.push({ from: close.id, condition: "반복 종료 처리 후 기존 오류 전달" });
-          }
+
+        function closeIterator(reason: string, exits: Incoming[]): FlowStep | undefined {
+          if (!exits.length) return;
+          const close = add(line, `${reason} 반복 종료 처리 (${shortText(expression)})`, exits, undefined, {
+            label: reason + " 반복 종료 처리",
+          });
+          if (close) close.note = "반복기에 종료 메서드가 있으면 호출합니다.";
+          return close;
         }
-        return [{ from: loop.id, condition: "더 가져올 항목이 없을 때" }, ...body.breaks];
+
+        function closeBeforeExit(reason: string, exits: Incoming[]): Incoming[] {
+          const close = closeIterator(reason, exits);
+          if (!close) return [];
+          scope.failures.push({ from: close.id, condition: "반복의 종료 처리에 실패할 때" });
+          return [{ from: close.id, condition: "반복의 종료 처리가 정상 완료된 뒤" }];
+        }
+
+        const continued = closeBeforeExit("중단 전", breaks);
+        resumeReturn(closeBeforeExit("반환 전", returns), scope);
+        const failed = closeIterator("실패 후", failures);
+        if (failed) scope.failures.push({ from: failed.id, condition: "반복 종료 처리 후 기존 오류 전달" });
+        return [{ from: loop.id, condition: "더 가져올 항목이 없을 때" }, ...continued];
       }
-      if (scope.loop && ts.isBreakStatement(statement) && !statement.label) {
-        const step = add(line, shortText(statement), incoming);
+      if (scope.breaks && ts.isBreakStatement(statement) && !statement.label) {
+        const step = add(line, shortText(statement), incoming, undefined, { label: "반복 중단" });
         if (step) {
-          scope.loop.breaks.push({ from: step.id, condition: "반복의 종료 처리가 정상 완료된 뒤" });
-          scope.loop.exits.push({ step, returning: false });
+          hasLoopExitFlow = true;
+          scope.breaks.push({ from: step.id });
         }
         return [];
       }
-      if (scope.failures && !scope.loop && ts.isTryStatement(statement) && !statement.catchClause && statement.finallyBlock &&
-          !containsRuntimeSyntax(statement.tryBlock, child => ts.isIterationStatement(child, false))) {
-        const cleanup = cleanupAwait(statement.finallyBlock);
-        if (cleanup) return advanceFinally(statement.tryBlock, cleanup, incoming, scope, scope.failures);
-      }
-      if (scope.failures && !scope.loop && ts.isTryStatement(statement) && !statement.finallyBlock &&
-          statement.catchClause && containsRuntimeSyntax(statement.tryBlock,
-            child => ts.isAwaitExpression(child) || ts.isThrowStatement(child))) {
-        const handler = statement.catchClause;
-        const binding = handler.variableDeclaration?.name;
-        if (!binding || ts.isIdentifier(binding)) {
-          const caught: Incoming[] = [];
-          const normal = advance(statement.tryBlock, incoming, { ...scope, failures: caught });
-          if (!caught.length) return normal;
-          const entry = add(lineOf(handler.getSourceFile(), handler), binding ? "catch (" + shortText(binding) + ")" : "catch", caught);
-          return entry ? normal.concat(advance(handler.block, [{ from: entry.id }], scope)) : normal;
+      if (!scope.breaks && ts.isTryStatement(statement)) {
+        const { tryBlock, catchClause, finallyBlock } = statement;
+        const binding = catchClause?.variableDeclaration?.name;
+        const hasAsyncFailure = catchClause && asyncFunction && containsRuntimeSyntax(tryBlock,
+          child => ts.isAwaitExpression(child) || ts.isThrowStatement(child));
+        const canCatch = catchClause && (!binding || ts.isIdentifier(binding)) &&
+          (hasAsyncFailure || containsLoopExit(tryBlock));
+        if (finallyBlock && asyncFunction) {
+          const cleanup = cleanupAwait(finallyBlock);
+          if (cleanup && (catchClause ? canCatch :
+            !containsRuntimeSyntax(tryBlock, child => ts.isIterationStatement(child, false)))) {
+            return advanceFinally(statement, cleanup, incoming, scope);
+          }
+        } else if (!finallyBlock && catchClause && canCatch) {
+          hasLoopExitFlow ||= !hasAsyncFailure;
+          return advanceCatch(tryBlock, catchClause, incoming, scope);
         }
       }
-      if (scope.failures && !scope.loop && ts.isThrowStatement(statement) &&
+      if (asyncFunction && !scope.breaks && ts.isThrowStatement(statement) &&
           !containsRuntimeSyntax(statement.expression, ts.isAwaitExpression)) {
-        const step = add(line, shortText(statement), incoming, unmodeledExpression(statement.expression));
+        const step = add(line, shortText(statement), incoming, unmodeledExpression(statement.expression), {
+          label: "예외를 던짐", kind: "error", sentence: "예외를 던지는 경로가 있습니다.",
+        });
         if (step) scope.failures.push({ from: step.id, condition: "예외를 던질 때" });
         return [];
       }
       if (ts.isReturnStatement(statement)) {
         const expression = statement.expression;
+        if (scope.breaks && (!expression || !containsRuntimeSyntax(expression, ts.isAwaitExpression))) hasLoopExitFlow = true;
         const edges = expression ? returnExpressionFlow(expression, incoming, scope) : incoming;
         if (edges.length) {
           const text = shortText(statement);
           const step = add(line, scope.returns ? "반환 준비 (" + text + ")" : text, edges,
-            expression && !ts.isAwaitExpression(withoutParentheses(expression)) ? unmodeledExpression(expression) : undefined);
-          if (step) {
-            scope.returns?.push({ from: step.id });
-            scope.loop?.exits.push({ step, returning: true });
-          }
+            expression && !ts.isAwaitExpression(withoutParentheses(expression)) ? unmodeledExpression(expression) : undefined,
+            scope.returns ? { label: "반환 준비" } : {
+              label: "결과 반환", kind: "exit", sentence: "결과를 반환하는 경로가 있습니다.",
+            });
+          if (step) scope.returns?.push({ from: step.id });
         }
         return [];
       }
@@ -596,7 +867,7 @@ export async function analyzeScriptImplementation(
         return step ? [{ from: step.id }] : [];
       }
       if (ts.isVariableStatement(statement)) {
-        if (scope.failures && (statement.declarationList.flags & ts.NodeFlags.Using)) {
+        if (asyncFunction && (statement.declarationList.flags & ts.NodeFlags.Using)) {
           add(line, shortText(statement), incoming, "이 구문의 자원 정리 흐름은 확인할 수 없습니다.");
           return [];
         }
@@ -604,7 +875,7 @@ export async function analyzeScriptImplementation(
         for (const binding of statement.declarationList.declarations) {
           if (!edges.length) break;
           const { initializer } = binding;
-          if (scope.failures && containsRuntimeSyntax(binding.name, ts.isAwaitExpression)) {
+          if (asyncFunction && containsRuntimeSyntax(binding.name, ts.isAwaitExpression)) {
             add(lineOf(binding.getSourceFile(), binding), shortText(binding), edges,
               "변수 바인딩에 포함된 대기 흐름은 확인할 수 없습니다.");
             return [];
@@ -630,16 +901,20 @@ export async function analyzeScriptImplementation(
       return incoming;
     }
 
-    const start = add(node.line, declaration.name.text, [], declaration.parameters.some(item => item.initializer)
+    const start = add(node.line, node.label, [], declaration.parameters.some(item => item.initializer)
       ? "매개변수 기본값의 실행 순서는 확인할 수 없습니다." : undefined);
     if (!start) return;
-    const failures = asyncFunction ? [] : undefined;
+    const failures: Incoming[] = [];
     const pending = sequence(declaration.body.statements, [{ from: start.id }], { failures });
-    if (pending.length) add(source.getLineAndCharacterOfPosition(declaration.body.end - 1).line + 1, "함수 끝", pending);
-    if (failures?.length) add(undefined, "함수가 반환한 Promise 거절", failures);
+    if (pending.length) add(source.getLineAndCharacterOfPosition(declaration.body.end - 1).line + 1, "함수 끝", pending, undefined,
+      { label: "함수 종료" });
+    if (failures.length) add(undefined, asyncFunction ? "함수가 반환한 Promise 거절" : "함수가 예외를 던져 종료", failures, undefined, {
+      label: asyncFunction ? "Promise 거절" : "오류로 중단", kind: "error", sentence: "오류로 종료하는 경로가 있습니다.",
+    });
     active.add(node.id);
-    const matches = sites.length ? await calls(node, sites.map(({ line }) => line)) : [];
-    for (const { line, step, awaited } of sites) {
+    const directLines = sites.map(({ line }) => line).filter(line => !memberLines.has(line));
+    const matches = directLines.length ? memberMatches.concat(await calls(node, directLines)) : memberMatches;
+    for (const { line, step, allowAsync } of sites) {
       const targets = matches.filter(match => match.line === line);
       if (targets.length !== 1) continue;
       const target = targets[0].target;
@@ -647,7 +922,7 @@ export async function analyzeScriptImplementation(
         step.unresolved = active.has(target.id) ? "이미 따라가는 함수로 돌아오는 호출입니다." : "분석 단계 한도에 도달했습니다.";
         continue;
       }
-      const implementation = await expand(target, awaited);
+      const implementation = await expand(target, allowAsync);
       if (implementation) {
         step.implementation = implementation;
         delete step.unresolved;
@@ -656,9 +931,16 @@ export async function analyzeScriptImplementation(
       }
     }
     active.delete(node.id);
-    if (asyncFunction || hasLoopFlow) {
+    diagram.summary ??= scriptSummary(overviewFacts);
+    if (asyncFunction || hasLoopFlow || hasLoopExitFlow || hasMethodFlow) {
       // 이전 계획의 참조가 새 분석 단계에 잘못 연결되는 것을 막습니다.
-      const prefix = hasLoopAwaitFlow ? "async-loop-await-v1:" : hasFinallyFlow ? "async-finally-v1:"
+      const prefix = hasParallelFlow ? "async-parallel-v1:"
+        : hasMethodFlow ? "method-flow-v1:"
+        : hasCatchFinallyFlow ? "async-catch-finally-v1:"
+        : hasLoopReturnAwaitFlow ? "async-loop-return-v1:"
+        : hasLoopExitFlow ? "loop-exit-v1:"
+        : hasLoopAwaitFlow ? "async-loop-await-v1:"
+        : hasFinallyFlow ? "async-finally-v1:"
         : asyncFunction ? "async-v1:" : "for-of-v1:";
       for (const step of diagram.steps) step.id = prefix + step.id;
       for (const link of diagram.links) {

@@ -193,14 +193,17 @@ export async function writeGraph(
   }
   await assertCopyBasis(path);
 
-  async function updateFiles<T extends { path: string; digest: string }>(table: "SwiftFile" | "HttpFile", files: T[], previous?: T[]) {
-    const oldFiles = new Map(previous?.map((file) => [file.path, file.digest]));
+  async function updateFiles<T extends { path: string; digest: string; standardPromiseAll?: number[] }>(
+    table: "SwiftFile" | "HttpFile", files: T[], previous?: T[],
+  ) {
+    const oldFiles = new Map(previous?.map(file => [file.path, file]));
     const newFiles = new Set(files.map((file) => file.path));
     for (const path of oldFiles.keys()) {
       if (!newFiles.has(path)) await execute(`MATCH (n:${table} {path: $path}) DELETE n`, { path });
     }
     for (const file of files) {
-      if (oldFiles.get(file.path) === file.digest) continue;
+      const old = oldFiles.get(file.path);
+      if (old?.digest === file.digest && JSON.stringify(old.standardPromiseAll) === JSON.stringify(file.standardPromiseAll)) continue;
       await execute(`MERGE (f:${table} {path: $path}) SET f.facts = $facts`, { path: file.path, facts: JSON.stringify(file) });
     }
   }
@@ -235,6 +238,7 @@ export async function readPublishedImplementation(path: string, target: string |
     previousRulePaths: string[];
     digest: (path: string) => Promise<string | undefined>;
     calls: (node: CodeNode, lines: number[]) => Promise<{ line: number; target: CodeNode }[]>;
+    standardPromiseAll: (path: string) => Promise<readonly number[]>;
   }) => Promise<FlowDiagram | "missing" | null>,
 ): Promise<{ implementation: FlowDiagram | "missing" | null; node?: string }> {
   const db = new Database(path, undefined, undefined, true);
@@ -267,6 +271,15 @@ export async function readPublishedImplementation(path: string, target: string |
     const isStartingScriptLanguage = isTypeScriptSource(node.path) ? isTypeScriptSource : isJavaScriptSource;
     const httpLookup = isScriptSource(node.path)
       ? await connection.prepare("MATCH (f:HttpFile {path: $path}) RETURN f.facts AS facts") : undefined;
+    const scriptFiles = new Map<string, HttpFileFacts | undefined>();
+    async function scriptFacts(path: string): Promise<HttpFileFacts | undefined> {
+      if (!httpLookup || !isStartingScriptLanguage(path)) return;
+      if (!scriptFiles.has(path)) {
+        const [file] = await consume(await connection.execute(httpLookup, { path }), result => result.getAll());
+        scriptFiles.set(path, file && JSON.parse(String(file.facts)) as HttpFileFacts);
+      }
+      return scriptFiles.get(path);
+    }
     const relations = await connection.prepare(
       "MATCH (a:Code {id: $id})-[r:Relation]->(b:Code) WHERE r.kind = 'calls' AND r.line IN $lines " +
       "RETURN r.line AS at, b.id AS id, b.kind AS kind, b.label AS label, b.path AS path, b.line AS line",
@@ -276,9 +289,10 @@ export async function readPublishedImplementation(path: string, target: string |
       previousRulePaths: await analysisRulePaths(connection),
       async digest(path) {
         if (!httpLookup) return (await fileFacts(path))?.digest;
-        if (!isStartingScriptLanguage(path)) return;
-        const [file] = await consume(await connection.execute(httpLookup, { path }), result => result.getAll());
-        return file && (JSON.parse(String(file.facts)) as HttpFileFacts).digest;
+        return (await scriptFacts(path))?.digest;
+      },
+      async standardPromiseAll(path) {
+        return (await scriptFacts(path))?.standardPromiseAll ?? [];
       },
       async calls(node, lines) {
         const rows = await consume(await connection.execute(relations, { id: node.id, lines }), result => result.getAll());

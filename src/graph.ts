@@ -90,6 +90,7 @@ export interface FlowDiagram {
   path?: string;
   sourceNode?: string;
   summary?: string;
+  partial?: boolean;
   steps: { id: string; label: string; line?: number; note?: string; unresolved?: string; overviewLabel?: string; implementation?: FlowDiagram }[];
   links: { id: string; from: string; to: string; condition?: string }[];
 }

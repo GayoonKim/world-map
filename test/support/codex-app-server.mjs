@@ -346,6 +346,7 @@ async function handle(line, client) {
         return;
       }
       const projectFlowQuestion = text === "사진 업로드 흐름을 그래프로 보여 줘." || text === "사진 업로드는 어떻게 동작해?";
+      const dispatchFlow = /^배송 검증을 (Swift|TypeScript|JavaScript) 핵심 흐름으로 보여 줘\.$/.exec(text);
       if (thread.cwd === project && text === "다음 승인 요청을 확인해 줘.") {
         const requestId = 101;
         assert.ok(!approvals.has(requestId));
@@ -361,6 +362,18 @@ async function handle(line, client) {
         } };
         approvals.set(requestId, { thread, turn, writePlan: false, request });
         send(request);
+      } else if (thread.cwd === project && dispatchFlow) {
+        assert.ok(thread.projectFlowLocation);
+        const registry = JSON.parse(await readFile(join(project, ".worldmap", "repository.json"), "utf8"));
+        const { id, path } = registry.repositories?.[0] ?? registry;
+        const extension = { Swift: "swift", TypeScript: "ts", JavaScript: "js" }[dispatchFlow[1]];
+        const file = "Dispatch." + extension;
+        assert.match(await readFile(join(path, file), "utf8"), /static (func |async )submit/);
+        const declaration = extension === "swift" ? "Dispatch.submit(_:)" : "Dispatch.submit";
+        const temporary = thread.projectFlowLocation + ".tmp";
+        await writeFile(temporary, JSON.stringify({ request: randomUUID(), repository: id, file, declaration }));
+        await rename(temporary, thread.projectFlowLocation);
+        await complete(thread, turn, "배송 검증의 핵심 흐름을 요청했습니다.");
       } else if (thread.cwd === project && !projectFlowQuestion) {
         const itemId = `${turn.id}-files`;
         notify("item/agentMessage/delta", { ...turnParams, itemId: `${turn.id}-answer`, delta: "계획 파일 작성에 승인이 필요합니다." });
