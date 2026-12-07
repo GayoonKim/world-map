@@ -458,6 +458,25 @@ searchForm.addEventListener("submit", event => {
 });
 
 function showGroup(names: Map<string, string>): void {
+  const firebase = view.firebaseCandidates ?? [];
+  get("firebase-group").hidden = !firebase.length;
+  get("firebase-connections").replaceChildren(...firebase.map(({ from, to, request, target, ambiguous }) => {
+    const item = document.createElement("li");
+    const caller = document.createElement("strong");
+    caller.textContent = `${names.get(from)} / ${request.file}:${request.line}`;
+    const name = document.createElement("span");
+    name.textContent = `→ ${request.name} →`;
+    const callee = document.createElement("strong");
+    callee.textContent = `${names.get(to)} / ${target.file}:${target.line}`;
+    item.append(caller, name, callee);
+    if (ambiguous) {
+      const note = document.createElement("small");
+      note.textContent = "복수 후보";
+      item.append(note);
+    }
+    return item;
+  }));
+
   const multiple = view.repositories.length > 1;
   get("http-group").hidden = !multiple;
   if (!multiple) return;

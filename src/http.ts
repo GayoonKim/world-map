@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { extname } from "node:path";
 import ts from "typescript";
 import type { HttpFact } from "./graph.js";
 import { isScriptSource, readSource } from "./sources.js";
@@ -39,7 +40,7 @@ function requestMethod(node: ts.Expression | undefined): string | undefined {
 }
 
 export function extractHttpFacts(path: string, text: string): { facts: HttpFact[]; syntaxIssue: boolean } {
-  const filename = path.endsWith(".ts") ? "/source.ts" : "/source.js";
+  const filename = "/source" + extname(path);
   const options: ts.CompilerOptions = { noLib: true, noResolve: true, allowJs: true, target: ts.ScriptTarget.Latest };
   const source = ts.createSourceFile(filename, text, ts.ScriptTarget.Latest, true);
   const program = ts.createProgram([filename], options, {

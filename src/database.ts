@@ -131,7 +131,7 @@ export async function writeGraph(
       for (const statement of [
         "CREATE NODE TABLE Code(id STRING, kind STRING, label STRING, path STRING, line INT64, PRIMARY KEY(id))",
         "CREATE REL TABLE Relation(FROM Code TO Code, kind STRING, path STRING, line INT64)",
-        "CREATE NODE TABLE Analysis(id STRING, unresolvedCalls INT64, syntaxIssues INT64, rulePaths STRING, http STRING, PRIMARY KEY(id))",
+        "CREATE NODE TABLE Analysis(id STRING, unresolvedCalls INT64, syntaxIssues INT64, rulePaths STRING, http STRING, firebaseCallables STRING, PRIMARY KEY(id))",
         "CREATE NODE TABLE SwiftFile(path STRING, facts STRING, PRIMARY KEY(path))",
         "CREATE NODE TABLE HttpFile(path STRING, facts STRING, PRIMARY KEY(path))",
         "CREATE NODE TABLE SearchTerm(token STRING, postings STRING, PRIMARY KEY(token))",
@@ -183,8 +183,9 @@ export async function writeGraph(
       if (!newIndex.has(token)) await execute("MATCH (t:SearchTerm {token: $token}) DELETE t", { token });
     }
     await execute(
-      "MERGE (a:Analysis {id: 'initial'}) SET a.unresolvedCalls = $unresolved, a.syntaxIssues = $syntax, a.rulePaths = $rulePaths, a.http = $http",
-      { unresolved: graph.unresolvedCalls, syntax: graph.syntaxIssues, rulePaths: JSON.stringify(snapshot.rulePaths), http: JSON.stringify(graph.http ?? []) },
+      "MERGE (a:Analysis {id: 'initial'}) SET a.unresolvedCalls = $unresolved, a.syntaxIssues = $syntax, a.rulePaths = $rulePaths, a.http = $http, a.firebaseCallables = $firebaseCallables",
+      { unresolved: graph.unresolvedCalls, syntax: graph.syntaxIssues, rulePaths: JSON.stringify(snapshot.rulePaths), http: JSON.stringify(graph.http ?? []),
+        firebaseCallables: JSON.stringify(graph.firebaseCallables ?? []) },
     );
     await query("COMMIT");
     await query("CHECKPOINT");
@@ -343,9 +344,10 @@ export async function readGraph(path: string): Promise<Graph> {
       "MATCH (a:Code)-[r:Relation]->(b:Code) RETURN a.id AS sourceId, b.id AS targetId, r.kind AS kind, r.path AS path, r.line AS line ORDER BY r.path, r.line, a.id, b.id",
     );
     const info = await queryRows(dbConnection,
-      "MATCH (a:Analysis {id: 'initial'}) RETURN a.unresolvedCalls AS unresolvedCalls, a.syntaxIssues AS syntaxIssues, a.http AS http",
+      "MATCH (a:Analysis {id: 'initial'}) RETURN a.unresolvedCalls AS unresolvedCalls, a.syntaxIssues AS syntaxIssues, a.http AS http, a.firebaseCallables AS firebaseCallables",
     );
     if (info.length !== 1) throw new Error("그래프 DB의 분석 기록을 확인할 수 없습니다.");
+    const firebaseCallables = JSON.parse(String(info[0].firebaseCallables));
     return {
       nodes: nodes.map(({ id, kind, label, path, line }) => ({ id, kind, label, path, line: Number(line) }) as CodeNode),
       relations: relations.map(({ sourceId, targetId, kind, path, line }) =>
@@ -353,6 +355,7 @@ export async function readGraph(path: string): Promise<Graph> {
       unresolvedCalls: Number(info[0].unresolvedCalls),
       syntaxIssues: Number(info[0].syntaxIssues),
       http: JSON.parse(String(info[0].http)),
+      ...(firebaseCallables.length ? { firebaseCallables } : {}),
     };
   } finally {
     await db.close();

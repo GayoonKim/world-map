@@ -20,6 +20,7 @@ export interface Graph {
   unresolvedCalls: number;
   syntaxIssues: number;
   http?: HttpFact[];
+  firebaseCallables?: FirebaseCallableFact[];
 }
 
 export interface HttpFact {
@@ -38,9 +39,25 @@ export interface HttpConnection {
   ambiguous: boolean;
 }
 
+export interface FirebaseCallableFact {
+  kind: "request" | "export";
+  name: string;
+  file: string;
+  line: number;
+}
+
+export interface FirebaseCallableMatch {
+  from: string;
+  to: string;
+  request: FirebaseCallableFact;
+  target: FirebaseCallableFact;
+  ambiguous: boolean;
+}
+
 export interface GroupView {
   repositories: { repository: RepositoryState; graph: Graph | null; publication?: string }[];
   connections: HttpConnection[];
+  firebaseCandidates?: FirebaseCallableMatch[];
 }
 
 export interface RepositorySearch {
