@@ -1,7 +1,7 @@
-import type { CodeNode, GroupView, ProjectFlowView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
+import type { CodeNode, GroupView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
 import { showChat } from "./chat-browser.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
-import { showTaskPreviews, type TaskSourceTarget } from "./task-browser.js";
+import { showTaskPreviews } from "./task-browser.js";
 import { showWorldMap } from "./world-map-browser.js";
 
 const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -137,8 +137,6 @@ let refreshNumber = 0;
 let view: GroupView = { repositories: [], connections: [] };
 let renderedFiles = "";
 
-const flowStatus = get("project-flow-status");
-const flowSpinner = get("project-flow-spinner");
 const clearMap = get<HTMLButtonElement>("clear-map-focus");
 const searchForm = get<HTMLFormElement>("map-search");
 const searchInput = get<HTMLInputElement>("map-search-query");
@@ -151,37 +149,20 @@ const sourceBody = get("node-source-body");
 const sourceSpinner = get("node-source-spinner");
 const sourceMessage = get("node-source-message");
 const closeSourceButton = get<HTMLButtonElement>("close-node-source");
-const chatEnabled = get("workspace").dataset.chatEnabled === "true";
-let flowNumber = 0;
-let chatFlowNumber = 0;
-let mapInteraction = 0;
-let lastFlowRequest: string | undefined;
-let activeFlow: ProjectFlowView | undefined;
-let retryFlow = false;
 let searchRepository: string | undefined;
 let searchQuery = "";
 let searchPublication: string | undefined;
 let searchNumber = 0;
 let sourceNumber = 0;
-type SourceSelection = ({ kind: "map"; repository: string; node: string; trigger?: HTMLButtonElement } |
-  ({ kind: "task" } & TaskSourceTarget)) &
-  { requestedPublication?: string };
+type SourceSelection = { repository: string; node: string; trigger?: HTMLButtonElement; requestedPublication?: string };
 let sourceSelection: SourceSelection | undefined;
 const worldMap = showWorldMap((selection, manual) => {
-  const { flowFocus, hasMapFocus } = get("world-map").dataset;
-  clearMap.hidden = !selection && hasMapFocus !== "true";
-  clearMap.textContent = hasMapFocus === "true" ? "전체 지도 보기" : "선택 해제";
-  if (manual && selection) {
-    if (flowFocus === "true") {
-      invalidateMapRequest();
-      refreshVisibleFlow();
-    } else cancelMapFlow();
-    openNodeSource(selection.repository, selection.node);
-  } else {
-    if (activeFlow && flowFocus !== "true") cancelMapFlow();
-    if (sourceSelection?.kind === "map" && (!selection || sourceSelection.repository !== selection.repository ||
-        sourceSelection.node !== selection.node.id)) closeNodeSource(false);
-  }
+  const focused = get("world-map").dataset.hasMapFocus === "true";
+  clearMap.hidden = !selection && !focused;
+  clearMap.textContent = focused ? "전체 지도 보기" : "선택 해제";
+  if (manual && selection) openNodeSource(selection.repository, selection.node);
+  else if (sourceSelection && (!selection || sourceSelection.repository !== selection.repository ||
+      sourceSelection.node !== selection.node.id)) closeNodeSource(false);
 });
 
 async function graphFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -236,24 +217,17 @@ function closeNodeSource(restoreFocus: boolean): void {
   sourceMessage.textContent = "";
   clearNodeSourceText();
   if (restoreFocus) {
-    if (previous.kind !== "map") previous.focus();
-    else if (previous.trigger?.isConnected) previous.trigger.focus({ preventScroll: true });
+    if (previous.trigger?.isConnected) previous.trigger.focus({ preventScroll: true });
     else worldMap.focusNode(previous.repository, previous.node);
   }
 }
 
 function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement): void {
-  showNodeSource({ kind: "map", repository, node: node.id, trigger }, node.label, node.path, node.line, get("map-viewport"));
-}
-
-function openTaskSource(target: TaskSourceTarget): void {
-  showNodeSource({ kind: "task", ...target }, target.label, target.path, target.line, get("task-current-panel"));
-}
-
-function showNodeSource(target: SourceSelection, label: string, path: string, line: number, viewport: HTMLElement): void {
+  const target: SourceSelection = { repository, node: node.id, trigger };
+  const { label, path, line } = node;
   sourceNumber++;
   sourceSelection = target;
-  sourceWindow.attach(viewport);
+  sourceWindow.attach(get("map-viewport"));
   nodeSource.hidden = false;
   sourceWindow.fit();
   const title = get("node-source-name");
@@ -271,9 +245,9 @@ function showNodeSource(target: SourceSelection, label: string, path: string, li
 async function refreshNodeSource(): Promise<void> {
   const target = sourceSelection;
   if (!target) return;
-  const entry = target.kind === "map" ? view.repositories.find(({ repository }) => repository.id === target.repository) : undefined;
-  const publication = target.kind === "task" ? target.publication : entry?.publication;
-  const path = target.kind === "task" ? target.path : entry?.graph?.nodes.find(node => node.id === target.node)?.path;
+  const entry = view.repositories.find(({ repository }) => repository.id === target.repository);
+  const publication = entry?.publication;
+  const path = entry?.graph?.nodes.find(node => node.id === target.node)?.path;
   if (!path || !publication) { closeNodeSource(false); return; }
   if (target.requestedPublication === publication) return;
   target.requestedPublication = publication;
@@ -290,21 +264,13 @@ async function refreshNodeSource(): Promise<void> {
     const lines = source.text.match(/\n/g)?.length ?? 0;
     const count = lines + Number(!source.text.endsWith("\n"));
     const last = source.line + Math.max(0, count - 1);
-    const position = target.kind === "task" ? String(target.line) : last === source.line ? String(source.line) : `${source.line}~${last}`;
+    const position = last === source.line ? String(source.line) : `${source.line}~${last}`;
     const location = get("node-source-location");
     location.title = location.textContent = `${repositoryNames().get(target.repository) ?? target.repository} / ${source.path}:${position}`;
     get("node-source-lines").textContent = Array.from({ length: count }, (_, index) => source.line + index).join("\n");
-    const highlightedLine = target.kind === "map" ? undefined : target.line - source.line;
-    if (highlightedLine !== undefined && (highlightedLine < 0 || highlightedLine >= count)) {
-      throw new Error("단계가 가리키는 코드 줄을 확인할 수 없습니다. 노드를 다시 선택해 주세요.");
-    }
-    const mark = renderSourceCode(get("node-source-code"), source.path, source.text, highlightedLine);
+    renderSourceCode(get("node-source-code"), source.path, source.text);
     sourceBody.hidden = !source.text;
     sourceBody.scrollTo({ top: 0, left: 0, behavior: "instant" });
-    if (mark) {
-      const offset = mark.getBoundingClientRect().top - sourceBody.getBoundingClientRect().top;
-      if (offset > sourceBody.clientHeight - mark.offsetHeight) sourceBody.scrollTop = offset - sourceBody.clientHeight / 2;
-    }
     if (!source.text) sourceMessage.textContent = "빈 파일입니다.";
   } catch (error) {
     if (number !== sourceNumber) return;
@@ -318,63 +284,19 @@ async function refreshNodeSource(): Promise<void> {
 closeSourceButton.addEventListener("click", () => closeNodeSource(true));
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && sourceSelection &&
-      !get(sourceSelection.kind === "map" ? "base-map" : "task-current-panel").hidden) {
+      !get("base-map").hidden) {
     event.preventDefault();
     closeNodeSource(true);
   }
 });
 
-function invalidateMapRequest(): void {
-  retryFlow = false;
-  flowNumber++;
-  mapInteraction++;
-  flowStatus.textContent = "";
-  flowSpinner.hidden = true;
-}
-
-function cancelMapFlow(): void {
-  activeFlow = undefined;
-  invalidateMapRequest();
-}
-
-function abandonPendingSearchFlow(): void {
-  if (flowSpinner.hidden) return;
-  invalidateMapRequest();
-  refreshVisibleFlow();
-}
-
 function revealMapNode(repository: string, node: string): boolean {
-  cancelMapFlow();
   if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
   return worldMap.reveal(repository, node);
 }
 
-async function openSearchFlow(repository: string, node: string, publication: string, reveal: boolean): Promise<void> {
-  if (reveal) invalidateMapRequest();
-  const number = ++flowNumber;
-  const params = new URLSearchParams({ repository, node, publication });
-  flowSpinner.hidden = !reveal;
-  try {
-    const result = await request<ProjectFlowView>(`/api/project-flow?${params}`);
-    if (number !== flowNumber) return;
-    if (result.error || result.pending || !worldMap.showFlow(result, reveal)) {
-      throw new Error(result.error ?? "최신 검색 결과에서 함수 흐름을 다시 확인해 주세요.");
-    }
-    activeFlow = result;
-    flowStatus.textContent = "";
-  } catch (error) {
-    if (number !== flowNumber) return;
-    if (reveal && !worldMap.reveal(repository, node)) worldMap.clear();
-    const message = (error as Error).message || "함수 흐름을 확인할 수 없습니다. 검색 결과를 다시 선택해 주세요.";
-    flowStatus.textContent = reveal ? message : `이전 공개본의 핵심 흐름을 표시합니다. ${message}`;
-  } finally {
-    if (number === flowNumber) flowSpinner.hidden = true;
-  }
-}
-
 function setSearchRepository(repository?: string): void {
   if (searchRepository === repository) return;
-  abandonPendingSearchFlow();
   searchRepository = repository;
   searchQuery = "";
   searchPublication = undefined;
@@ -420,12 +342,7 @@ async function searchMap(repository: string, query: string): Promise<void> {
       button.append(location);
       button.addEventListener("click", () => {
         if (number !== searchNumber || !result.publication || result.publication !== repositoryPublication(repository)) return;
-        if (node.kind === "function" && node.path.endsWith(".swift")) {
-          void openSearchFlow(repository, node.id, result.publication, true);
-        } else {
-          const revealed = revealMapNode(repository, node.id);
-          if (revealed && node.kind === "function") openNodeSource(repository, node);
-        }
+        if (revealMapNode(repository, node.id)) openNodeSource(repository, node, button);
       });
       row.append(button);
       return row;
@@ -447,7 +364,6 @@ searchForm.addEventListener("submit", event => {
   event.preventDefault();
   const query = searchInput.value.trim();
   if (!searchRepository || !query) return;
-  abandonPendingSearchFlow();
   if (query !== searchQuery) searchResults.hidden = true;
   void searchMap(searchRepository, query);
 });
@@ -571,69 +487,9 @@ function drawExplorers(names: Map<string, string>): void {
     .find(folder => folder.dataset.path === focused)?.querySelector("summary")?.focus({ preventScroll: true });
 }
 
-async function refreshProjectFlow(openNew: boolean): Promise<void> {
-  if (!graphConnected || !chatEnabled) return;
-  openNew ||= retryFlow;
-  const number = ++chatFlowNumber;
-  const interaction = mapInteraction;
-  try {
-    const response = await graphFetch("/api/project-flow");
-    if (number !== chatFlowNumber) return;
-    if (response.status === 409) { if (interaction === mapInteraction) retryFlow ||= openNew; return; }
-    if (!response.ok) throw new Error();
-    const result = await response.json() as ProjectFlowView;
-    if (number !== chatFlowNumber) return;
-    if (interaction !== mapInteraction) {
-      if (result.request) lastFlowRequest = result.request;
-      return;
-    }
-    if (!result.request) { retryFlow = false; return; }
-    const known = lastFlowRequest === result.request;
-    if ((!openNew || known) && activeFlow?.request !== result.request) {
-      lastFlowRequest = result.request;
-      retryFlow = false;
-      return;
-    }
-    if (result.pending) { retryFlow = true; return; }
-    flowNumber++;
-    flowSpinner.hidden = true;
-    if (result.error) {
-      lastFlowRequest = result.request;
-      retryFlow = false;
-      const same = activeFlow?.request === result.request;
-      if (activeFlow && !same) { activeFlow = undefined; worldMap.clear(); }
-      flowStatus.textContent = same ? `이전 공개본의 핵심 흐름을 표시합니다. ${result.error}` : result.error;
-      return;
-    }
-    if (!worldMap.showFlow(result, !known)) {
-      retryFlow ||= openNew;
-      void refresh();
-      return;
-    }
-    lastFlowRequest = result.request;
-    activeFlow = result;
-    retryFlow = false;
-    flowStatus.textContent = "";
-  } catch {
-    if (number === chatFlowNumber && interaction === mapInteraction && (openNew || activeFlow?.request)) {
-      flowStatus.textContent = "그래프 요청 결과를 확인할 수 없습니다. 다시 요청해 주세요.";
-    }
-  }
-}
-
 function currentRepository(): GroupView["repositories"][number] | undefined {
   return view.repositories.find(({ repository }) => repository.status === "failed" || repository.watch || repository.remoteError) ??
     view.repositories.find(({ graph }) => graph) ?? view.repositories[0];
-}
-
-function refreshVisibleFlow(): void {
-  const revision = repositoryPublication(activeFlow?.repository);
-  const flowChanged = activeFlow && revision !== activeFlow.publication;
-  if (flowChanged) flowStatus.textContent = "이전 공개본의 핵심 흐름을 표시합니다.";
-  if (retryFlow || (flowChanged && activeFlow?.request && flowSpinner.hidden)) void refreshProjectFlow(retryFlow);
-  else if (flowChanged && flowSpinner.hidden && revision && activeFlow?.repository && activeFlow.node) {
-    void openSearchFlow(activeFlow.repository, activeFlow.node, revision, false);
-  }
 }
 
 function showView(): void {
@@ -646,7 +502,6 @@ function showView(): void {
   if (searchRepository && searchQuery && searchPublication !== repositoryPublication(searchRepository)) {
     void searchMap(searchRepository, searchQuery);
   }
-  refreshVisibleFlow();
   void refreshNodeSource();
   updateTaskRepositories(names);
   showAnalysis(selected?.repository ?? null, Boolean(selected?.graph));
@@ -677,7 +532,6 @@ async function refresh(): Promise<void> {
 }
 
 clearMap.addEventListener("click", () => {
-  cancelMapFlow();
   worldMap.clear();
 });
 
@@ -695,13 +549,13 @@ retry.addEventListener("click", async () => {
   }
 });
 
-function connectGraph(events: EventTarget, flowView: string): void {
+function connectGraph(events: EventTarget): void {
   let source: EventSource | undefined;
   let timer: number | undefined;
   let previousRun: string | undefined;
 
   function connect(): void {
-    const stream = new EventSource(`/api/events?flowView=${flowView}`);
+    const stream = new EventSource("/api/events");
     source = stream;
     let verified = false;
     function disconnect(): void {
@@ -725,7 +579,7 @@ function connectGraph(events: EventTarget, flowView: string): void {
       previousRun = run;
       events.dispatchEvent(new CustomEvent("open", { detail: { restarted, reconnected } }));
     });
-    for (const name of ["repository", "tasks", "task-preparation", "current-flow", "project-flow", "chat", "remote-completion"]) {
+    for (const name of ["repository", "tasks", "task-preparation", "chat", "remote-completion"]) {
       stream.addEventListener(name, (event: MessageEvent<string>) => {
         if (source === stream && verified) events.dispatchEvent(new MessageEvent(name, { data: event.data }));
       });
@@ -741,26 +595,21 @@ function connectGraph(events: EventTarget, flowView: string): void {
 }
 
 const events = new EventTarget();
-const flowView = crypto.randomUUID();
 showPanels();
 showSidebarTabs();
-const updateTaskRepositories = showTaskPreviews(events, showChat(events, graphFetch), graphFetch, flowView, {
-  open: openTaskSource, close: () => { if (sourceSelection?.kind === "task") closeNodeSource(false); },
-});
-events.addEventListener("open", event => {
+const updateTaskRepositories = showTaskPreviews(events, showChat(events, graphFetch), graphFetch);
+events.addEventListener("task-selected", () => closeNodeSource(false));
+events.addEventListener("open", () => {
   graphConnected = true;
-  const { reconnected } = (event as CustomEvent<{ reconnected: boolean }>).detail;
-  void refresh().then(() => refreshProjectFlow(reconnected));
+  void refresh();
 });
-events.addEventListener("project-flow", () => { retryFlow = true; void refreshProjectFlow(true); });
 events.addEventListener("error", () => {
   graphConnected = false;
   refreshNumber++;
-  chatFlowNumber++;
   retry.hidden = true;
   get("flight").hidden = true;
   graphSection.setAttribute("aria-busy", "false");
   connectionNotice.hidden = false;
 });
 events.addEventListener("repository", () => void refresh());
-connectGraph(events, flowView);
+connectGraph(events);

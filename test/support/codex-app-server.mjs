@@ -5,7 +5,6 @@ import { dirname, join, relative } from "node:path";
 import { createInterface } from "node:readline";
 import { setTimeout as wait } from "node:timers/promises";
 import { WebSocketServer } from "ws";
-import { taskFlowRequestPath } from "../../dist/current-flow.js";
 
 const [app, option, listen] = process.argv.slice(2);
 assert.equal(app, "app-server");
@@ -34,11 +33,11 @@ async function record(value) {
 
 async function savePlan() {
   const instructions = await readFile(join(project, "AGENTS.md"), "utf8");
-  const reference = instructions.match(/\(\.\/([a-z-]+\.md)#첫-미리보기의-버전-1-파일-입력\)/);
+  const reference = instructions.match(/\(\.\/([a-z-]+\.md)#설명형-계획-파일-입력\)/);
   assert.ok(reference);
   const guide = await readFile(join(project, reference[1]), "utf8");
-  assert.match(guide, /첫 미리보기의 버전 1 파일 입력/);
-  for (const field of ["worldmap-task.json", "schemaVersion", "workspaces", "changes", "changesExistingBehavior"]) {
+  assert.match(guide, /설명형 계획 파일 입력/);
+  for (const field of ["worldmap-task.json", "schemaVersion", "workspaces", "changes", "review"]) {
     assert.ok(guide.includes(field));
   }
   const tasks = JSON.parse(await readFile(join(project, ".worldmap", "tasks-folder.json"), "utf8")).path;
@@ -47,19 +46,12 @@ async function savePlan() {
   await mkdir(folder, { recursive: true });
   const phase = {
     id: "check", summary: "파일을 올리기 전에 크기를 확인합니다.",
-    steps: [{ id: "size", label: "크기 검사" }, { id: "error", label: "오류 안내" }],
-    links: [
-      { id: "check", from: "select", to: "size" },
-      { id: "ok", from: "size", to: "upload", condition: "기준 이내" },
-      { id: "large", from: "size", to: "error", condition: "기준 초과" },
-    ],
-    changes: [{ id: "photo-size", reason: "업로드 실패를 미리 안내합니다.", effects: [
-      ...["size", "error"].map((id) => ({ operation: "add", entity: "step", id })),
-      ...["check", "ok", "large"].map((id) => ({ operation: "add", entity: "link", id })),
-    ] }],
+    changes: [{ id: "photo-size", reason: "업로드 실패를 미리 안내합니다." }],
   };
-  const task = { schemaVersion: 1, id: "photo", title: "사진 크기 검사", changesExistingBehavior: true, workspaces: [],
-    initial: { entry: "select", steps: [{ id: "select", label: "사진 선택" }, { id: "upload", label: "업로드" }] },
+  const task = { schemaVersion: 2, id: "photo", title: "사진 크기 검사", workspaces: [],
+    review: { change: phase.summary,
+      approach: { technology: "Swift", method: "용량을 확인합니다.", reason: "업로드 전에 오류를 안내합니다." },
+      examples: ["크기가 작은 사진은 업로드합니다."], acceptance: ["한도 초과 사진은 업로드하지 않습니다."] },
     phases: [{ id: "check", title: "검사 추가", file: "worldmap-plan-check.json" }],
   };
   await writeFile(join(folder, "worldmap-plan-check.json"), JSON.stringify(phase));
@@ -212,35 +204,14 @@ async function handle(line, client) {
       assert.match(text, /파일 경로와 함수명은 사용자가 코드 위치를 요청했거나/);
       const taskPlan = thread.cwd === project ? undefined
         : JSON.parse(await readFile(join(thread.cwd, "worldmap-task.json"), "utf8"));
-      thread.hasReviewInstructions = !taskPlan || taskPlan.schemaVersion === 2;
-      if (thread.hasReviewInstructions) {
-        assert.match(text, /설명형 공통 계획은 schemaVersion 2/);
-        assert.match(text, /path에는 app처럼 작업 폴더 안에서 해당 저장소의 전용 worktree를 만들 하위 폴더 이름/);
-        assert.match(text, /review.examples와 review.acceptance/);
-        assert.match(text, /공통 JSON을 한 번에 교체/);
-        if (taskPlan) assert.ok(text.includes(join(thread.cwd, "worldmap-task.json")));
-      } else {
-        assert.match(text, /detailFlow가 가리키는 detailFlows 항목에 id, entry, steps, links/);
-        assert.match(text, /공통 계획의 detailFlows는 initial 안에, 세부 계획의 detailFlows는 파일 최상위/);
-        assert.match(text, /execution의 mode에 serial 또는 parallel/);
-      }
-      assert.match(text, /implementation 배열에 실제 수정할 저장소의 작업 공간만 \{workspace, baseCommit\}/);
-      const includesFlow = text.includes("task, workspace, file, declaration");
-      thread.flowLocation = undefined;
-      if (includesFlow) {
-        assert.notEqual(thread.cwd, project);
-        assert.match(text, /workspaces.*시작 함수/);
-        thread.flowLocation = taskFlowRequestPath(project, taskPlan.id);
-        assert.ok(text.includes(JSON.stringify(thread.flowLocation)));
-        thread.explicitFlowRequest = text.includes("그래프 표시를 명시적으로 요청한 경우에만");
-      } else if (thread.cwd !== project) assert.match(text, /기존 코드의 실제 그래프가 필요하면 전체 지도/);
-      const includesProjectFlow = text.includes("request, repository, file, declaration");
-      if (includesProjectFlow) {
-        assert.equal(thread.cwd, project);
-        assert.match(text, /그래프 표시를 명시적으로 요청한 경우에만/);
-        thread.projectFlowLocation = join(project, ".worldmap", "project-flow-location.json");
-        assert.ok(text.includes(JSON.stringify(thread.projectFlowLocation)));
-      }
+      thread.hasReviewInstructions = true;
+      assert.match(text, /설명형 공통 계획은 schemaVersion 2/);
+      assert.match(text, /path에는 app처럼 작업 폴더 안에서 해당 저장소의 전용 worktree를 만들 하위 폴더 이름/);
+      assert.match(text, /review.examples와 review.acceptance/);
+      assert.match(text, /공통 JSON을 한 번에 교체/);
+      assert.match(text, /implementation 배열에 실제 수정할 저장소의 작업 공간만/);
+      assert.doesNotMatch(text, /currentFlowTarget|project-flow-location/);
+      if (taskPlan) assert.ok(text.includes(join(thread.cwd, "worldmap-task.json")));
       thread.canReportCompletion = text.includes("[[worldmap-task-completed]]");
       thread.canTrackRemote = text.includes("[[worldmap-remote-finish-ready]]");
       const preparation = /GET (\/api\/task-preparation\?\S+)를 조회합니다[^\n]*계획 버전 ([a-f0-9]{64})을 대조/.exec(text);
@@ -250,7 +221,7 @@ async function handle(line, client) {
         assert.match(text, / phases에 나열된 모든 세부 계획/);
         assert.match(text, /하나라도 병합되지 않았다면 계획과 작업 공간을 보존/);
       }
-      await record({ method, threadId: thread.id, includesFlow, includesProjectFlow });
+      await record({ method, threadId: thread.id });
       respond({});
     } else if (method === "turn/start") {
       const keys = Object.keys(params).sort();
@@ -450,8 +421,6 @@ async function handle(line, client) {
         await complete(thread, turn, `요청에 적용한 권한 ${thread.profile ?? ":workspace"} ${thread.approvalPolicy ?? "on-request"} ${thread.approvalsReviewer ?? "user"}`);
         return;
       }
-      const projectFlowQuestion = text === "사진 업로드 흐름을 그래프로 보여 줘." || text === "사진 업로드는 어떻게 동작해?";
-      const dispatchFlow = /^배송 검증을 (Swift|TypeScript|JavaScript) 핵심 흐름으로 보여 줘\.$/.exec(text);
       if (thread.cwd === project && text === "다음 승인 요청을 확인해 줘.") {
         const requestId = 101;
         assert.ok(!approvals.has(requestId));
@@ -467,19 +436,7 @@ async function handle(line, client) {
         } };
         approvals.set(requestId, { thread, turn, writePlan: false, request });
         send(request);
-      } else if (thread.cwd === project && dispatchFlow) {
-        assert.ok(thread.projectFlowLocation);
-        const registry = JSON.parse(await readFile(join(project, ".worldmap", "repository.json"), "utf8"));
-        const { id, path } = registry.repositories?.[0] ?? registry;
-        const extension = { Swift: "swift", TypeScript: "ts", JavaScript: "js" }[dispatchFlow[1]];
-        const file = "Dispatch." + extension;
-        assert.match(await readFile(join(path, file), "utf8"), /static (func |async )submit/);
-        const declaration = extension === "swift" ? "Dispatch.submit(_:)" : "Dispatch.submit";
-        const temporary = thread.projectFlowLocation + ".tmp";
-        await writeFile(temporary, JSON.stringify({ request: randomUUID(), repository: id, file, declaration }));
-        await rename(temporary, thread.projectFlowLocation);
-        await complete(thread, turn, "배송 검증의 핵심 흐름을 요청했습니다.");
-      } else if (thread.cwd === project && !projectFlowQuestion) {
+      } else if (thread.cwd === project) {
         const itemId = `${turn.id}-files`;
         notify("item/agentMessage/delta", { ...turnParams, itemId: `${turn.id}-answer`, delta: "계획 파일 작성에 승인이 필요합니다." });
         const item = { id: itemId, type: "fileChange", changes: [
@@ -496,43 +453,6 @@ async function handle(line, client) {
         } };
         approvals.set(requestId, { thread, turn, writePlan: thread.turns.length === 1, request });
         send(request);
-      } else if (thread.cwd === project && projectFlowQuestion) {
-        assert.ok(thread.projectFlowLocation);
-        const registration = JSON.parse(await readFile(join(project, ".worldmap", "repository.json"), "utf8"));
-        const { id, path } = registration.repositories?.[0] ?? registration;
-        const file = "Media/Photos.swift";
-        const source = await readFile(join(path, file), "utf8");
-        assert.match(source, /static func uploadPhoto\(sourceURL:/);
-        if (text === "사진 업로드 흐름을 그래프로 보여 줘.") {
-          const temporary = thread.projectFlowLocation + ".tmp";
-          await writeFile(temporary, JSON.stringify({
-            request: randomUUID(), repository: id, file, declaration: "Photos.uploadPhoto(sourceURL:)",
-          }));
-          await rename(temporary, thread.projectFlowLocation);
-          await complete(thread, turn, "사진 업로드의 핵심 흐름을 요청했습니다.");
-        } else await complete(thread, turn, "파일 크기를 확인한 뒤 사진을 업로드합니다.");
-      } else if (text === "지금 코드에서 사진 용량이 한도를 넘으면 어떻게 돼?" ||
-          text === "그 흐름을 그래프로 보여 줘.") {
-        if (!thread.flowLocation && text === "그 흐름을 그래프로 보여 줘.") {
-          await complete(thread, turn, "기존 코드의 그래프는 전체 지도에서 확인해 주세요.");
-          return;
-        }
-        assert.ok(thread.flowLocation);
-        const plan = JSON.parse(await readFile(join(thread.cwd, "worldmap-task.json"), "utf8"));
-        const workspace = plan.workspaces.find(({ id }) => id === "app");
-        const file = "Sources/PhotoUpload.swift";
-        const source = await readFile(join(thread.cwd, workspace.path, file), "utf8");
-        assert.match(source, /static func send\(bytes: Int\)/);
-        const showGraph = text === "그 흐름을 그래프로 보여 줘." || !thread.explicitFlowRequest;
-        if (showGraph) {
-          const temporary = thread.flowLocation + ".tmp";
-          await writeFile(temporary, JSON.stringify({
-            task: plan.id, workspace: workspace.id, file, declaration: "PhotoUpload.send(bytes:)", request: randomUUID(),
-          }));
-          await rename(temporary, thread.flowLocation);
-        }
-        await complete(thread, turn, text === "그 흐름을 그래프로 보여 줘."
-          ? "중앙에 현재 구현 흐름을 표시했습니다." : "현재 코드는 사진을 선택한 뒤 업로드합니다.");
       } else {
         const command = { id: `${turn.id}-read`, type: "commandExecution", command: "검증용 파일 읽기",
           commandActions: [{ type: "read" }] };

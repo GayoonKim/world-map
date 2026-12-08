@@ -37,8 +37,6 @@
       <div id="base-map">
       <h1 id="map-heading" class="visually-hidden">코드 지도</h1>
       <div class="map-status">
-        <p id="project-flow-status" class="message task-error" role="status"></p>
-        <span id="project-flow-spinner" class="task-spinner" aria-hidden="true" hidden></span>
       </div>
       <div id="notice" class="map-notice" role="status">
         <p id="notice-text">CLI에서 저장소를 추가하면 코드 관계가 표시됩니다.</p>
@@ -89,15 +87,10 @@
           </section>
         </div>
         <ul id="map-relations" class="visually-hidden" aria-label="지도 연결"></ul>
-        <section id="project-flow" class="map-key-flow" aria-labelledby="project-flow-heading" hidden>
-          <h2 id="project-flow-heading">핵심 흐름</h2>
-          <div id="project-flow-steps"></div>
-          <p id="project-flow-note" class="message"></p>
-        </section>
       </section>
       </div>
       <section id="task-map" aria-labelledby="task-title" hidden>
-        <h1 id="task-title" class="visually-hidden"></h1>
+        <h1 id="task-title"></h1>
         <section id="task-preparation" class="task-panel task-preparation" aria-labelledby="task-preparation-heading" hidden>
           <h2 id="task-preparation-heading">구현 준비</h2>
           <p class="message">이 작업의 전체 계획에 적용됩니다.</p>
@@ -108,17 +101,8 @@
           </div>
           <p id="task-preparation-status" class="message" role="status"></p>
         </section>
-        <div id="task-flow-views" class="task-phases" role="group" aria-label="작업 흐름 보기" hidden>
-          <button id="show-planned-flow" type="button" aria-controls="task-planned-panel" aria-pressed="true">예정 흐름 보기</button>
-          <button id="show-current-flow" type="button" aria-controls="task-current-panel" aria-pressed="false">현재 구현 보기</button>
-          <span id="task-current-wait" class="task-spinner" aria-hidden="true" hidden></span>
-        </div>
-        <div id="task-phases" class="task-phases" role="group" aria-label="세부 계획"></div>
-        <p id="flow-location-error" class="message task-error" role="status"></p>
-        <section id="task-planned-panel" class="task-panel" aria-label="예정 흐름" tabindex="-1">
+        <section id="task-planned-panel" class="task-panel" aria-label="작업 계획" tabindex="-1">
           <p id="task-preview-error" class="message task-error" role="status"></p>
-          <p id="task-plan-basis" class="message task-error" role="status"></p>
-          <span id="task-plan-basis-spinner" class="task-spinner" aria-hidden="true" hidden></span>
           <span id="task-preview-spinner" class="task-spinner" aria-hidden="true" hidden></span>
           <article id="task-review" hidden>
             <section aria-labelledby="task-review-change-heading">
@@ -159,23 +143,6 @@
               <ul id="task-review-acceptance"></ul>
             </section>
           </article>
-          <div id="task-preview-content" hidden>
-            <div class="task-graph">
-              <canvas class="task-graph-lines" aria-hidden="true"></canvas>
-              <ol id="task-flow" class="task-diagram" aria-label="예정 처리 흐름"></ol>
-            </div>
-            <ul id="task-preview-removed" class="task-removed" aria-label="삭제 예정" hidden></ul>
-          </div>
-        </section>
-        <section id="task-current-panel" class="task-panel" aria-label="현재 구현" hidden>
-          <p id="task-current-error" class="message task-error" role="status"></p>
-          <span id="task-current-spinner" class="task-spinner" aria-hidden="true" hidden></span>
-          <p id="task-current-message" class="message"></p>
-          <p id="task-current-summary" class="task-summary" hidden></p>
-          <div class="task-graph">
-            <canvas class="task-graph-lines" aria-hidden="true"></canvas>
-            <ol id="task-current-flow" class="task-diagram" aria-label="실제 코드 처리 흐름"></ol>
-          </div>
         </section>
       </section>
     </section>

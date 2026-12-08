@@ -1,10 +1,10 @@
 import { basename } from "node:path";
 import { createHash } from "node:crypto";
-import { assertCopyBasis, readPublishedImplementation, readPublishedSource, readGraph, readSourceSnapshot, readSwiftRulePaths, writeGraph, type SourceSnapshot } from "./database.js";
+import { assertCopyBasis, readPublishedSource, readGraph, readSourceSnapshot, readSwiftRulePaths, writeGraph, type SourceSnapshot } from "./database.js";
 import { prepareReplica } from "./replica.js";
-import { discoverSources, isAnalyzedSource, isJavaScriptSource, isScriptSource, isTypeScriptSource, readScopedSource, readSource } from "./sources.js";
-import { analyzeSwiftImplementation, collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph } from "./swift.js";
-import type { AnalysisRequest, AnalysisResult, FlowBases, Graph, SourceExcerpt } from "./graph.js";
+import { discoverSources, isAnalyzedSource, isScriptSource, isTypeScriptSource, readScopedSource, readSource } from "./sources.js";
+import { collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph } from "./swift.js";
+import type { AnalysisRequest, AnalysisResult, Graph, SourceExcerpt } from "./graph.js";
 
 const httpFileId = (path: string) => "http-file:" + path;
 
@@ -43,8 +43,7 @@ async function assembleGraph(
 
   if (previous && previousGraph && previous.httpFiles.length === scriptFiles.length &&
       scriptFiles.every(({ path, digest }, i) =>
-        path === previous.httpFiles[i].path && digest === previous.httpFiles[i].digest &&
-        previous.httpFiles[i].standardPromiseAll !== undefined)) {
+        path === previous.httpFiles[i].path && digest === previous.httpFiles[i].digest)) {
     graph.nodes = graph.nodes.concat(previousGraph.nodes.filter(node => node.kind === "function" && isScriptSource(node.path)));
     graph.relations = graph.relations.concat(previousGraph.relations.filter(relation => isScriptSource(relation.path)));
     graph.unresolvedCalls += previousGraph.unresolvedCalls - resolveSwiftGraph(previous).unresolvedCalls;
@@ -62,8 +61,7 @@ async function assembleGraph(
     sources[isTypeScriptSource(path) ? "typescript" : "javascript"].set(path, text);
   }
 
-  const { resolveScriptGraph, collectStandardPromiseAll } = await import("./typescript.js");
-  const standardPromiseAll = new Map<string, number[]>();
+  const { resolveScriptGraph } = await import("./typescript.js");
   for (const language of ["typescript", "javascript"] as const) {
     if (!sources[language].size) continue;
     const scriptGraph = resolveScriptGraph(sources[language], language);
@@ -72,37 +70,13 @@ async function assembleGraph(
       from: httpFileId(node.path), to: node.id, kind: "contains", path: node.path, line: node.line,
     })), scriptGraph.relations);
     graph.unresolvedCalls += scriptGraph.unresolvedCalls;
-    for (const [path, positions] of collectStandardPromiseAll(sources[language], language)) {
-      standardPromiseAll.set(path, positions);
-    }
   }
-  snapshot.httpFiles = scriptFiles.map(file => ({ ...file, standardPromiseAll: standardPromiseAll.get(file.path) ?? [] }));
   return { graph, previousGraph, additionalParsedFiles: scriptFiles.length - changedSources.size };
 }
 
 process.once("message", async (request: AnalysisRequest) => {
   let result: AnalysisResult;
   try {
-    if (request.mode === "implementation") {
-      const { analysisId, databasePath, target, sourcePath, rootIdentity } = request;
-      const result = await readPublishedImplementation(databasePath, target, request.swiftOnly, async (
-        { node, digest, calls, standardPromiseAll, previousRulePaths },
-      ) => {
-        const read = async (path: string) => {
-          const expected = await digest(path);
-          if (!expected) return null;
-          const { source } = await readScopedSource(sourcePath, path, previousRulePaths, rootIdentity);
-          return createHash("sha256").update(source).digest("hex") === expected ? source : null;
-        };
-        if (isScriptSource(node.path)) {
-          const { analyzeScriptImplementation } = await import("./typescript.js");
-          return analyzeScriptImplementation(node, read, calls, standardPromiseAll);
-        }
-        return analyzeSwiftImplementation(node, read, calls);
-      });
-      process.send?.({ analysisId, ok: true, ...result } satisfies AnalysisResult, () => process.disconnect?.());
-      return;
-    }
     if (request.mode === "source") {
       const source = await readNodeSource(request);
       process.send?.({ analysisId: request.analysisId, ok: true, source } satisfies AnalysisResult, () => process.disconnect?.());
@@ -124,7 +98,6 @@ process.once("message", async (request: AnalysisRequest) => {
     let parsedFiles = swift.parsedFiles + http.parsedFiles;
     const changed = !previous || parsedFiles !== 0 || snapshot.files.length !== previous.files.length ||
       snapshot.httpFiles.length !== previous.httpFiles.length ||
-      snapshot.httpFiles.some(file => file.standardPromiseAll === undefined) ||
       JSON.stringify(snapshot.rulePaths) !== JSON.stringify(previous.rulePaths);
     if (changed) {
       const { graph, previousGraph, additionalParsedFiles } = await assembleGraph(
@@ -133,24 +106,11 @@ process.once("message", async (request: AnalysisRequest) => {
       await writeGraph(databasePath, graph, snapshot, previous && previousGraph && { graph: previousGraph, snapshot: previous });
       parsedFiles += additionalParsedFiles;
     }
-    const rulePaths = [...snapshot.rulePaths].sort();
-    const flowBasis = createHash("sha256").update(JSON.stringify([
-      snapshot.files.map(({ path, digest }) => [path, digest]).sort(), rulePaths,
-    ])).digest("hex");
-    const flowBases: NonNullable<FlowBases["flowBases"]> = {};
-    for (const [language, includes] of [["typescript", isTypeScriptSource], ["javascript", isJavaScriptSource]] as const) {
-      const files = snapshot.httpFiles.filter(({ path }) => includes(path));
-      if (!files.length) continue;
-      flowBases[language] = createHash("sha256").update(JSON.stringify([
-        `${language}-v1`, files.map(({ path, digest }) => [path, digest]).sort(), rulePaths,
-      ])).digest("hex");
-    }
-    result = { analysisId, ok: true, changed, parsedFiles, flowBasis,
-      flowBases: Object.keys(flowBases).length ? flowBases : undefined, replication };
+    result = { analysisId, ok: true, changed, parsedFiles, replication };
   } catch (error) {
     result = {
       analysisId: request.analysisId, ok: false,
-      error: (request.mode === "implementation" || request.mode === "source") && (error as NodeJS.ErrnoException).code
+      error: request.mode === "source" && (error as NodeJS.ErrnoException).code
         ? "지정한 소스의 경로와 읽기 권한을 확인한 뒤 다시 저장해 주세요." : (error as Error).message,
     };
   }

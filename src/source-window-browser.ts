@@ -190,11 +190,8 @@ function tokenizeSource(path: string, text: string): SyntaxToken {
   }
 }
 
-export function renderSourceCode(code: HTMLElement, path: string, text: string, highlightedLine?: number): HTMLElement | undefined {
+export function renderSourceCode(code: HTMLElement, path: string, text: string): void {
   const content = document.createDocumentFragment();
-  const mark = highlightedLine === undefined ? undefined : document.createElement("mark");
-  if (mark) mark.className = "node-source-highlight";
-  let line = 0;
 
   function append(token: SyntaxToken, classes: string[]): void {
     if (Array.isArray(token)) {
@@ -205,27 +202,17 @@ export function renderSourceCode(code: HTMLElement, path: string, text: string, 
       append(token.content, [...classes, token.type, ...[token.alias ?? []].flat()]);
       return;
     }
-    const lines = mark ? token.split("\n") : [token];
-    for (const [index, part] of lines.entries()) {
-      if (index) {
-        line++;
-        content.append("\n");
-      }
-      const parent = mark && line === highlightedLine ? mark : content;
-      if (parent === mark && !mark.parentNode) content.append(mark);
-      if (!part) continue;
-      if (!classes.length) {
-        parent.append(part);
-        continue;
-      }
-      const span = document.createElement("span");
-      span.className = `token ${classes.join(" ")}`;
-      span.textContent = part;
-      parent.append(span);
+    if (!token) return;
+    if (!classes.length) {
+      content.append(token);
+      return;
     }
+    const span = document.createElement("span");
+    span.className = `token ${classes.join(" ")}`;
+    span.textContent = token;
+    content.append(span);
   }
 
   append(tokenizeSource(path, text), []);
   code.replaceChildren(content);
-  return mark;
 }
