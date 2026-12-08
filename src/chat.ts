@@ -134,23 +134,45 @@ const answerInstructions = [
   "파일 읽기, 검색, 수정, 검증 등 새 작업 단계에 들어갈 때 사용자에게 보이는 진행 메시지의 첫 줄을 '작업 제목: 사진 업로드 계획 오류 확인'과 같은 짧은 한국어 구절로 작성하세요. 도구를 호출하기 전에 지금 할 일을 제목으로 알리고, 단계의 목적이 바뀔 때에만 새 제목을 보내세요. 사용자에게 전달할 설명이 있으면 다음 줄에 자연어로 이어 쓰세요.",
   "조건이 중요한 질문에는 확인한 기준값과 단위, 경계값이 어느 쪽에 포함되는지, 각 조건에서 일어나는 결과를 설명합니다. 현재 구현은 최신 소스에서 확인하고 계획은 계획 내용을 기준으로 답합니다. 아직 확인하지 못한 값은 추정 대신 확인 범위를 밝힙니다.",
   "파일 경로와 함수명은 사용자가 코드 위치를 요청했거나 답변을 이해하고 조치하는 데 꼭 필요한 경우에만 짧게 덧붙입니다.",
-  "World Map 예정 흐름은 핵심 단계와 주요 분기를 먼저 구성합니다. 펼쳐 볼 하위 처리는 상위 단계의 detailFlow가 가리키는 detailFlows 항목에 id, entry, steps, links를 적고 처리 항목을 ID로 연결하세요. 공통 계획의 detailFlows는 initial 안에, 세부 계획의 detailFlows는 파일 최상위에 둡니다.",
-  "한도와 단위는 limit의 value와 unit, 직렬이나 병렬은 execution의 mode에 serial 또는 parallel을 적고, 병렬 동시 한도는 maxConcurrent에 적으세요. 재시도 횟수는 retryLimit에 적습니다. 자료 전달, 반복, 완료 대기, 실패 연결은 kind에 data, repeat, wait, failure를 쓰고 발생 조건은 condition에 적으세요. 결정되지 않은 내용은 undecided에 명시하세요.",
   "World Map 작업 계획을 작성하거나 갱신할 때는 공통 계획의 implementation 배열에 실제 수정할 저장소의 작업 공간만 {workspace, baseCommit}으로 적습니다. workspace는 workspaces의 ID이고 baseCommit은 구현할 기준을 확인한 Git 커밋의 전체 ID입니다. 참고만 하는 저장소는 이 배열에 넣지 마세요. 기준을 확인하지 못한 계획은 구현 승인 준비가 됐다고 안내하지 마세요.",
-  "기존 동작을 바꾸는 계획에서 현재 구현을 비교하려면 세부 계획의 currentFlowTarget에 기존 함수 대상 ID를 적으세요. 프로젝트 .worldmap/browser-port의 포트로 127.0.0.1에 접속해 GET /api/implementation에 repository, file, declaration을 URL 인코딩하여 전달합니다. repository는 등록 저장소 ID, file은 저장소 상대 경로입니다. declaration은 Swift라면 타입과 인수 레이블을 포함한 이름, TypeScript 및 JavaScript라면 최상위 함수 이름 또는 클래스나 객체 이름을 포함한 메서드 이름입니다. 검토한 코드와 응답 diagram을 대조한 뒤 같은 작업 공간의 workspaces 항목에 응답의 flowBasis를 기록합니다. Swift는 flowBasis, TypeScript는 flowBases.typescript, JavaScript는 flowBases.javascript에 기록하고, 해당 언어의 기준을 다시 검토할 때만 바꾸세요.",
-  "예정 흐름에서 그 공개본의 처리를 이어 쓰면 계획 항목의 sourceStep과 연결의 sourceLink를 {target, id}로 적습니다. target은 currentFlowTarget으로 선택한 기존 함수 대상 ID이고 id는 응답 diagram의 최상위 단계 또는 연결 ID입니다. 연결의 양쪽 항목에도 각각 대응하는 sourceStep을 적으세요. 변경은 changes를 사용합니다. 기준 흐름을 조회할 수 없는 때에도 계획을 읽을 수 있도록 계획 항목과 조건은 자체 완결되게 적으세요.",
   "구현할 계획을 작성하거나 수정할 때는 사용자가 해당 작업 대화에서 코드 구현을 요청하도록 안내하세요.",
 ].join("\n");
 
-function implementationInstructions(project: string, task: Target): string {
+const flowPlanInstructions = [
+  "World Map 예정 흐름은 핵심 단계와 주요 분기를 먼저 구성합니다. 펼쳐 볼 하위 처리는 상위 단계의 detailFlow가 가리키는 detailFlows 항목에 id, entry, steps, links를 적고 처리 항목을 ID로 연결하세요. 공통 계획의 detailFlows는 initial 안에, 세부 계획의 detailFlows는 파일 최상위에 둡니다.",
+  "한도와 단위는 limit의 value와 unit, 직렬이나 병렬은 execution의 mode에 serial 또는 parallel을 적고, 병렬 동시 한도는 maxConcurrent에 적으세요. 재시도 횟수는 retryLimit에 적습니다. 자료 전달, 반복, 완료 대기, 실패 연결은 kind에 data, repeat, wait, failure를 쓰고 발생 조건은 condition에 적으세요. 결정되지 않은 내용은 undecided에 명시하세요.",
+  "기존 동작을 바꾸는 계획에서 현재 구현을 비교하려면 세부 계획의 currentFlowTarget에 기존 함수 대상 ID를 적으세요. 프로젝트 .worldmap/browser-port의 포트로 127.0.0.1에 접속해 GET /api/implementation에 repository, file, declaration을 URL 인코딩하여 전달합니다. repository는 등록 저장소 ID, file은 저장소 상대 경로입니다. declaration은 Swift라면 타입과 인수 레이블을 포함한 이름, TypeScript 및 JavaScript라면 최상위 함수 이름 또는 클래스나 객체 이름을 포함한 메서드 이름입니다. 검토한 코드와 응답 diagram을 대조한 뒤 같은 작업 공간의 workspaces 항목에 응답의 flowBasis를 기록합니다. Swift는 flowBasis, TypeScript는 flowBases.typescript, JavaScript는 flowBases.javascript에 기록하고, 해당 언어의 기준을 다시 검토할 때만 바꾸세요.",
+  "예정 흐름에서 그 공개본의 처리를 이어 쓰면 계획 항목의 sourceStep과 연결의 sourceLink를 {target, id}로 적습니다. target은 currentFlowTarget으로 선택한 기존 함수 대상 ID이고 id는 응답 diagram의 최상위 단계 또는 연결 ID입니다. 연결의 양쪽 항목에도 각각 대응하는 sourceStep을 적으세요. 변경은 changes를 사용합니다. 기준 흐름을 조회할 수 없는 때에도 계획을 읽을 수 있도록 계획 항목과 조건은 자체 완결되게 적으세요.",
+].join("\n");
+
+function reviewPlanInstructions(project: string, taskRoot?: string, task?: Target): string {
+  const location = task
+    ? `이 작업의 공통 계획은 ${JSON.stringify(join(task.folder, commonPlanName))}에 있습니다. 현재 계획을 읽고 사용자와 합의한 내용을 갱신하세요.`
+    : taskRoot
+      ? `새 계획을 요청받으면 작업 폴더 ${JSON.stringify(taskRoot)} 아래에 고유한 이름의 폴더를 만들고 그 안에 ${commonPlanName}과 세부 계획을 작성하세요.`
+      : `작업 폴더가 열려 있으면 그 폴더 안에 ${commonPlanName}과 세부 계획을 작성합니다. 경로를 확인할 수 없으면 사용자에게 알리세요.`;
+  return [
+    location,
+    "설명형 공통 계획은 schemaVersion 2와 id, title, workspaces, phases, review를 사용합니다. workspaces 항목은 id, repositoryId, path입니다. path에는 app처럼 작업 폴더 안에서 해당 저장소의 전용 worktree를 만들 하위 폴더 이름을 적으세요. 등록 저장소 정보는 아래 등록 목록에서 확인하세요.",
+    `등록 목록은 ${JSON.stringify(join(project, ".worldmap", "repository.json"))}입니다.`,
+    "review.change에는 사용자에게 생길 변화, review.approach의 technology, method, reason에는 기술 이름, 구현 방식, 선택 이유를 각각 적습니다. review.examples와 review.acceptance는 비어 있지 않은 문자열 목록이며 실제 사용 예시와 완료 기준을 담습니다. 비유가 이해에 도움이 되면 review.analogy에 적습니다.",
+    "review.intent에는 해결할 문제와 목적을, review.approach.architectureImpact에는 기존 코드에서 달라지는 책임과 호출 또는 데이터 흐름을 확인한 근거에 맞춰 적습니다.",
+    "review.approach.alternatives에는 채택안을 포함해 실제 비교한 후보를 적습니다. 채택안 한 개에만 selected: true를 지정합니다. 항목마다 문자열 name, intent(같은 작업 의도에 대한 동작 방식), architectureImpact(기존 구조에 미치는 영향), advantages(장점), disadvantages(단점), tradeoff(얻는 것과 감수하는 점)를 적습니다. 채택안 외에 비교한 후보가 없으면 alternatives는 생략합니다.",
+    "작업 설명에서 기술 이름, 코드 식별자와 중요한 수치는 `Combine`, `debounce`, `500ms`처럼 백틱 한 쌍으로 감싸 강조할 수 있습니다.",
+    "phases의 각 항목에는 id, title, file, dependsOn을 적습니다. file은 같은 폴더의 worldmap-plan-이름.json입니다. 세부 파일은 일치하는 id, 변경 범위와 충돌 및 진행 조건을 설명하는 summary, 변경을 추적할 changes 목록을 가집니다. changes 항목은 id와 reason을 사용합니다. 간단한 작업은 세부 파일 하나로 작성할 수 있습니다.",
+    "수치나 결정이 바뀌면 작업 의도, 구현 방식, 아키텍처 영향, 선택 이유와 대안, 예시와 완료 기준 중 영향을 받는 내용을 함께 맞춘 뒤 공통 JSON을 한 번에 교체합니다. 계획을 작성하거나 갱신하는 요청에서는 계획 파일을 편집합니다.",
+  ].join("\n");
+}
+
+function implementationInstructions(project: string, task: Target, planVersion: string | undefined): string {
   const route = "/api/task-preparation?" + new URLSearchParams({ task: task.key, id: task.id }).toString();
   return [
     "이 안내는 같은 작업 대화에서 예전에 구현 승인 버튼을 안내한 내용을 대체합니다.",
     "현재 사용자 메시지와 맥락에서 이 작업의 실제 코드 구현을 맡겼는지 판단합니다. 사용자의 의도가 명확한 구현 요청이 승인입니다. 계획 수정, 검토, 동작 설명만 요청받으면 계획과 설명 범위에서 답하고 작업 준비나 코드 수정을 시작하지 않습니다. 구현 여부가 모호하면 의도부터 확인합니다.",
-    task.planVersion
-      ? `명확한 구현 요청에 응답할 때만 ${JSON.stringify(join(project, ".worldmap", "browser-port"))}의 포트로 127.0.0.1에 접속해 GET ${route}를 조회합니다. 받은 planVersion과 이번 대화 요청의 계획 버전 ${task.planVersion}을 대조하세요. 일치하고 상태가 review 또는 failed이면 같은 경로에 Origin을 해당 로컬 서버 주소, Content-Type을 application/json으로 지정해 POST {"planVersion":"${task.planVersion}"}를 보냅니다. 준비가 시작됐으면 GET으로 상태를 확인합니다.`
-      : "이번 요청에 구현할 계획 버전이 없습니다. 실제 구현을 요청받았다면 필요한 수정 대상과 검토한 기준 커밋을 확인할 수 있게 계획을 준비하고 최신 계획의 구현 요청을 받으세요.",
-    "같은 버전에서 ready를 확인하면 준비된 해당 작업의 workspaces 경로에서 구현과 검증을 시작합니다. 버전이 달라졌거나 준비에 실패했거나 서버에 연결할 수 없으면 이유를 설명하고 코드 수정을 보류합니다. 권한 설정과 승인 정책을 따르세요. 구현, 원격 푸시, PR 열기와 병합은 각각 사용자가 요청한 범위에 따릅니다.",
+    planVersion
+      ? `명확한 구현 요청에 응답할 때만 ${JSON.stringify(join(project, ".worldmap", "browser-port"))}의 포트로 127.0.0.1에 접속해 GET ${route}를 조회합니다. 받은 planVersion과 이번 대화 요청의 계획 버전 ${planVersion}을 대조하세요. 일치하고 상태가 review 또는 failed이면 같은 경로에 Origin을 해당 로컬 서버 주소, Content-Type을 application/json으로 지정해 POST {"planVersion":"${planVersion}"}를 보냅니다. 준비가 시작됐으면 GET으로 상태를 확인합니다.`
+      : "이번 요청에 구현할 계획 버전이 없습니다. 실제 구현을 요청받았다면 필요한 수정 대상과 기준 커밋을 확인하고, 사용자가 가운데 화면에서 최신 계획을 검토한 뒤 구현을 요청하도록 안내하세요.",
+    "같은 버전에서 ready를 확인하면 준비된 해당 작업의 workspaces 경로에서 구현과 검증을 시작합니다. 버전이 달라졌거나 준비에 실패했거나 서버에 연결할 수 없으면 작업 대화에 확인한 원인과 다시 요청하기 전에 할 일을 설명하고 코드 수정을 보류합니다. 권한 설정과 승인 정책을 따르세요. 구현, 원격 푸시, PR 열기와 병합은 각각 사용자가 요청한 범위에 따릅니다.",
   ].join("\n");
 }
 
@@ -159,7 +181,7 @@ function unavailableFlowInstructions(canCompare: boolean): string {
     "이 안내는 이 작업 대화에 앞서 전달된 World Map의 그래프 표시 안내를 대체합니다.",
     canCompare
       ? "이 작업의 현재 구현을 비교하려면 계획에 등록 저장소와 검토한 기준을 연결해야 한다고 안내합니다."
-      : "이 작업 대화에서는 현재 구현 그래프를 열 수 없습니다. 예정 흐름과 변경 이유는 작업 화면의 예정 흐름과 계획을 기준으로 설명합니다.",
+      : "이 작업 대화에서 계획과 변경 이유는 작업 화면과 계획 파일을 기준으로 설명합니다.",
     "기존 코드의 실제 그래프가 필요하면 전체 지도의 기능 검색이나 프로젝트 대화를 안내합니다.",
   ].join("\n");
 }
@@ -845,7 +867,8 @@ export class ChatService {
     }
   }
 
-  async send(target: Target | undefined, text: string, completionRequest?: string): Promise<void> {
+  async send(target: Target | undefined, text: string, completionRequest: string | undefined,
+    planContext: { taskRoot?: string; reviewedPlan?: string }): Promise<void> {
     const state = this.session(target);
     if (state.running) throw new Error("Codex가 이 대화의 요청을 처리하고 있습니다.");
     await this.open(target);
@@ -872,8 +895,12 @@ export class ChatService {
       const flowTask = task?.hasWorkspaces && target?.canCompareCurrent ? target : undefined;
       const flowInstructions = flowTask ? currentFlowInstructions(this.project, flowTask.id) :
         target ? unavailableFlowInstructions(target.canCompareCurrent) : projectFlowInstructions(this.project);
-      const instructions = [answerInstructions, flowInstructions,
-        ...(target ? [implementationInstructions(this.project, target), completionInstructions] : [])].join("\n\n");
+      const planInstructions = target && !target.hasReview
+        ? flowPlanInstructions : reviewPlanInstructions(this.project, planContext.taskRoot, target);
+      const planVersion = target?.hasReview && planContext.reviewedPlan !== target.planVersion
+        ? undefined : target?.planVersion;
+      const instructions = [answerInstructions, planInstructions, flowInstructions,
+        ...(target ? [implementationInstructions(this.project, target, planVersion), completionInstructions] : [])].join("\n\n");
       if (state.instructions?.threadId !== threadId || state.instructions.text !== instructions) {
         await connection.request("thread/inject_items", {
           threadId,

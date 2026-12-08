@@ -1,6 +1,6 @@
-import type { CodeNode, CodeRelation, Graph, GroupView, ProjectFlowView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
+import type { CodeNode, GroupView, ProjectFlowView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
 import { showChat } from "./chat-browser.js";
-import { showSourceWindow } from "./source-window-browser.js";
+import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
 import { showTaskPreviews, type TaskSourceTarget } from "./task-browser.js";
 import { showWorldMap } from "./world-map-browser.js";
 
@@ -130,7 +130,7 @@ function showSidebarTabs(): void {
 const retry = get<HTMLButtonElement>("retry");
 const notice = get("notice");
 const connectionNotice = get("map-connection");
-const graphSection = get("graph");
+const graphSection = get("world-map");
 const projectId = get("workspace").dataset.project!;
 let graphConnected = false;
 let refreshNumber = 0;
@@ -163,12 +163,12 @@ let searchQuery = "";
 let searchPublication: string | undefined;
 let searchNumber = 0;
 let sourceNumber = 0;
-type SourceSelection = ({ kind: "map"; repository: string; node: string } | ({ kind: "task" } & TaskSourceTarget)) &
+type SourceSelection = ({ kind: "map"; repository: string; node: string; trigger?: HTMLButtonElement } |
+  ({ kind: "task" } & TaskSourceTarget)) &
   { requestedPublication?: string };
 let sourceSelection: SourceSelection | undefined;
 const worldMap = showWorldMap((selection, manual) => {
   const { flowFocus, hasMapFocus } = get("world-map").dataset;
-  get("map-overview").hidden = Boolean(selection);
   clearMap.hidden = !selection && hasMapFocus !== "true";
   clearMap.textContent = hasMapFocus === "true" ? "전체 지도 보기" : "선택 해제";
   if (manual && selection) {
@@ -236,13 +236,14 @@ function closeNodeSource(restoreFocus: boolean): void {
   sourceMessage.textContent = "";
   clearNodeSourceText();
   if (restoreFocus) {
-    if (previous.kind === "map") worldMap.focusNode(previous.repository, previous.node);
-    else previous.focus();
+    if (previous.kind !== "map") previous.focus();
+    else if (previous.trigger?.isConnected) previous.trigger.focus({ preventScroll: true });
+    else worldMap.focusNode(previous.repository, previous.node);
   }
 }
 
-function openNodeSource(repository: string, node: CodeNode): void {
-  showNodeSource({ kind: "map", repository, node: node.id }, node.label, node.path, node.line, get("map-viewport"));
+function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement): void {
+  showNodeSource({ kind: "map", repository, node: node.id, trigger }, node.label, node.path, node.line, get("map-viewport"));
 }
 
 function openTaskSource(target: TaskSourceTarget): void {
@@ -293,20 +294,14 @@ async function refreshNodeSource(): Promise<void> {
     const location = get("node-source-location");
     location.title = location.textContent = `${repositoryNames().get(target.repository) ?? target.repository} / ${source.path}:${position}`;
     get("node-source-lines").textContent = Array.from({ length: count }, (_, index) => source.line + index).join("\n");
-    const code = get("node-source-code");
-    code.textContent = source.text;
+    const highlightedLine = target.kind === "map" ? undefined : target.line - source.line;
+    if (highlightedLine !== undefined && (highlightedLine < 0 || highlightedLine >= count)) {
+      throw new Error("단계가 가리키는 코드 줄을 확인할 수 없습니다. 노드를 다시 선택해 주세요.");
+    }
+    const mark = renderSourceCode(get("node-source-code"), source.path, source.text, highlightedLine);
     sourceBody.hidden = !source.text;
     sourceBody.scrollTo({ top: 0, left: 0, behavior: "instant" });
-    if (target.kind === "task") {
-      const index = target.line - source.line;
-      if (index < 0 || index >= count) throw new Error("단계가 가리키는 코드 줄을 확인할 수 없습니다. 노드를 다시 선택해 주세요.");
-      const rows = source.text.split("\n");
-      const mark = document.createElement("mark");
-      mark.className = "node-source-highlight";
-      mark.textContent = rows[index];
-      const before = index ? `${rows.slice(0, index).join("\n")}\n` : "";
-      const after = index + 1 < rows.length ? `\n${rows.slice(index + 1).join("\n")}` : "";
-      code.replaceChildren(before, mark, after);
+    if (mark) {
       const offset = mark.getBoundingClientRect().top - sourceBody.getBoundingClientRect().top;
       if (offset > sourceBody.clientHeight - mark.offsetHeight) sourceBody.scrollTop = offset - sourceBody.clientHeight / 2;
     }
@@ -348,10 +343,10 @@ function abandonPendingSearchFlow(): void {
   refreshVisibleFlow();
 }
 
-function revealMapNode(repository: string, node: string): void {
+function revealMapNode(repository: string, node: string): boolean {
   cancelMapFlow();
   if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
-  worldMap.reveal(repository, node);
+  return worldMap.reveal(repository, node);
 }
 
 async function openSearchFlow(repository: string, node: string, publication: string, reveal: boolean): Promise<void> {
@@ -428,8 +423,8 @@ async function searchMap(repository: string, query: string): Promise<void> {
         if (node.kind === "function" && node.path.endsWith(".swift")) {
           void openSearchFlow(repository, node.id, result.publication, true);
         } else {
-          revealMapNode(repository, node.id);
-          if (node.kind === "function") openNodeSource(repository, node);
+          const revealed = revealMapNode(repository, node.id);
+          if (revealed && node.kind === "function") openNodeSource(repository, node);
         }
       });
       row.append(button);
@@ -457,35 +452,6 @@ searchForm.addEventListener("submit", event => {
   void searchMap(searchRepository, query);
 });
 
-function showGroup(names: Map<string, string>): void {
-  const multiple = view.repositories.length > 1;
-  get("http-group").hidden = !multiple;
-  if (!multiple) return;
-
-  get("http-connections").replaceChildren(...view.connections.map(({ from, to, method, path, ambiguous }) => {
-    const item = document.createElement("li");
-    const source = document.createElement("strong");
-    source.textContent = names.get(from)!;
-    const target = document.createElement("strong");
-    target.textContent = names.get(to)!;
-    const connection = document.createElement("span");
-    connection.textContent = `→ ${method} ${path} →`;
-    item.append(source, connection, target);
-    if (ambiguous) {
-      const note = document.createElement("small");
-      note.textContent = "복수 후보";
-      item.append(note);
-    }
-    return item;
-  }));
-  const missing = view.repositories.some(({ graph }) => !graph);
-  const stale = view.repositories.some(({ repository }) => repository.watch || repository.status !== "ready");
-  const message = get("http-message");
-  message.textContent = missing ? "일부 저장소의 연결은 아직 확인할 수 없습니다." :
-    stale ? "일부 저장소의 최신 상태를 확인할 수 없습니다." :
-    view.connections.length ? "코드에서 찾은 대응 후보" : "확인된 HTTP 연결이 없습니다.";
-}
-
 function showAnalysis(repository: RepositoryState | null, hasGraph: boolean): void {
   const status = repository?.status;
   const watch = repository?.watch;
@@ -509,22 +475,10 @@ function showAnalysis(repository: RepositoryState | null, hasGraph: boolean): vo
   notice.hidden = message === "";
 }
 
-function functionCard(node: CodeNode, owner: CodeNode | undefined, crossFile: boolean): HTMLElement {
-  const card = document.createElement("div");
-  card.className = "node";
-  card.dataset.crossFile = String(crossFile);
-  const name = document.createElement("strong");
-  name.textContent = owner ? `${owner.label}.${node.label}` : node.label;
-  const location = document.createElement("span");
-  location.textContent = `${node.path}:${node.line}`;
-  card.append(name, location);
-  return card;
-}
-
 type Folder = { folders: Map<string, Folder>; files: Array<{ name: string; path: string }> };
 
 function fileTree(paths: string[], addFolder: (name: string, path: string) => HTMLDetailsElement,
-  openFile: (path: string) => void): DocumentFragment {
+  openFile: (path: string, trigger: HTMLButtonElement) => void): DocumentFragment {
   paths.sort((a, b) => a.localeCompare(b));
   const root: Folder = { folders: new Map(), files: [] };
   for (const path of paths) {
@@ -561,7 +515,8 @@ function fileTree(paths: string[], addFolder: (name: string, path: string) => HT
       label.className = "sidebar-tree-item";
       label.textContent = name;
       label.title = path;
-      label.addEventListener("click", () => openFile(path));
+      label.setAttribute("aria-haspopup", "dialog");
+      label.addEventListener("click", () => openFile(path, label));
       entry.append(label);
       entries.append(entry);
     }
@@ -602,10 +557,10 @@ function drawExplorers(names: Map<string, string>): void {
     });
     if (paths.length) {
       const files = document.createElement("ul");
-      files.append(fileTree(paths, addFolder, path => {
+      files.append(fileTree(paths, addFolder, (path, trigger) => {
         const graph = view.repositories.find(item => item.repository.id === repository.id)?.graph;
         const file = graph?.nodes.find(node => node.kind === "file" && node.path === path);
-        if (file) revealMapNode(repository.id, file.id);
+        if (file && revealMapNode(repository.id, file.id)) openNodeSource(repository.id, file, trigger);
       }));
       folder.append(files);
     }
@@ -614,62 +569,6 @@ function drawExplorers(names: Map<string, string>): void {
   }));
   if (focused) Array.from(list.querySelectorAll<HTMLDetailsElement>("details"))
     .find(folder => folder.dataset.path === focused)?.querySelector("summary")?.focus({ preventScroll: true });
-}
-
-function drawCalls(graph: Graph): DocumentFragment {
-  const nodes = new Map(graph.nodes.map((node) => [node.id, node]));
-  const owners = new Map(graph.relations.filter((relation) => relation.kind === "contains").map((relation) => [relation.to, relation.from]));
-
-  const crossFile = (relation: CodeRelation) => nodes.get(relation.from)?.path !== nodes.get(relation.to)?.path;
-  const calls = graph.relations.filter((relation) => relation.kind === "calls")
-    .sort((a, b) => Number(crossFile(b)) - Number(crossFile(a)));
-  const content = document.createDocumentFragment();
-  if (!calls.length) {
-    const message = document.createElement("p");
-    message.textContent = "현재 분석에서 확인된 직접 호출이 없습니다.";
-    content.append(message);
-  }
-  for (const relation of calls) {
-    const from = nodes.get(relation.from);
-    const to = nodes.get(relation.to);
-    if (!from || !to) continue;
-    const row = document.createElement("div");
-    row.className = "call";
-    row.title = `호출 위치 ${relation.path}:${relation.line}`;
-    const arrow = document.createElement("span");
-    arrow.className = "arrow";
-    arrow.textContent = "→";
-    arrow.setAttribute("aria-label", "호출");
-    const source = functionCard(from, nodes.get(owners.get(from.id) ?? ""), crossFile(relation));
-    const target = functionCard(to, nodes.get(owners.get(to.id) ?? ""), crossFile(relation));
-    row.append(source, arrow, target);
-    content.append(row);
-  }
-  return content;
-}
-
-function drawGraph(names: Map<string, string>): void {
-  const graphs = view.repositories.flatMap(({ graph }) => graph ? [graph] : []);
-  graphSection.hidden = !view.repositories.length || (!graphs.length && view.repositories.length === 1);
-  const list = get("calls");
-  if (view.repositories.length < 2) {
-    list.replaceChildren(...graphs.map(graph => drawCalls(graph)));
-    return;
-  }
-  list.replaceChildren(...view.repositories.map(({ repository, graph }) => {
-    const section = document.createElement("section");
-    section.className = "repository-graph";
-    const title = document.createElement("h3");
-    title.textContent = names.get(repository.id)!;
-    section.append(title);
-    if (graph) section.append(drawCalls(graph));
-    else {
-      const message = document.createElement("p");
-      message.textContent = repository.error ?? "분석 결과가 아직 없습니다.";
-      section.append(message);
-    }
-    return section;
-  }));
 }
 
 async function refreshProjectFlow(openNew: boolean): Promise<void> {
@@ -741,8 +640,6 @@ function showView(): void {
   const selected = currentRepository();
   const names = repositoryNames();
   worldMap.update(view, names);
-  showGroup(names);
-  drawGraph(names);
   drawExplorers(names);
   if (searchRepository && !names.has(searchRepository)) setSearchRepository();
   updateSearchScope(names);

@@ -55,6 +55,7 @@ const staticFiles = new Map([
   ["/browser.js", [new URL("./browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/world-map-browser.js", [new URL("./world-map-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/source-window-browser.js", [new URL("./source-window-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/source-prism.js", [new URL("./source-prism.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/task-browser.js", [new URL("./task-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/chat-browser.js", [new URL("./chat-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
 ] as const);
@@ -902,7 +903,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   }
   if (route === "/api/chat" && (request.method === "GET" || request.method === "POST")) {
     if (!chats) throw new RequestError(404, "이 실행에서 Codex 대화가 열려 있지 않습니다.");
-    await handleChatRequest(chats, tasks?.chatTarget, url, request, response);
+    await handleChatRequest(chats, tasks?.chatTarget, tasks?.root, url, request, response);
     return;
   }
   if (request.method === "POST" && route === "/api/chat-connection") {

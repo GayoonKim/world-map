@@ -22,7 +22,7 @@
     "node": ">=22"
   },
   "scripts": {
-    "build": "tsc -p tsconfig.json",
+    "build": "tsc -p tsconfig.json && node scripts/build-source-prism.mjs",
     "prepack": "npm run build",
     "start": "node dist/server.js",
     "repo:add": "node scripts/add-repository.mjs",
@@ -48,6 +48,7 @@
   "devDependencies": {
     "@types/node": "^22.0.0",
     "@types/ws": "8.18.1",
-    "playwright-core": "1.56.1"
+    "playwright-core": "1.56.1",
+    "prismjs": "1.30.0"
   }
 }

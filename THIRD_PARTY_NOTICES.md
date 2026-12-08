@@ -31,6 +31,7 @@ World Map의 npm 압축 파일에는 빌드한 JavaScript, 웹 화면, 실행 �
 | `tree-sitter.node`와 `tree-sitter-swift.node` | `tree-sitter` 0.22.4와 `tree-sitter-swift` 0.7.1의 MIT 사전 빌드입니다. 패키지의 `LICENSE`와 `tree-sitter`에 포함된 `vendor/tree-sitter/lib/src/unicode/LICENSE`에서 원래 고지를 확인할 수 있습니다. [Tree-sitter Node 릴리스](https://github.com/tree-sitter/node-tree-sitter/releases/tag/v0.22.4), [Swift 문법 라이선스 원문](licenses/tree-sitter-swift-0.7.1.txt) |
 | `tree-sitter.wasm` | `web-tree-sitter` 0.25.10에 포함된 WASM입니다. 이 패키지에 MIT `LICENSE`가 있습니다. [Tree-sitter 라이선스](https://github.com/tree-sitter/tree-sitter/blob/v0.25.10/LICENSE) |
 | `tree-sitter-swift-0.7.1.wasm` | 네이티브 파서를 쓸 수 없을 때 World Map이 `tree-sitter-swift` 0.7.1 릴리스에서 받고 SHA-256을 확인합니다. 해당 MIT 원문은 World Map의 npm 포장에도 실었습니다. [Swift 문법 릴리스](https://github.com/alex-pinkus/tree-sitter-swift/releases/tag/0.7.1), [Swift 문법 라이선스 원문](licenses/tree-sitter-swift-0.7.1.txt) |
+| `dist/source-prism.js` | 코드 원문 구문 강조에 쓰는 Prism 1.30.0의 선택 컴포넌트와 MIT 원문을 한 파일로 포장합니다. [Prism 라이선스](https://github.com/PrismJS/prism/blob/v1.30.0/LICENSE) |
 
 Tree-sitter와 Swift 문법의 npm 패키지는 다른 플랫폼용 사전 빌드도 포함합니다. `web-tree-sitter`에는 기본 파일 외에 `lib/`와 `debug/`에 WASM 파일이 있으며, 해당 패키지의 원본 고지를 따릅니다.
 

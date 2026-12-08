@@ -76,7 +76,7 @@ export async function startChatServer(project: string, root: string) {
     }
     if (match[2] === "/api/chat" && (request.method === "GET" || request.method === "POST")) {
       const catalog = channel.taskRoot && url.searchParams.has("task") ? await catalogFor(channel.taskRoot) : undefined;
-      await handleChatRequest(chats, catalog?.chatTarget, url, request, response);
+      await handleChatRequest(chats, catalog?.chatTarget, channel.taskRoot, url, request, response);
       return;
     }
     throw new RequestError(404, "AI 대화 요청의 경로를 확인해 주세요.");

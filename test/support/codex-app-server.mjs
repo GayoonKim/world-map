@@ -210,17 +210,27 @@ async function handle(line, client) {
       assert.match(text, /진행 메시지의 첫 줄을 '작업 제목: 사진 업로드 계획 오류 확인'/);
       assert.match(text, /기준값과 단위, 경계값/);
       assert.match(text, /파일 경로와 함수명은 사용자가 코드 위치를 요청했거나/);
-      assert.match(text, /detailFlow가 가리키는 detailFlows 항목에 id, entry, steps, links/);
-      assert.match(text, /공통 계획의 detailFlows는 initial 안에, 세부 계획의 detailFlows는 파일 최상위/);
-      assert.match(text, /execution의 mode에 serial 또는 parallel/);
+      const taskPlan = thread.cwd === project ? undefined
+        : JSON.parse(await readFile(join(thread.cwd, "worldmap-task.json"), "utf8"));
+      thread.hasReviewInstructions = !taskPlan || taskPlan.schemaVersion === 2;
+      if (thread.hasReviewInstructions) {
+        assert.match(text, /설명형 공통 계획은 schemaVersion 2/);
+        assert.match(text, /path에는 app처럼 작업 폴더 안에서 해당 저장소의 전용 worktree를 만들 하위 폴더 이름/);
+        assert.match(text, /review.examples와 review.acceptance/);
+        assert.match(text, /공통 JSON을 한 번에 교체/);
+        if (taskPlan) assert.ok(text.includes(join(thread.cwd, "worldmap-task.json")));
+      } else {
+        assert.match(text, /detailFlow가 가리키는 detailFlows 항목에 id, entry, steps, links/);
+        assert.match(text, /공통 계획의 detailFlows는 initial 안에, 세부 계획의 detailFlows는 파일 최상위/);
+        assert.match(text, /execution의 mode에 serial 또는 parallel/);
+      }
       assert.match(text, /implementation 배열에 실제 수정할 저장소의 작업 공간만 \{workspace, baseCommit\}/);
       const includesFlow = text.includes("task, workspace, file, declaration");
       thread.flowLocation = undefined;
       if (includesFlow) {
         assert.notEqual(thread.cwd, project);
         assert.match(text, /workspaces.*시작 함수/);
-        const plan = JSON.parse(await readFile(join(thread.cwd, "worldmap-task.json"), "utf8"));
-        thread.flowLocation = taskFlowRequestPath(project, plan.id);
+        thread.flowLocation = taskFlowRequestPath(project, taskPlan.id);
         assert.ok(text.includes(JSON.stringify(thread.flowLocation)));
         thread.explicitFlowRequest = text.includes("그래프 표시를 명시적으로 요청한 경우에만");
       } else if (thread.cwd !== project) assert.match(text, /기존 코드의 실제 그래프가 필요하면 전체 지도/);
@@ -264,6 +274,97 @@ async function handle(line, client) {
       turn.items.push(user);
       notify("item/completed", { ...turnParams, item: user });
       notify("thread/tokenUsage/updated", { ...turnParams, tokenUsage: { modelContextWindow: 1_000, last: { totalTokens: 250 } } });
+      if (text === "검색 입력 개선 계획을 작성해 줘.") {
+        assert.equal(thread.cwd, project);
+        assert.ok(thread.hasReviewInstructions);
+        const folder = join(root, "tasks", "search");
+        const baseCommit = (await readFile(join(root, "review-base-commit"), "utf8")).trim();
+        await mkdir(folder, { recursive: true });
+        await writeFile(join(folder, "worldmap-plan-search.json"), JSON.stringify({
+          id: "search", summary: "검색 입력 처리와 회귀 검증을 함께 계획합니다.",
+          changes: [{ id: "input", reason: "중복 검색 요청을 줄입니다." }],
+        }));
+        await writeFile(join(folder, "worldmap-task.json"), JSON.stringify({
+          schemaVersion: 2, id: "search", title: "검색 입력 개선",
+          workspaces: [{ id: "app", repositoryId: "photo-repo", path: "app" }],
+          implementation: [{ workspace: "app", baseCommit }],
+          phases: [{ id: "search", title: "검색 입력", file: "worldmap-plan-search.json", dependsOn: [] }],
+          review: {
+            change: "검색창에 연속 입력하면 마지막 검색어의 결과를 표시합니다.",
+            intent: "입력할 때마다 발생하는 검색 요청을 줄입니다.",
+            approach: {
+              technology: "`Swift` `Combine` `debounce`",
+              method: "마지막 입력 뒤 `300ms`를 기다립니다.",
+              architectureImpact: "검색 모델이 검색 요청을 보낼 시점을 결정합니다.",
+              reason: "입력 중 요청을 줄입니다.",
+              alternatives: [{
+                name: "대기 작업을 `Task`로 관리",
+                intent: "새 입력마다 대기를 취소하고 300ms 뒤에 마지막 검색어를 전달합니다.",
+                architectureImpact: "검색 모델이 현재 작업과 취소 시점을 관리합니다.",
+                advantages: "대기와 검색을 한 작업으로 제어할 수 있습니다.",
+                disadvantages: "모델 종료 시 작업 취소를 추가로 처리합니다.",
+                tradeoff: "요청 수명을 직접 제어하려면 작업 상태와 취소 경로를 관리해야 합니다.",
+              }, {
+                name: "Combine `debounce`",
+                selected: true,
+                intent: "입력이 멈추면 300ms 뒤에 검색합니다.",
+                architectureImpact: "기존 검색어 구독에 대기 처리를 추가합니다.",
+                advantages: "기존 검색 함수와 입력 흐름을 재사용합니다.",
+                disadvantages: "시작된 검색의 취소는 별도 처리입니다.",
+                tradeoff: "검색 호출 시점만 제어합니다.",
+              }, {
+                name: "타이머 재설정",
+                intent: "새 입력마다 타이머를 다시 예약합니다.",
+                architectureImpact: "검색 모델에 타이머를 관리할 책임이 추가됩니다.",
+                advantages: "기존 입력 이벤트를 재사용합니다.",
+                disadvantages: "모델 종료 시 타이머를 해제해야 합니다.",
+                tradeoff: "대기 규칙을 직접 제어하고 타이머 수명도 관리합니다.",
+              }, {
+                name: "일정 간격으로 제한",
+                intent: "입력 중에는 정해진 간격마다 최신 검색어로 검색합니다.",
+                architectureImpact: "검색어 구독에서 검색 호출 주기를 제한합니다.",
+                advantages: "계속 입력해도 중간 결과를 볼 수 있습니다.",
+                disadvantages: "입력 중에 검색 요청이 나갑니다.",
+                tradeoff: "중간 결과를 얻고 입력 중에도 검색 요청이 발생합니다.",
+              }, {
+                name: "검색 버튼으로 실행",
+                intent: "사용자가 검색 버튼을 누르면 현재 검색어로 검색합니다.",
+                architectureImpact: "검색 버튼을 기존 검색 함수에 연결합니다.",
+                advantages: "사용자가 요청 시점을 직접 결정합니다.",
+                disadvantages: "검색하려면 버튼을 눌러야 합니다.",
+                tradeoff: "불필요한 요청을 줄이면서 검색 호출을 수동 조작에 맡깁니다.",
+              }],
+            },
+            examples: ["고양이까지 입력하면 300ms 뒤에 한 번 검색합니다."],
+            analogy: "입력할 때마다 타이머를 처음부터 맞춥니다.",
+            acceptance: ["300ms 안에 연속 입력하면 마지막 검색어만 요청합니다."],
+          },
+        }));
+        await complete(thread, turn, "검색 입력 개선 계획을 작성했습니다.");
+        return;
+      }
+      if (text === "검색 대기를 300ms에서 500ms로 바꿔줘.") {
+        assert.equal(thread.cwd, join(root, "tasks", "search"));
+        assert.ok(thread.hasReviewInstructions);
+        const path = join(thread.cwd, "worldmap-task.json");
+        const contents = await readFile(path, "utf8");
+        const plan = JSON.parse(contents);
+        plan.review.approach.method = "마지막 입력 뒤 `500ms`를 기다립니다.";
+        for (const option of plan.review.approach.alternatives ?? []) option.intent = option.intent.replace("300ms", "500ms");
+        plan.review.examples = ["고양이까지 입력하면 500ms 뒤에 한 번 검색합니다."];
+        plan.review.acceptance = ["500ms 안에 연속 입력하면 마지막 검색어만 요청합니다."];
+        const temporary = path + ".tmp";
+        await writeFile(temporary, JSON.stringify(plan));
+        await rename(temporary, path);
+        await complete(thread, turn, "검색 대기를 500ms로 바꿨습니다.");
+        return;
+      }
+      if (text === "검토 전 구현 승인 확인") {
+        assert.ok(thread.hasReviewInstructions);
+        assert.equal(thread.preparation, null);
+        await complete(thread, turn, "가운데에서 최신 계획을 검토해 주세요.");
+        return;
+      }
       if (text === "이 변경을 이제 코드에 반영해 줘.") {
         assert.ok(thread.preparation);
         const { route, planVersion } = thread.preparation;
@@ -275,20 +376,24 @@ async function handle(line, client) {
           assert.equal(response.status, 200);
           return response.json();
         };
-        const initial = await view();
-        assert.equal(initial.planVersion, planVersion);
-        if (initial.status !== "ready") {
+        let current = await view();
+        assert.equal(current.planVersion, planVersion);
+        if (current.status !== "ready") {
           const response = await fetch(url, { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
             body: JSON.stringify({ planVersion }) });
           assert.equal(response.status, 202);
           const deadline = Date.now() + 5_000;
-          let current = await view();
+          current = await view();
           while (current.status === "preparing" && Date.now() < deadline) {
             await wait(40);
             current = await view();
           }
-          assert.equal(current.status, "ready");
         }
+        if (current.status === "failed") {
+          await complete(thread, turn, current.error);
+          return;
+        }
+        assert.equal(current.status, "ready");
         await record({ method: "implementation-prepared", threadId: thread.id, planVersion });
         await complete(thread, turn, "이 작업의 전용 공간을 준비했습니다.");
         return;

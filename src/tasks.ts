@@ -39,6 +39,7 @@ export interface TaskChatTarget {
   id: string;
   folder: string;
   canCompareCurrent: boolean;
+  hasReview?: boolean;
   planVersion?: string;
 }
 
@@ -111,7 +112,7 @@ function phaseSequence(plan: TaskPlan, phases: TaskEntry["phases"], chosen: stri
   });
 }
 
-function legacyChangesExistingBehavior(plan: TaskPlan, phases: TaskEntry["phases"]): boolean {
+function legacyChangesExistingBehavior(plan: TaskPlan & { review?: never }, phases: TaskEntry["phases"]): boolean {
   const initialSteps = new Map(plan.initial.steps.map(step => [step.id, step]));
   const initialLinks = new Map(plan.initial.links.map(link => [link.id, link]));
   const candidates = new Set<string>();
@@ -169,7 +170,7 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
       const value = await readJson(root, join(folder, file), source => {
         legacyDigest.update(JSON.stringify([file, source]));
       });
-      phases.set(id, parsePhasePlan(value, id));
+      phases.set(id, parsePhasePlan(value, id, plan.review ? "review" : "flow"));
       const phase = value as { changes: Record<string, unknown>[] };
       const implementation = { ...phase, changes: phase.changes.map(({ pullRequests, ...change }) => change) };
       digest.update(JSON.stringify([file, implementation], (_key, value) => {
@@ -185,7 +186,7 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   const completionVersion = legacyDigest.copy().digest("hex");
   const hasImplementation = Boolean(plan.implementation?.length);
   const details = [...phases.values()].filter((phase): phase is PhasePlan => typeof phase !== "string");
-  const targets = [...plan.initial.targets, ...details.flatMap(phase => phase.targets)];
+  const targets = [...(plan.initial?.targets ?? []), ...details.flatMap(phase => phase.targets)];
   const preferred = new Set(details.map(phase => phase.currentFlowTarget));
   const locations = new Map<string, { name: string; file: string }>();
   const addLocation = ({ name, file }: { name: string; file: string }) => {
@@ -193,14 +194,15 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   };
   for (const target of targets) if (preferred.has(target.id)) addLocation(target);
   for (const target of targets) addLocation(target);
-  const changes = [...new Set(details.map(phase => phase.summary))].slice(0, 3);
+  const changes = plan.review ? [plan.review.change] : [...new Set(details.map(phase => phase.summary))].slice(0, 3);
   return { plan, phases, completionVersion, planVersion: hasImplementation ? digest.digest("hex") : undefined,
     legacyPlanVersion: hasImplementation ? legacyDigest.digest("hex") : undefined, item: {
     key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
     hasImplementation,
+    ...(plan.review && { hasReview: true }),
     summary: { changes, locations: [...locations.values()] },
-    canCompareCurrent: plan.changesExistingBehavior ?? legacyChangesExistingBehavior(plan, phases),
+    canCompareCurrent: !plan.review && (plan.changesExistingBehavior ?? legacyChangesExistingBehavior(plan, phases)),
   } };
 }
 
@@ -299,7 +301,10 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
       throw new Error("공통 계획에 수정 대상과 기준 커밋을 지정한 뒤 다시 시도해 주세요.");
     }
     const { plan } = entry;
-    for (const phase of plan.phases) composePreview(plan, phaseSequence(plan, entry.phases, phase.id));
+    for (const phase of plan.phases) {
+      const sequence = phaseSequence(plan, entry.phases, phase.id);
+      if (!plan.review) composePreview(plan, sequence);
+    }
     return { entry, prepared: { key, id, folder, planVersion: entry.planVersion, legacyPlanVersion: entry.legacyPlanVersion,
       targets: plan.implementation!.map(target => ({
         ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
@@ -312,7 +317,8 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     chatTarget(key, id) {
       const entry = entries.get(key);
       if (!error && entry?.plan?.id === id && !entry.item.error) {
-        return { key, id, folder: join(root, key), canCompareCurrent: entry.item.canCompareCurrent, planVersion: entry.planVersion };
+        return { key, id, folder: join(root, key), canCompareCurrent: entry.item.canCompareCurrent,
+          hasReview: entry.item.hasReview, planVersion: entry.planVersion };
       }
     },
     canCompareCurrent(task) {
@@ -322,7 +328,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     currentFlowStart(task, phase) {
       if (error) return;
       for (const entry of entries.values()) {
-        if (entry.plan?.id !== task || entry.item.error || !entry.item.canCompareCurrent) continue;
+        if (entry.plan?.id !== task || entry.plan.review || entry.item.error || !entry.item.canCompareCurrent) continue;
         const selected = phase ?? entry.plan.phases[0].id;
         const plan = entry.phases.get(selected);
         if (!plan || typeof plan === "string" || !plan.currentFlowTarget) return;
@@ -343,6 +349,15 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
       const entry = entries.get(key);
       if (!entry) return { preview: null, error: "해당 작업을 찾을 수 없습니다." };
       if (entry.item.error || !entry.plan) return { preview: null, error: entry.item.error };
+      if (entry.plan.review) {
+        if (error) return { preview: null, error };
+        try {
+          for (const phase of entry.plan.phases) phaseSequence(entry.plan, entry.phases, phase.id);
+        } catch (error) {
+          return { preview: null, error: (error as Error).message };
+        }
+        return { preview: null, review: entry.plan.review, planVersion: entry.planVersion };
+      }
       try {
         const phases = phaseSequence(entry.plan, entry.phases, id);
         return { preview: composePreview(entry.plan, phases), planVersion: entry.planVersion, error };

@@ -189,7 +189,7 @@ function approvalCard(approval: Approval, answer: (choice: number) => void): HTM
 
 export function showChat(
   graphEvents: EventTarget, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
-): (task?: TaskItem) => void {
+): (task?: TaskItem, reviewedPlan?: string) => void {
   const workspace = get("workspace");
   if (workspace.dataset.chatEnabled !== "true") return () => {};
   const independent = workspace.dataset.chatIndependent === "true";
@@ -203,6 +203,15 @@ export function showChat(
   const status = get("chat-status");
   const output = get("chat-messages");
   const scroll = get("chat-scroll");
+  const nearChatEnd = (height = scroll.clientHeight) => scroll.scrollHeight - scroll.scrollTop - height < 48;
+  let previousChatHeight = scroll.clientHeight;
+  new ResizeObserver(() => {
+    const height = scroll.clientHeight;
+    if (height && height < previousChatHeight && nearChatEnd(previousChatHeight)) {
+      scroll.scrollTop = scroll.scrollHeight;
+    }
+    previousChatHeight = height;
+  }).observe(scroll);
   const approvals = get("chat-approvals");
   const working = get("chat-working");
   const awaiting = get<HTMLButtonElement>("chat-awaiting");
@@ -243,6 +252,7 @@ export function showChat(
   form.before(remoteFailure);
   const messageState = new WeakMap<Element, string>();
   let selected: TaskItem | undefined;
+  let reviewedPlan: string | undefined;
   let scope = "";
   let epoch = 0;
   let read = 0;
@@ -289,7 +299,7 @@ export function showChat(
   }
 
   function draw(): void {
-    const nearEnd = scroll.scrollHeight - scroll.scrollTop - scroll.clientHeight < 48;
+    const nearEnd = nearChatEnd();
     const invalid = selected && (!selected.id || selected.error);
     const attempt = streamAttempt || chatAttempt;
     const canAct = chatConnected() && !posting;
@@ -570,7 +580,7 @@ export function showChat(
       const { id, key, title, summary } = selected;
       completions.set(completion, { task: { key, title, summary }, id, sending: true });
     }
-    void post({ action: "send", text, completion }, () => {
+    void post({ action: "send", text, completion, reviewedPlan }, () => {
       if (origin === scope && input.value === text) input.value = "";
       else if (drafts.get(origin) === text) drafts.delete(origin);
     }, message => {
@@ -722,8 +732,12 @@ export function showChat(
     const change = selection.startsWith("mode:") ? { action: "permission-mode", mode: selection.slice(5) } :
       { action: "permission-profile", profile: selection.slice(8) };
     permissionError.textContent = "";
-    void post({ ...change, threadId: list.threadId }, result => {
-      showPermissionProfiles({ ...list, current: result.permissionProfile, currentMode: result.permissionMode, next: result.permissionNext });
+    void post({ ...change, threadId: list.threadId }, () => {
+      queueMicrotask(() => {
+        if (!permissionPicker.open) return;
+        permissionPicker.close();
+        permissionButton.focus();
+      });
     }, message => { permissionError.textContent = message; });
   });
   fresh.addEventListener("click", () => void post({ action: "new" }));
@@ -778,7 +792,8 @@ export function showChat(
   draw();
   if (independent) void connectIndependent();
   else observe(graphEvents);
-  return (task) => {
+  return (task, planVersion) => {
+    reviewedPlan = planVersion;
     const next = task ? JSON.stringify([task.key, task.id, Boolean(task.error)]) : "";
     selected = task;
     showRemoteFailure();

@@ -1,7 +1,7 @@
 import type { CurrentFlowView, FlowDiagram } from "./graph.js";
 import { showFloatingWindow } from "./source-window-browser.js";
 import type { CompletedTask, PlanDetailPreview, PlanEffectReference, PlanPreview, TaskItem, TaskList, TaskPreview,
-  WorkspacePreparationView } from "./plan.js";
+  TaskReview, TaskReviewAlternative, WorkspacePreparationView } from "./plan.js";
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const taskViewKey = ({ key, id }: Pick<TaskItem, "key" | "id">): string => JSON.stringify([key, id]);
@@ -28,6 +28,68 @@ function paragraph(text: string): HTMLParagraphElement {
   element.className = "task-summary";
   element.textContent = text;
   return element;
+}
+
+function renderReviewText(element: HTMLElement, text: string, codeByDefault = false): void {
+  const parts = text.split(/(?<!`)`([^`\r\n]+)`(?!`)/u);
+  const content = document.createDocumentFragment();
+  for (const [index, part] of parts.entries()) {
+    if (index % 2 === 1 || (codeByDefault && parts.length === 1)) {
+      const code = document.createElement("code");
+      code.textContent = part;
+      content.append(code);
+    } else {
+      content.append(part);
+    }
+  }
+  element.replaceChildren(content);
+}
+
+type ReviewTableOption = { name: string } & Partial<TaskReviewAlternative>;
+
+function renderReviewTable(candidates: ReviewTableOption[]): HTMLElement {
+  const frame = document.createElement("div");
+  frame.className = "task-review-comparison";
+  const table = document.createElement("table");
+  const caption = table.createCaption();
+  caption.className = "visually-hidden";
+  caption.textContent = `후보 비교 (${candidates.map(({ name }) => name.replaceAll("`", "")).join(", ")})`;
+  const header = table.createTHead().insertRow();
+  const criteria = document.createElement("th");
+  criteria.scope = "col";
+  criteria.textContent = "검토 기준";
+  header.append(criteria);
+  for (const option of candidates) {
+    const heading = document.createElement("th");
+    heading.scope = "col";
+    renderReviewText(heading, option.name);
+    if (option.selected) {
+      heading.className = "task-review-choice";
+      const label = document.createElement("span");
+      label.className = "task-review-chosen";
+      label.textContent = "채택안";
+      heading.append(" ", label);
+    }
+    header.append(heading);
+  }
+  const body = table.createTBody();
+  for (const [label, field] of [
+    ["동작 방식", "intent"], ["아키텍처 영향", "architectureImpact"],
+    ["장점", "advantages"], ["단점", "disadvantages"], ["트레이드오프", "tradeoff"],
+  ] as const) {
+    const row = body.insertRow();
+    const term = document.createElement("th");
+    term.scope = "row";
+    term.textContent = label;
+    row.append(term);
+    for (const option of candidates) {
+      const cell = row.insertCell();
+      cell.classList.toggle("task-review-choice", Boolean(option.selected));
+      renderReviewText(cell, option[field] ?? "미기록");
+    }
+  }
+  frame.append(table);
+  return frame;
 }
 
 type TaskDiagram = PlanPreview | FlowDiagram | PlanDetailPreview;
@@ -481,7 +543,7 @@ function draw(key: string, selections: Map<string, string>, preview?: PlanPrevie
 }
 
 export function showTaskPreviews(
-  events: EventTarget, selectChat: (task?: TaskItem) => void, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
+  events: EventTarget, selectChat: (task?: TaskItem, reviewedPlan?: string) => void, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
   flowView: string, codeWindow: { open: (target: TaskSourceTarget) => void; close: () => void },
 ): (names: Map<string, string>) => void {
   const navigation = get("task-list");
@@ -512,6 +574,8 @@ export function showTaskPreviews(
   const notice = get("task-preview-error");
   const spinner = get("task-preview-spinner");
   const plannedPanel = get("task-planned-panel");
+  const alternativesPanel = get("task-review-alternatives");
+  const alternativeTables = get("task-review-alternative-tables");
   const currentPanel = get("task-current-panel");
   const flowViews = get("task-flow-views");
   const showPlanned = get<HTMLButtonElement>("show-planned-flow");
@@ -541,12 +605,39 @@ export function showTaskPreviews(
   const showingCurrentFor = new Set<string>();
   const pendingModes = new Map<string, boolean>();
   const lastPhaseFor = new Map<string, string>();
-  const cache = new Map<string, PlanPreview>();
+  const cache = new Map<string, Pick<TaskPreview, "preview" | "review">>();
   const planSelections = new Map<string, string>();
   let drawn: { key: string; preview?: PlanPreview; diagram?: FlowDiagram; missing?: boolean;
     comparison?: { scope: string; references: Set<string> } } | undefined;
   let comparedNode: { scope: string; reference: string; plannedStep?: string } | undefined;
   let revealComparison: "planned" | "current" | undefined;
+  let reviewComparison: { approach: TaskReview["approach"]; groupSize: number } | undefined;
+
+  function showReviewComparisons(approach: TaskReview["approach"]): void {
+    const options = approach.alternatives ?? [];
+    const hasChoice = options.some(option => option.selected);
+    alternativesPanel.hidden = options.length === 0 || (hasChoice && options.length === 1);
+    const groupSize = alternativesPanel.clientWidth >= 660 ? 3 : 2;
+    if (reviewComparison?.approach === approach && reviewComparison.groupSize === groupSize) return;
+    reviewComparison = { approach, groupSize };
+    if (alternativesPanel.hidden) {
+      alternativeTables.replaceChildren();
+      return;
+    }
+    const candidates = hasChoice ? options : [
+      { name: approach.technology, intent: approach.method, architectureImpact: approach.architectureImpact, selected: true },
+      ...options,
+    ];
+    const tables = document.createDocumentFragment();
+    for (let index = 0; index < candidates.length; index += groupSize) {
+      tables.append(renderReviewTable(candidates.slice(index, index + groupSize)));
+    }
+    alternativeTables.replaceChildren(tables);
+  }
+
+  new ResizeObserver(([entry]) => {
+    if (entry?.contentRect.width && reviewComparison) showReviewComparisons(reviewComparison.approach);
+  }).observe(alternativesPanel);
 
   function showCompletion(): void {
     if (base.hidden) return;
@@ -633,7 +724,7 @@ export function showTaskPreviews(
   function showPlannedGraph(): void {
     if (!selected) return;
     const key = JSON.stringify([selected.key, selected.id, selected.phase]);
-    const preview = cache.get(key);
+    const preview = cache.get(key)?.preview ?? undefined;
     const start = preview?.currentFlowStart;
     const location = current.location;
     const diagram = start?.previewSource && location && location.task === selected.id && start.basis === current.basis &&
@@ -664,13 +755,13 @@ export function showTaskPreviews(
   }
 
   function showPreparation(): void {
-    approvalPanel.hidden = !selected?.hasImplementation;
+    approvalPanel.hidden = chatEnabled || !selected?.hasImplementation;
     if (approvalPanel.hidden) return;
     const preparing = sendingApprovals.has(taskViewKey(selected!)) || preparation?.status === "preparing";
     const ready = preparation?.status === "ready" && preparation.planVersion === reviewedPlan;
     const retry = preparation?.status === "failed";
     approve.textContent = retry ? "작업 공간 준비 다시 시도" : "구현 승인";
-    approve.hidden = chatEnabled || Boolean(ready);
+    approve.hidden = Boolean(ready);
     approve.disabled = Boolean(!flowConnected || preparing || !reviewedPlan || preparation?.planVersion !== reviewedPlan);
     preparationSpinner.hidden = !preparing;
     approvalTargets.replaceChildren(...(preparation?.workspaces ?? []).map(({ repository, path, baseCommit }) => {
@@ -687,7 +778,7 @@ export function showTaskPreviews(
 
   async function refreshPreparation(): Promise<void> {
     const task = selected;
-    if (!task?.id || !task.hasImplementation) return;
+    if (chatEnabled || !task?.id || !task.hasImplementation) return;
     const request = ++preparationRequest;
     const params = new URLSearchParams({ task: task.key, id: task.id });
     try {
@@ -728,6 +819,42 @@ export function showTaskPreviews(
     }
   });
 
+  function showPlan(): void {
+    const task = selected;
+    if (!task) return;
+    const entry = cache.get(JSON.stringify([task.key, task.id, task.phase]));
+    const review = task.hasReview ? entry?.review : undefined;
+    get("task-review").hidden = !review;
+    if (!task.hasReview) {
+      showPlannedGraph();
+      return;
+    }
+    if (!review) return;
+    renderReviewText(get("task-review-change"), review.change);
+    renderReviewText(get("task-review-technology"), review.approach.technology, true);
+    renderReviewText(get("task-review-method"), review.approach.method);
+    renderReviewText(get("task-review-reason"), review.approach.reason);
+    for (const [id, text] of [
+      ["task-review-intent", review.intent], ["task-review-architecture", review.approach.architectureImpact],
+    ] as const) {
+      const note = get(id);
+      note.hidden = text === undefined;
+      renderReviewText(note.querySelector("p")!, text ?? "");
+    }
+    showReviewComparisons(review.approach);
+    get("task-review-analogy").hidden = !review.analogy;
+    renderReviewText(get("task-review-analogy-text"), review.analogy ?? "");
+    for (const [id, texts] of [
+      ["task-review-examples", review.examples], ["task-review-acceptance", review.acceptance],
+    ] as const) {
+      get(id).replaceChildren(...texts.map(text => {
+        const item = document.createElement("li");
+        renderReviewText(item, text);
+        return item;
+      }));
+    }
+  }
+
   function currentView(): void {
     const task = selected;
     const canCompare = task?.canCompareCurrent === true;
@@ -744,7 +871,7 @@ export function showTaskPreviews(
     showPlanned.setAttribute("aria-pressed", String(!active));
     showCurrent.setAttribute("aria-pressed", String(active));
     get("flow-location-error").textContent = canCompare && !current.location ? current.error ?? "" : "";
-    showPlannedGraph();
+    showPlan();
     if (!canCompare && (flowViews.contains(focus) || currentPanel.contains(focus))) {
       plannedPanel.focus({ preventScroll: true });
     }
@@ -936,7 +1063,10 @@ export function showTaskPreviews(
     taskMap.hidden = back.hidden = false;
     map.setAttribute("aria-labelledby", "task-title");
     get("task-title").textContent = task.title;
-    phases.hidden = task.phases.length < 2;
+    taskMap.toggleAttribute("data-review", task.hasReview === true);
+    get("task-title").classList.toggle("visually-hidden", !task.hasReview);
+    plannedPanel.setAttribute("aria-label", task.hasReview ? "작업 계획" : "예정 흐름");
+    phases.hidden = task.hasReview || task.phases.length < 2;
     replaceNavigation(phases, task.phases.map(({ id, title }) => button(title, id, phase?.id === id, () => {
       showingCurrentFor.delete(taskViewKey(task));
       open(task, id);
@@ -956,10 +1086,11 @@ export function showTaskPreviews(
       if (number !== previewRequest) return;
       spinner.hidden = true;
       if (result.stale) { void refresh(); return; }
-      if (result.preview) {
-        cache.set(key, result.preview);
-        showPlannedGraph();
+      if (result.preview || result.review) {
+        cache.set(key, result);
+        showPlan();
         reviewedPlan = result.planVersion;
+        if (task.hasReview) selectChat(task, reviewedPlan);
         showPreparation();
       }
       if (result.error) showError(result.error);
