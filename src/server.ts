@@ -12,11 +12,8 @@ import { ChatService, validCompletionRequest } from "./chat.js";
 import { handleChatRequest } from "./chat-http.js";
 import { connectChatServer, independentCodexSupported } from "./codex-transport.js";
 import { json, readJsonInput, RequestError } from "./local-http.js";
-import { openCurrentFlow } from "./current-flow.js";
-import { projectKeyFlow, watchProjectFlow } from "./project-flow.js";
 import { readCodeSearch, readGraph } from "./database.js";
-import type { AnalysisRequest, AnalysisResult, FlowBases, GroupView, HttpConnection, HttpFact, ProjectFlowLocation, PublishedImplementation, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
-import { flowBasisForFile, relativePath } from "./plan.js";
+import type { AnalysisRequest, AnalysisResult, GroupView, HttpConnection, HttpFact, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
 import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
 import { isAnalyzedSource, isProtected } from "./sources.js";
@@ -60,10 +57,9 @@ const staticFiles = new Map([
   ["/chat-browser.js", [new URL("./chat-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
 ] as const);
 
-interface PublishedDatabase extends FlowBases {
+interface PublishedDatabase {
   commit?: string;
   publication: string;
-  flowBasis: string;
   path: string;
   http: HttpFact[];
   requests: Promise<unknown>;
@@ -209,7 +205,7 @@ async function registerRepository(input: string, branch?: string): Promise<{ rep
     }
   } else await persist(repository);
   repositories.set(repository.state.id, repository);
-  currentFlow?.catalogChanged();
+
   return { repository, existing: false };
 }
 
@@ -221,7 +217,7 @@ function emitEvent(event: string, data: unknown = {}): void {
 
 function emit(state: RepositoryState): void {
   emitEvent("repository", { id: state.id, status: state.status });
-  currentFlow?.repositoryChanged(state.id);
+
 }
 
 const chatEnabled = process.argv.slice(2).includes("--codex-chat");
@@ -230,10 +226,6 @@ const chats = chatEnabled && !independentChat
   ? new ChatService(project, (target, all, completion) => emitEvent("chat", { taskId: target?.id ?? null, all, completion })) : undefined;
 let tasks: TaskCatalog | undefined;
 let tasksError: string | undefined;
-let currentFlow: Awaited<ReturnType<typeof openCurrentFlow>> | undefined;
-let currentFlowError: string | undefined;
-let projectFlow: Awaited<ReturnType<typeof watchProjectFlow>> | undefined;
-const validFlowView = (id: unknown): id is string => typeof id === "string" && /^[0-9a-f-]{36}$/i.test(id);
 const preparation = workspacePreparation(config, id => repositories.get(id)?.state.path, async (repository, ...args) => {
   const { stdout } = await execGit("git", ["-c", "core.hooksPath=" + (process.platform === "win32" ? "NUL" : "/dev/null"),
     "-c", "submodule.recurse=false", "-C", repository, ...args], {
@@ -418,8 +410,8 @@ async function prepareWatcher(repository: Entry): Promise<boolean> {
   }
 }
 
-async function runAnalysis(request: AnalysisRequest, cancellation?: AbortSignal): Promise<Extract<AnalysisResult, { ok: true }>> {
-  const signal = cancellation ? AbortSignal.any([shutdown.signal, cancellation]) : shutdown.signal;
+async function runAnalysis(request: AnalysisRequest): Promise<Extract<AnalysisResult, { ok: true }>> {
+  const signal = shutdown.signal;
   signal.throwIfAborted();
   if (activeAnalyses >= analysisLimit) await new Promise<void>((resume, reject) => {
     const ready = () => { signal.removeEventListener("abort", abort); resume(); };
@@ -516,7 +508,7 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
         const nextConnections = matchHttp(Array.from(repositories.values(), (item) => ({
           id: item.state.id, facts: item === repository ? http : item.database?.http ?? [],
         })));
-        repository.database = { publication: analysisId, commit, flowBasis: result.flowBasis, flowBases: result.flowBases,
+        repository.database = { publication: analysisId, commit,
           path: databasePath, http, requests: Promise.resolve() };
         connections = nextConnections;
         if (previous) retire(previous);
@@ -627,23 +619,6 @@ function readPublished<T>(database: PublishedDatabase, read: (path: string) => P
   return reading;
 }
 
-async function readImplementation(repository: Entry, target: string | Pick<ProjectFlowLocation, "file" | "declaration">,
-  publication?: string, signal?: AbortSignal): Promise<PublishedImplementation> {
-  const { database, rootIdentity } = repository;
-  const changed = () => new RequestError(409, "소스 또는 공개본이 바뀌었습니다. 새 분석 결과에서 상세를 확인해 주세요.");
-  if (!database || (publication && database.publication !== publication) || !rootIdentity || repository.state.watch) throw changed();
-  const result = await readPublished(database, databasePath => runAnalysis({
-    target, databasePath, analysisId: randomUUID(), mode: "implementation", sourcePath: repository.state.path, rootIdentity,
-  }, signal));
-  if (!("implementation" in result) || !result.implementation || repository.database !== database || repository.state.watch) throw changed();
-  if (result.implementation === "missing" || !result.node) {
-    throw new RequestError(404, "공개본에서 분석할 함수의 구현을 하나로 확인할 수 없습니다.");
-  }
-  const flowBasis = result.implementation.path && flowBasisForFile(database, result.implementation.path);
-  if (!flowBasis) throw changed();
-  return { publication: database.publication, flowBasis, node: result.node, diagram: result.implementation };
-}
-
 async function readGroup(): Promise<GroupView> {
   // 조회를 시작할 때 공개된 그래프와 연결을 함께 잡아 두고 각 DB의 읽기를 등록한다.
   const currentConnections = connections;
@@ -741,14 +716,11 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       return;
     }
     if (route === "/api/events") {
-      const view = url.searchParams.get("flowView");
-      if (view !== null && !validFlowView(view)) throw new RequestError(400, "작업 화면을 다시 열어 주세요.");
-      const disconnectFlow = view ? currentFlow?.connect(view) : undefined;
       response.writeHead(200, { "Content-Type": "text/event-stream", "Cache-Control": "no-cache" });
       listeners.add(response);
       response.write(`event: worldmap\ndata: ${projectId}:${runId}\n\n`);
       const heartbeat = setInterval(() => response.write(": heartbeat\n\n"), 15_000);
-      response.once("close", () => { clearInterval(heartbeat); listeners.delete(response); disconnectFlow?.(); });
+      response.once("close", () => { clearInterval(heartbeat); listeners.delete(response); });
       return;
     }
     if (route === "/api/graph") {
@@ -796,110 +768,19 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       json(response, 200, { publication, node, ...result.source } satisfies PublishedSource);
       return;
     }
-    if (route === "/api/implementation") {
-      const node = url.searchParams.get("node");
-      const publication = url.searchParams.get("publication");
-      const file = url.searchParams.get("file");
-      const declaration = url.searchParams.get("declaration");
-      if (!repositoryId || (node ? !publication || node.length > 8192 : !file || !declaration || declaration.length > 8192)) {
-        throw new RequestError(400, "지도에서 저장소와 함수 노드를 다시 선택해 주세요.");
-      }
-      if (!entry) throw new RequestError(404, "선택한 저장소를 찾을 수 없습니다.");
-      try {
-        const target = node || { file: relativePath(file, "파일"), declaration: declaration! };
-        json(response, 200, await readImplementation(entry, target, publication ?? undefined));
-      } catch (error) {
-        if (error instanceof RequestError) throw error;
-        throw new RequestError(422, (error as Error).message);
-      }
-      return;
-    }
-    if (route === "/api/project-flow") {
-      const node = url.searchParams.get("node");
-      const publication = url.searchParams.get("publication");
-      const direct = repositoryId !== null || node !== null || publication !== null;
-      if (direct && (!repositoryId || !node || !publication || node.length > 8192)) {
-        throw new RequestError(400, "저장소와 검색 결과를 다시 선택해 주세요.");
-      }
-      const current = direct ? undefined : projectFlow?.view();
-      const location = current?.location;
-      const target = node ?? (location && { file: location.file, declaration: location.declaration });
-      if (!target) {
-        json(response, 200, { request: current?.request, error: current?.error });
-        return;
-      }
-      const requestId = current?.request;
-      const repository = repositories.get(repositoryId ?? location?.repository ?? "");
-      const database = repository?.database;
-      const rootIdentity = repository?.rootIdentity;
-      if (!repository) {
-        json(response, 200, { request: requestId, error: "그래프 요청에 지정된 등록 저장소를 찾을 수 없습니다." });
-        return;
-      }
-      if (direct && database?.publication !== publication) {
-        throw new RequestError(409, "공개본이 바뀌었습니다. 최신 검색 결과를 확인해 주세요.");
-      }
-      if (!database || !rootIdentity || repository.state.watch) {
-        const status = repository.state.status;
-        const waiting = status === "pending" || status === "analyzing" || repository.state.watch?.status === "recovering";
-        json(response, 200, waiting ? { request: requestId, pending: true } : {
-          request: requestId, error: "저장소의 최신 그래프가 준비된 뒤 확인해 주세요.",
-        });
-        return;
-      }
-      const base = { request: requestId, repository: repository.state.id, publication: database.publication };
-      try {
-        const result = await readPublished(database, databasePath => runAnalysis({
-          target, databasePath,
-          analysisId: randomUUID(), mode: "implementation", sourcePath: repository.state.path, rootIdentity,
-        }));
-        if ((!direct && current !== projectFlow?.view()) || database !== repository.database || repository.state.watch ||
-            !("implementation" in result) || result.implementation === null) {
-          throw new RequestError(409, "그래프 요청 또는 공개본이 바뀌었습니다.");
-        }
-        if (result.implementation === "missing") {
-          json(response, 200, { ...base, error: "현재 공개본에서 그래프의 시작 함수를 하나로 확인할 수 없습니다." });
-          return;
-        }
-        const overview = projectKeyFlow(result.implementation);
-        json(response, 200, { ...base, node: result.node, ...overview });
-      } catch (error) {
-        if (error instanceof RequestError) throw error;
-        json(response, 200, { ...base, error: (error as Error).message });
-      }
-      return;
-    }
     if (route === "/api/tasks") {
       json(response, 200, tasks?.list() ?? { tasks: [], revision: 0, error: tasksError });
       return;
     }
     if (route === "/api/task") {
       const task = url.searchParams.get("task");
-      const phase = url.searchParams.get("phase");
       const revision = url.searchParams.get("revision");
-      if (!task || !phase || !revision || !/^\d+$/.test(revision)) {
-        throw new RequestError(400, "최신 작업 목록에서 작업과 세부 계획을 선택해 주세요.");
+      if (!task || !revision || !/^\d+$/.test(revision)) {
+        throw new RequestError(400, "최신 작업 목록에서 작업을 선택해 주세요.");
       }
-      json(response, 200, tasks?.preview(task, phase, Number(revision)) ?? { preview: null, error: tasksError });
+      json(response, 200, tasks?.preview(task, Number(revision)) ?? { error: tasksError });
       return;
     }
-    if (route === "/api/current-flow") {
-      const view = url.searchParams.get("view");
-      if (view !== null && !validFlowView(view)) throw new RequestError(400, "작업 화면을 다시 열어 주세요.");
-      json(response, 200, currentFlow?.view(view ?? undefined) ?? { location: null, error: currentFlowError });
-      return;
-    }
-  }
-  if (request.method === "POST" && route === "/api/current-flow") {
-    const { view, revision, task, phase, compare } = await readJsonInput(request);
-    if (!validFlowView(view) || typeof revision !== "number" || !Number.isSafeInteger(revision) || revision < 0 ||
-        (task !== null && (typeof task !== "string" || !task.trim())) ||
-        (phase !== undefined && typeof phase !== "string") || (compare !== undefined && typeof compare !== "boolean")) {
-      throw new RequestError(400, "보고 있는 작업과 보기 선택을 확인해 주세요.");
-    }
-    currentFlow?.select(view, revision, typeof task === "string" ? { task, phase, compare } : undefined);
-    json(response, 200, currentFlow?.view(view) ?? { location: null, error: currentFlowError });
-    return;
   }
   if (route === "/api/chat" && (request.method === "GET" || request.method === "POST")) {
     if (!chats) throw new RequestError(404, "이 실행에서 Codex 대화가 열려 있지 않습니다.");
@@ -947,40 +828,13 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
 }
 
 await loadRegistration();
-projectFlow = await watchProjectFlow(config, () => emitEvent("project-flow")).catch(() => {
-  console.error("프로젝트 그래프 요청 파일을 감시할 수 없습니다.");
-  return undefined;
-});
 try {
   tasks = await openTaskCatalog(project, config, process.argv.slice(2), () => {
     emitEvent("tasks");
-    currentFlow?.catalogChanged();
+
   });
 } catch (error) {
   tasksError = `작업 폴더를 열 수 없습니다. ${(error as Error).message}`;
-}
-if (tasks) {
-  try {
-    currentFlow = await openCurrentFlow(
-      config, tasks, (id, file) => {
-        const entry = repositories.get(id);
-        if (!entry) return;
-        const database = entry.state.watch ? undefined : entry.database;
-        return { basis: flowBasisForFile(database, file), publication: database?.publication,
-          waiting: !database && (entry.state.status === "pending" || entry.state.status === "analyzing" || entry.state.watch?.status === "recovering") };
-      }, async (id, publication, target, signal) => {
-        const entry = repositories.get(id);
-        if (!entry) return;
-        try {
-          return (await readImplementation(entry, target, publication, signal)).diagram;
-        } catch (error) {
-          if (!(error instanceof RequestError) || (error.status !== 404 && error.status !== 409)) throw error;
-        }
-      }, () => emitEvent("current-flow"),
-    );
-  } catch {
-    currentFlowError = "현재 흐름의 조회 파일을 감시할 수 없습니다. 설정 폴더를 확인해 주세요.";
-  }
 }
 const server = createServer((request, response) => {
   if (stopping) { json(response, 503, { error: "World Map을 종료하고 있습니다." }); return; }
@@ -1048,7 +902,7 @@ async function stop(): Promise<void> {
   timer.unref();
   try {
     await Promise.all([preparation.close(), completion.close(), ...Array.from(repositories.values(), repository => repository.syncing?.catch(() => {}))]);
-    await Promise.all([tasks?.close(), currentFlow?.close(), projectFlow?.close(),
+    await Promise.all([tasks?.close(),
       ...Array.from(repositories.values(), (repository) => repository.active)]);
   } finally {
     clearTimeout(timer);

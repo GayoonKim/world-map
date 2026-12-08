@@ -1,10 +1,10 @@
 import { stat } from "node:fs/promises";
 import { createRequire } from "node:module";
-import type { CodeNode, CodeRelation, FlowDiagram, Graph, ProjectFlowLocation } from "./graph.js";
+import type { CodeNode, CodeRelation, Graph } from "./graph.js";
 import type { HttpFileFacts } from "./http.js";
 import { indexCode, rankCode, type SearchPosting } from "./search.js";
 import type { SwiftFileFacts, SwiftSnapshot } from "./swift.js";
-import { isJavaScriptSource, isScriptSource, isSwiftSource, isTypeScriptSource } from "./sources.js";
+import { isScriptSource, isSwiftSource } from "./sources.js";
 
 const requireFromWorldMap = createRequire(import.meta.url);
 
@@ -227,81 +227,6 @@ export async function readPublishedSource(path: string, id: string): Promise<{
     if (!file) return;
     const { digest } = JSON.parse(String(file.facts)) as { digest: string };
     return { node, digest, previousRulePaths: await analysisRulePaths(connection) };
-  } finally {
-    await db.close();
-  }
-}
-
-export async function readPublishedImplementation(path: string, target: string | Pick<ProjectFlowLocation, "file" | "declaration">,
-  swiftOnly: boolean | undefined, analyze: (input: {
-    node: CodeNode;
-    previousRulePaths: string[];
-    digest: (path: string) => Promise<string | undefined>;
-    calls: (node: CodeNode, lines: number[]) => Promise<{ line: number; target: CodeNode }[]>;
-    standardPromiseAll: (path: string) => Promise<readonly number[]>;
-  }) => Promise<FlowDiagram | "missing" | null>,
-): Promise<{ implementation: FlowDiagram | "missing" | null; node?: string }> {
-  const db = new Database(path, undefined, undefined, true);
-  const connection = new DatabaseConnection(db);
-  try {
-    const lookup = await connection.prepare("MATCH (f:SwiftFile {path: $path}) RETURN f.facts AS facts");
-    const files = new Map<string, SwiftFileFacts | undefined>();
-    async function fileFacts(path: string): Promise<SwiftFileFacts | undefined> {
-      if (!files.has(path)) {
-        const [file] = await consume(await connection.execute(lookup, { path }), result => result.getAll());
-        files.set(path, file && (JSON.parse(String(file.facts)) as SwiftFileFacts));
-      }
-      return files.get(path);
-    }
-    let node: CodeNode | undefined;
-    if (typeof target === "string") {
-      const [code] = await consume(await connection.execute(await connection.prepare(codeById), { id: target }), result => result.getAll());
-      if (code?.kind === "function") node = { ...code, line: Number(code.line) } as CodeNode;
-    } else if (isSwiftSource(target.file)) {
-      const file = await fileFacts(target.file);
-      const matches = file?.declarations.filter(item => `${item.type.label}.${item.node.label}` === target.declaration);
-      if (matches?.length === 1) node = matches[0].node;
-    } else if (!swiftOnly && isScriptSource(target.file)) {
-      const query = await connection.prepare("MATCH (n:Code {path: $path, label: $label, kind: 'function'}) " +
-        "RETURN n.id AS id, n.kind AS kind, n.label AS label, n.path AS path, n.line AS line");
-      const matches = await consume(await connection.execute(query, { path: target.file, label: target.declaration }), result => result.getAll());
-      if (matches.length === 1) node = { ...matches[0], line: Number(matches[0].line) } as CodeNode;
-    }
-    if (!node || (!isSwiftSource(node.path) && (swiftOnly || !isScriptSource(node.path)))) return { implementation: "missing" };
-    const isStartingScriptLanguage = isTypeScriptSource(node.path) ? isTypeScriptSource : isJavaScriptSource;
-    const httpLookup = isScriptSource(node.path)
-      ? await connection.prepare("MATCH (f:HttpFile {path: $path}) RETURN f.facts AS facts") : undefined;
-    const scriptFiles = new Map<string, HttpFileFacts | undefined>();
-    async function scriptFacts(path: string): Promise<HttpFileFacts | undefined> {
-      if (!httpLookup || !isStartingScriptLanguage(path)) return;
-      if (!scriptFiles.has(path)) {
-        const [file] = await consume(await connection.execute(httpLookup, { path }), result => result.getAll());
-        scriptFiles.set(path, file && JSON.parse(String(file.facts)) as HttpFileFacts);
-      }
-      return scriptFiles.get(path);
-    }
-    const relations = await connection.prepare(
-      "MATCH (a:Code {id: $id})-[r:Relation]->(b:Code) WHERE r.kind = 'calls' AND r.line IN $lines " +
-      "RETURN r.line AS at, b.id AS id, b.kind AS kind, b.label AS label, b.path AS path, b.line AS line",
-    );
-    const implementation = await analyze({
-      node,
-      previousRulePaths: await analysisRulePaths(connection),
-      async digest(path) {
-        if (!httpLookup) return (await fileFacts(path))?.digest;
-        return (await scriptFacts(path))?.digest;
-      },
-      async standardPromiseAll(path) {
-        return (await scriptFacts(path))?.standardPromiseAll ?? [];
-      },
-      async calls(node, lines) {
-        const rows = await consume(await connection.execute(relations, { id: node.id, lines }), result => result.getAll());
-        return rows.map(({ at, ...target }) => ({
-          line: Number(at), target: { ...target, line: Number(target.line) } as CodeNode,
-        }));
-      },
-    });
-    return { implementation, node: node.id };
   } finally {
     await db.close();
   }

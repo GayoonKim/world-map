@@ -8,7 +8,6 @@ export interface HttpFileFacts {
   path: string;
   digest: string;
   facts: HttpFact[];
-  standardPromiseAll?: number[];
 }
 
 const methods = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);

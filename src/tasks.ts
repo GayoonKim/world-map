@@ -4,9 +4,8 @@ import { lstat, mkdir, readdir, realpath, rename, rm, writeFile } from "node:fs/
 import { join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { watch } from "chokidar";
-import { commonPlanName, composePreview, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
-import type { FlowBases } from "./graph.js";
-import type { PhasePlan, PlanPreview, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
+import { commonPlanName, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
+import type { PhasePlan, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
 import { isProtected, readSource } from "./sources.js";
 
 interface TaskEntry {
@@ -38,21 +37,16 @@ export interface TaskChatTarget {
   key: string;
   id: string;
   folder: string;
-  canCompareCurrent: boolean;
-  hasReview?: boolean;
   planVersion?: string;
 }
 
 export interface TaskCatalog {
   readonly root: string;
   list(): TaskList;
-  preview(task: string, phase: string, listRevision: number): TaskPreview;
+  preview(task: string, listRevision: number): TaskPreview;
   preparation(key: string, id: string): Promise<PreparationPlan>;
   completion(key: string, id: string): Promise<CompletionPlan>;
   chatTarget(key: string, id: string): TaskChatTarget | undefined;
-  canCompareCurrent(task: string): boolean;
-  currentFlowStart(task: string, phase?: string): PlanPreview["currentFlowStart"];
-  workspace(task: string, workspace: string): (FlowBases & { folder: string; path: string; repositoryId: string }) | undefined;
   close(): Promise<void>;
 }
 
@@ -112,38 +106,6 @@ function phaseSequence(plan: TaskPlan, phases: TaskEntry["phases"], chosen: stri
   });
 }
 
-function legacyChangesExistingBehavior(plan: TaskPlan & { review?: never }, phases: TaskEntry["phases"]): boolean {
-  const initialSteps = new Map(plan.initial.steps.map(step => [step.id, step]));
-  const initialLinks = new Map(plan.initial.links.map(link => [link.id, link]));
-  const candidates = new Set<string>();
-  for (const phase of phases.values()) {
-    if (typeof phase !== "string" && phase.changes.some(({ effects }) => effects.some(({ entity, id, operation }) =>
-      entity === "step" ? operation === "remove" && initialSteps.has(id) : operation !== "add" && initialLinks.has(id)))) {
-      candidates.add(phase.id);
-    }
-  }
-  return candidates.size > 0 && plan.phases.some(({ id }) => {
-    try {
-      const sequence = phaseSequence(plan, phases, id);
-      if (!sequence.some(phase => candidates.has(phase.id))) return false;
-      const preview = composePreview(plan, sequence);
-      const targets = new Map([plan.initial, ...sequence].flatMap(({ targets }) => targets.map(target => [target.id, target.kind] as const)));
-      const existingStep = (id: string) => {
-        const step = initialSteps.get(id);
-        return step && (!step.target || targets.get(step.target) === "existing");
-      };
-      const existingLink = (id: string) => {
-        const link = initialLinks.get(id);
-        return link && existingStep(link.from) && existingStep(link.to);
-      };
-      return preview.links.some(link => link.change === "modify" && existingLink(link.id)) ||
-        preview.removed.some(({ entity, id }) => entity === "step" ? existingStep(id) : existingLink(id));
-    } catch {
-      return false;
-    }
-  });
-}
-
 async function readTask(root: string, key: string, before?: TaskEntry): Promise<TaskEntry | undefined> {
   const fallback = before?.item ?? { key, title: key, phases: [] };
   const folder = join(root, key);
@@ -162,7 +124,7 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
     }));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    return { item: { ...fallback, canCompareCurrent: false, error: `${commonPlanName}의 ${(error as Error).message}` }, phases: new Map() };
+    return { item: { ...fallback, error: `${commonPlanName}의 ${(error as Error).message}` }, phases: new Map() };
   }
   const phases = new Map<string, PhasePlan | string>();
   for (const { id, file } of plan.phases) {
@@ -170,7 +132,7 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
       const value = await readJson(root, join(folder, file), source => {
         legacyDigest.update(JSON.stringify([file, source]));
       });
-      phases.set(id, parsePhasePlan(value, id, plan.review ? "review" : "flow"));
+      phases.set(id, parsePhasePlan(value, id));
       const phase = value as { changes: Record<string, unknown>[] };
       const implementation = { ...phase, changes: phase.changes.map(({ pullRequests, ...change }) => change) };
       digest.update(JSON.stringify([file, implementation], (_key, value) => {
@@ -185,24 +147,11 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   }
   const completionVersion = legacyDigest.copy().digest("hex");
   const hasImplementation = Boolean(plan.implementation?.length);
-  const details = [...phases.values()].filter((phase): phase is PhasePlan => typeof phase !== "string");
-  const targets = [...(plan.initial?.targets ?? []), ...details.flatMap(phase => phase.targets)];
-  const preferred = new Set(details.map(phase => phase.currentFlowTarget));
-  const locations = new Map<string, { name: string; file: string }>();
-  const addLocation = ({ name, file }: { name: string; file: string }) => {
-    if (locations.size < 3) locations.set(JSON.stringify([name, file]), { name, file });
-  };
-  for (const target of targets) if (preferred.has(target.id)) addLocation(target);
-  for (const target of targets) addLocation(target);
-  const changes = plan.review ? [plan.review.change] : [...new Set(details.map(phase => phase.summary))].slice(0, 3);
   return { plan, phases, completionVersion, planVersion: hasImplementation ? digest.digest("hex") : undefined,
     legacyPlanVersion: hasImplementation ? legacyDigest.digest("hex") : undefined, item: {
     key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
-    hasImplementation,
-    ...(plan.review && { hasReview: true }),
-    summary: { changes, locations: [...locations.values()] },
-    canCompareCurrent: !plan.review && (plan.changesExistingBehavior ?? legacyChangesExistingBehavior(plan, phases)),
+    hasImplementation, summary: { changes: [plan.review.change], locations: [] },
   } };
 }
 
@@ -238,7 +187,6 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
         const duplicate = ids.get(entry.plan.id);
         if (duplicate) {
           entry.item.error = duplicate.item.error = `작업 ID ${entry.plan.id}가 중복됩니다.`;
-          entry.item.canCompareCurrent = duplicate.item.canCompareCurrent = false;
         }
         else ids.set(entry.plan.id, entry);
       }
@@ -302,8 +250,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     }
     const { plan } = entry;
     for (const phase of plan.phases) {
-      const sequence = phaseSequence(plan, entry.phases, phase.id);
-      if (!plan.review) composePreview(plan, sequence);
+      phaseSequence(plan, entry.phases, phase.id);
     }
     return { entry, prepared: { key, id, folder, planVersion: entry.planVersion, legacyPlanVersion: entry.legacyPlanVersion,
       targets: plan.implementation!.map(target => ({
@@ -317,53 +264,21 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     chatTarget(key, id) {
       const entry = entries.get(key);
       if (!error && entry?.plan?.id === id && !entry.item.error) {
-        return { key, id, folder: join(root, key), canCompareCurrent: entry.item.canCompareCurrent,
-          hasReview: entry.item.hasReview, planVersion: entry.planVersion };
+        return { key, id, folder: join(root, key), planVersion: entry.planVersion };
       }
     },
-    canCompareCurrent(task) {
-      return !error && Array.from(entries.values()).some(({ item, plan }) =>
-        plan?.id === task && !item.error && item.canCompareCurrent === true);
-    },
-    currentFlowStart(task, phase) {
-      if (error) return;
-      for (const entry of entries.values()) {
-        if (entry.plan?.id !== task || entry.plan.review || entry.item.error || !entry.item.canCompareCurrent) continue;
-        const selected = phase ?? entry.plan.phases[0].id;
-        const plan = entry.phases.get(selected);
-        if (!plan || typeof plan === "string" || !plan.currentFlowTarget) return;
-        try { return composePreview(entry.plan, phaseSequence(entry.plan, entry.phases, selected)).currentFlowStart; }
-        catch { return; }
-      }
-    },
-    workspace(task, workspace) {
-      if (error) return;
-      for (const [key, entry] of entries) {
-        if (entry.item.error || entry.plan?.id !== task || !entry.item.canCompareCurrent) continue;
-        const location = entry.plan.workspaces.find(({ id }) => id === workspace);
-        if (location) return { ...location, folder: join(root, key) };
-      }
-    },
-    preview(key, id, listRevision) {
-      if (listRevision !== publishedRevision) return { preview: null, stale: true };
+    preview(key, listRevision) {
+      if (listRevision !== publishedRevision) return { stale: true };
       const entry = entries.get(key);
-      if (!entry) return { preview: null, error: "해당 작업을 찾을 수 없습니다." };
-      if (entry.item.error || !entry.plan) return { preview: null, error: entry.item.error };
-      if (entry.plan.review) {
-        if (error) return { preview: null, error };
-        try {
-          for (const phase of entry.plan.phases) phaseSequence(entry.plan, entry.phases, phase.id);
-        } catch (error) {
-          return { preview: null, error: (error as Error).message };
-        }
-        return { preview: null, review: entry.plan.review, planVersion: entry.planVersion };
-      }
+      if (!entry) return { error: "해당 작업을 찾을 수 없습니다." };
+      if (entry.item.error || !entry.plan) return { error: entry.item.error };
+      if (error) return { error };
       try {
-        const phases = phaseSequence(entry.plan, entry.phases, id);
-        return { preview: composePreview(entry.plan, phases), planVersion: entry.planVersion, error };
+        for (const phase of entry.plan.phases) phaseSequence(entry.plan, entry.phases, phase.id);
       } catch (error) {
-        return { preview: null, error: (error as Error).message };
+        return { error: (error as Error).message };
       }
+      return { review: entry.plan.review, planVersion: entry.planVersion };
     },
     async preparation(key, id) {
       return (await preparation(key, id)).prepared;
