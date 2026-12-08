@@ -6320,3 +6320,132 @@ for (const restart of [false, true]) {
     }
   });
 }
+
+test("지도에서 이웃 라벨이 노드 위에 겹쳐도 마우스로 대상 원문을 연다", { timeout: 30_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "map");
+  await mkdir(repository);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  await writeFile(join(repository, "map.ts"), [
+    "export function root() { alpha(); beta(); }",
+    "export function alpha() { return 10; }",
+    "export function beta() { return 20; }",
+  ].join("\n"));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 960 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  const map = page.locator("#world-map");
+  await map.getByRole("button", { name: "map.ts", exact: true }).waitFor();
+  const search = page.getByRole("searchbox", { name: "기능 검색" });
+  const list = page.getByRole("list", { name: "기능 검색 결과" });
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const code = dialog.locator("#node-source-code");
+  await page.locator("[data-search-repository]").filter({ hasText: /^map$/ }).click();
+  await search.fill("root");
+  async function openRoot() {
+    await search.fill("root");
+    await search.press("Enter");
+    await list.getByRole("button").filter({ hasText: "map.ts:1" }).click();
+    await code.getByText(/function root/).waitFor();
+    await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  }
+  await openRoot();
+  const beta = map.getByRole("button", { name: "beta", exact: true });
+  const alpha = map.getByRole("button", { name: "alpha", exact: true });
+  const betaLabel = beta.locator(".map-label");
+  await betaLabel.evaluate(label => {
+    label.parentElement.style.zIndex = "2";
+    label.style.transform = "translateX(40px)";
+  });
+  await betaLabel.click();
+  await code.getByText(/function beta/).waitFor();
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  await search.fill("beta");
+  await search.press("Enter");
+  await list.getByRole("button").filter({ hasText: "map.ts:3" }).waitFor();
+  await openRoot();
+  const dot = await alpha.boundingBox();
+  assert.ok(dot);
+  const position = { x: dot.x + dot.width / 2, y: dot.y + dot.height / 2 };
+  const hit = await betaLabel.evaluate((label, { x, y }) => {
+    label.parentElement.style.zIndex = "2";
+    const bounds = label.getBoundingClientRect();
+    label.style.transform = "translate(" + (x - bounds.left - bounds.width / 2) + "px, " + (y - bounds.top - bounds.height / 2) + "px)";
+    return document.elementFromPoint(x, y)?.closest("button")?.textContent;
+  }, position);
+  assert.equal(hit, "beta");
+  await page.mouse.click(position.x, position.y);
+  await dialog.waitFor();
+  const location = await dialog.locator("#node-source-location").textContent();
+  assert.match(location, /map\.ts:2/);
+});
+
+
+test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱신", { timeout: 40_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "frontend");
+  const runtime = "runtime.ts";
+  const entry = "main.tsx";
+  const config = join(project, ".worldmap");
+  const sample = method => [
+    'import { initializeRuntime, alternateRuntime } from "./runtime";',
+    "export function boot() {",
+    "  const { title } = " + method + "();",
+    "  return <main>{title}</main>;",
+    "}",
+  ].join("\n");
+  await Promise.all([mkdir(repository), mkdir(config)]);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  await Promise.all([
+    writeFile(join(config, "repository.json"), JSON.stringify({ id: "frontend", path: repository })),
+    writeFile(join(repository, entry), sample("initializeRuntime")),
+    writeFile(join(repository, runtime), [
+      'export function initializeRuntime() { return { title: "Initial" }; }',
+      'export function alternateRuntime() { return { title: "Updated" }; }',
+    ].join("\n")),
+  ]);
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 960 } });
+  page.setDefaultTimeout(10_000);
+  let navigations = 0;
+  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  await page.goto(server.url);
+  await page.locator("[data-search-repository]").filter({ hasText: /^frontend$/ }).click();
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const code = dialog.locator("#node-source-code");
+  const files = page.locator("#directory-list");
+  await files.getByRole("button", { name: entry, exact: true }).click();
+  await page.locator("#world-map").getByRole("button", { name: entry, exact: true }).click();
+  await code.getByText(/return <main>/).waitFor();
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  const search = page.getByRole("searchbox", { name: "기능 검색" });
+  const results = page.getByRole("list", { name: "기능 검색 결과" });
+  await search.fill("initializeRuntime");
+  await search.press("Enter");
+  await results.getByRole("button").filter({ hasText: "runtime.ts:1" }).click();
+  await code.getByText(/function initializeRuntime/).waitFor();
+  const relationMatches = async desired => {
+    const response = await page.request.get("/api/group");
+    const [{ graph }] = (await response.json()).repositories;
+    if (!graph?.nodes.some(node => node.kind === "file" && node.path === entry)) return false;
+    const caller = graph.nodes.find(node => node.label === "boot");
+    const target = graph.nodes.find(node => node.path === runtime && node.label === desired);
+    return graph.relations.some(link => link.kind === "calls" && link.from === caller?.id && link.to === target?.id);
+  };
+  assert.ok(await relationMatches("initializeRuntime"));
+  await writeFile(join(repository, entry), sample("alternateRuntime"));
+  const deadline = performance.now() + 8_000;
+  while (!(await relationMatches("alternateRuntime")) && performance.now() < deadline) await wait(80);
+  assert.ok(await relationMatches("alternateRuntime"));
+  assert.equal(await relationMatches("initializeRuntime"), false);
+  assert.equal(navigations, 1);
+  t.diagnostic("Chrome " + browser.version() + ". TSX 원문과 TS 검색 결과를 열고 호출 대상의 갱신을 확인했습니다.");
+});

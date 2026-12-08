@@ -493,7 +493,29 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
           }
           button.dataset.dimmed = String(Boolean(selected && !highlighted.has(node.id) &&
             !(focused && focusedPaths.has(node.path))));
-          button.addEventListener("click", () => select(repository.id, node.id));
+          button.addEventListener("click", event => {
+            if (event.detail && event.target === label) {
+              let nearest = button;
+              let distance = Infinity;
+              for (const candidate of points.values()) {
+                if (candidate === button) continue;
+                const bounds = candidate.getBoundingClientRect();
+                if (event.clientX < bounds.left || event.clientX > bounds.right ||
+                    event.clientY < bounds.top || event.clientY > bounds.bottom) continue;
+                const offset = Math.hypot(event.clientX - (bounds.left + bounds.width / 2),
+                  event.clientY - (bounds.top + bounds.height / 2));
+                if (offset < distance) {
+                  nearest = candidate;
+                  distance = offset;
+                }
+              }
+              if (nearest !== button) {
+                nearest.click();
+                return;
+              }
+            }
+            select(repository.id, node.id);
+          });
           markersList.append(button);
           points.set(button.dataset.point, button);
         }
