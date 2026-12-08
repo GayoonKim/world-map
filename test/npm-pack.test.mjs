@@ -15,7 +15,7 @@ test("npm 포장에 실행 파일과 공개 문서만 포함한다", () => {
   assert.deepEqual(files.filter((path) => /^node_modules\/|\.(?:node|wasm|dylib|so|dll)$/i.test(path)), [],
     "네이티브 의존성과 WASM은 원본 배포처에서 제공한다");
   for (const path of [
-    "dist/server.js", "dist/analyze.js", "dist/codex-host.js", "web/index.html", "web/style.css",
+    "dist/server.js", "dist/analyze.js", "dist/codex-host.js", "dist/source-prism.js", "web/index.html", "web/style.css",
     "dist/swift-wasm.js", "scripts/add-repository.mjs", "scripts/world-map.mjs", "docs/examples/photo-upload.md",
     "README.md", "CONTRIBUTING.md", "LICENSE", "THIRD_PARTY_NOTICES.md", "licenses/tree-sitter-swift-0.7.1.txt",
   ]) {

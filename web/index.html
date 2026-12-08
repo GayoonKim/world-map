@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>World Map</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/source-prism.js" defer data-manual></script>
   <script type="module" src="/browser.js"></script>
 </head>
 <body>
@@ -35,21 +36,10 @@
       <p id="map-connection" class="message task-error" role="status" hidden>World Map에 연결할 수 없습니다. 터미널에서 World Map을 다시 실행해 주세요.</p>
       <div id="base-map">
       <h1 id="map-heading" class="visually-hidden">코드 지도</h1>
-      <section id="task-completion-summary" class="task-completion-summary floating-window" role="dialog" aria-labelledby="task-completion-title" hidden>
-        <header id="task-completion-header">
-          <button id="move-task-completion" class="floating-window-move" type="button" aria-label="완료 요약 이동" aria-describedby="task-completion-keyboard">⠿</button>
-          <h2 id="task-completion-title" aria-live="polite"></h2>
-          <button id="dismiss-task-completion" type="button" aria-label="완료 요약 닫기">×</button>
-        </header>
-        <div class="task-completion-details">
-          <ul id="task-completion-changes" aria-label="핵심 변경" hidden></ul>
-          <ul id="task-completion-locations" aria-label="찾아볼 코드" hidden></ul>
-        </div>
-        <button id="resize-task-completion" class="floating-window-resize" type="button" aria-label="완료 요약 크기 조절" aria-describedby="task-completion-keyboard"></button>
-        <p id="task-completion-keyboard" class="visually-hidden">방향키로 조절합니다.</p>
-      </section>
-      <p id="project-flow-status" class="message task-error" role="status"></p>
-      <span id="project-flow-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+      <div class="map-status">
+        <p id="project-flow-status" class="message task-error" role="status"></p>
+        <span id="project-flow-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+      </div>
       <div id="notice" class="map-notice" role="status">
         <p id="notice-text">CLI에서 저장소를 추가하면 코드 관계가 표시됩니다.</p>
         <div id="flight" class="flight" aria-hidden="true" hidden><span></span></div>
@@ -66,23 +56,22 @@
         <ul id="map-search-results" class="map-search-results" aria-label="기능 검색 결과" hidden></ul>
       </form>
       <section id="world-map" aria-label="코드 그래프" hidden>
-        <div class="map-toolbar">
-          <div id="map-view-controls" class="map-view-controls" role="group" aria-label="그래프 확대와 축소">
-            <button id="zoom-map-out" type="button" aria-label="축소">−</button>
-            <button id="zoom-map-in" type="button" aria-label="확대">+</button>
-            <button id="reset-map-view" type="button">전체 맞춤</button>
-          </div>
-          <button id="clear-map-focus" type="button" hidden>선택 해제</button>
-        </div>
         <div id="map-viewport">
+          <div class="map-toolbar">
+            <div id="map-view-controls" class="map-view-controls" role="group" aria-label="그래프 확대와 축소">
+              <button id="zoom-map-out" type="button" aria-label="축소">−</button>
+              <button id="zoom-map-in" type="button" aria-label="확대">+</button>
+              <button id="reset-map-view" type="button">초기화</button>
+            </div>
+            <button id="clear-map-focus" type="button" hidden>선택 해제</button>
+          </div>
           <div id="map-stage" role="group" aria-label="그래프 탐색" aria-describedby="map-keyboard" tabindex="0">
             <p id="map-keyboard" class="visually-hidden">방향키로 이동하고 더하기와 빼기로 확대와 축소를 할 수 있습니다.</p>
             <div id="map-nodes"></div>
             <canvas id="map-edges" aria-hidden="true"></canvas>
           </div>
-          <section id="node-source" class="node-source floating-window" role="dialog" aria-label="코드 원문" hidden>
-            <header id="node-source-header">
-              <button id="move-node-source" class="floating-window-move" type="button" aria-label="코드 창 이동" aria-describedby="node-source-keyboard">⠿</button>
+          <section id="node-source" class="node-source" role="dialog" aria-label="코드 원문" hidden>
+            <header>
               <div class="node-source-title">
                 <h2 id="node-source-name"></h2>
                 <p id="node-source-location"></p>
@@ -95,8 +84,8 @@
               <pre id="node-source-lines" class="node-source-lines" aria-hidden="true"></pre>
               <pre><code id="node-source-code"></code></pre>
             </div>
-            <button id="resize-node-source" class="floating-window-resize" type="button" aria-label="코드 창 크기 조절" aria-describedby="node-source-keyboard"></button>
-            <p id="node-source-keyboard" class="visually-hidden">방향키로 조절합니다.</p>
+            <button id="resize-node-source" class="node-source-resize" type="button" aria-label="코드 창 너비 조절" aria-describedby="node-source-keyboard"></button>
+            <p id="node-source-keyboard" class="visually-hidden">왼쪽과 오른쪽 방향키로 너비를 조절합니다.</p>
           </section>
         </div>
         <ul id="map-relations" class="visually-hidden" aria-label="지도 연결"></ul>
@@ -106,17 +95,6 @@
           <p id="project-flow-note" class="message"></p>
         </section>
       </section>
-      <div id="map-overview">
-        <section id="http-group" class="http-group" aria-labelledby="http-heading" hidden>
-          <h2 id="http-heading">저장소 간 HTTP 연결</h2>
-          <p id="http-message" role="status"></p>
-          <ul id="http-connections" class="http-connections"></ul>
-        </section>
-        <section id="graph" aria-labelledby="call-heading" hidden>
-          <h2 id="call-heading">직접 호출</h2>
-          <div id="calls"></div>
-        </section>
-      </div>
       </div>
       <section id="task-map" aria-labelledby="task-title" hidden>
         <h1 id="task-title" class="visually-hidden"></h1>
@@ -142,6 +120,45 @@
           <p id="task-plan-basis" class="message task-error" role="status"></p>
           <span id="task-plan-basis-spinner" class="task-spinner" aria-hidden="true" hidden></span>
           <span id="task-preview-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+          <article id="task-review" hidden>
+            <section aria-labelledby="task-review-change-heading">
+              <h2 id="task-review-change-heading">변경 내용</h2>
+              <p id="task-review-change"></p>
+              <div id="task-review-intent" class="task-review-note" hidden>
+                <h3>작업 의도</h3>
+                <p></p>
+              </div>
+            </section>
+            <section aria-labelledby="task-review-approach-heading">
+              <h2 id="task-review-approach-heading">구현 방식</h2>
+              <p id="task-review-technology"></p>
+              <p id="task-review-method"></p>
+              <div id="task-review-architecture" class="task-review-note" hidden>
+                <h3>기존 아키텍처에 미치는 영향</h3>
+                <p></p>
+              </div>
+            </section>
+            <section aria-labelledby="task-review-reason-heading">
+              <h2 id="task-review-reason-heading">선택 이유</h2>
+              <p id="task-review-reason"></p>
+              <div id="task-review-alternatives" role="region" aria-labelledby="task-review-alternatives-heading" hidden>
+                <h3 id="task-review-alternatives-heading">검토한 대안</h3>
+                <div id="task-review-alternative-tables"></div>
+              </div>
+            </section>
+            <section aria-labelledby="task-review-examples-heading">
+              <h2 id="task-review-examples-heading">사용 예시</h2>
+              <ul id="task-review-examples" role="list"></ul>
+              <div id="task-review-analogy" hidden>
+                <h3>비유</h3>
+                <p id="task-review-analogy-text"></p>
+              </div>
+            </section>
+            <section aria-labelledby="task-review-acceptance-heading">
+              <h2 id="task-review-acceptance-heading">완료 기준</h2>
+              <ul id="task-review-acceptance"></ul>
+            </section>
+          </article>
           <div id="task-preview-content" hidden>
             <div class="task-graph">
               <canvas class="task-graph-lines" aria-hidden="true"></canvas>
@@ -193,6 +210,19 @@
         </div>
       </footer>
     </aside>
+    <section id="task-completion-summary" class="task-completion-summary floating-window" role="dialog" aria-labelledby="task-completion-title" hidden>
+      <header id="task-completion-header">
+        <button id="move-task-completion" class="floating-window-move" type="button" aria-label="완료 요약 이동" aria-describedby="task-completion-keyboard">⠿</button>
+        <h2 id="task-completion-title" aria-live="polite"></h2>
+        <button id="dismiss-task-completion" type="button" aria-label="완료 요약 닫기">×</button>
+      </header>
+      <div class="task-completion-details">
+        <ul id="task-completion-changes" aria-label="핵심 변경" hidden></ul>
+        <ul id="task-completion-locations" aria-label="찾아볼 코드" hidden></ul>
+      </div>
+      <button id="resize-task-completion" class="floating-window-resize" type="button" aria-label="완료 요약 크기 조절" aria-describedby="task-completion-keyboard"></button>
+      <p id="task-completion-keyboard" class="visually-hidden">방향키로 조절합니다.</p>
+    </section>
   </main>
   <dialog id="chat-model-picker" aria-labelledby="chat-model-title">
     <h2 id="chat-model-title">대화 모델</h2>

@@ -4,7 +4,7 @@ import { json, readJsonInput, RequestError } from "./local-http.js";
 import type { TaskCatalog } from "./tasks.js";
 
 export async function handleChatRequest(chats: ChatService, taskTarget: TaskCatalog["chatTarget"] | undefined,
-  url: URL, request: IncomingMessage, response: ServerResponse) {
+  taskRoot: string | undefined, url: URL, request: IncomingMessage, response: ServerResponse) {
   const completion = url.searchParams.get("completion");
   if (completion !== null) {
     if (!validCompletionRequest(completion)) throw new RequestError(400, "완료 요청을 확인해 주세요.");
@@ -51,7 +51,8 @@ export async function handleChatRequest(chats: ChatService, taskTarget: TaskCata
         if (input.completion !== undefined && (!target || !validCompletionRequest(input.completion))) {
           throw new RequestError(400, "작업과 완료 요청을 확인해 주세요.");
         }
-        await chats.send(target, input.text.trim(), input.completion);
+        const reviewedPlan = typeof input.reviewedPlan === "string" ? input.reviewedPlan : undefined;
+        await chats.send(target, input.text.trim(), input.completion, { taskRoot, reviewedPlan });
       } else if (input.action === "answer" && typeof input.request === "string" &&
           typeof input.choice === "number" && Number.isSafeInteger(input.choice)) {
         chats.answer(target, input.request, input.choice);

@@ -31,14 +31,41 @@ type Change = { id: string; reason: string; effects: Effect[]; pullRequests?: Pu
 type PhaseRef = { id: string; title: string; file: string; dependsOn: string[] };
 type Definitions = { steps: Step[]; links: Link[]; targets: Target[]; detailFlows?: DetailFlow[] };
 
-export interface TaskPlan {
+interface TaskPlanMetadata {
   id: string;
   title: string;
   changesExistingBehavior?: boolean;
   workspaces: Workspace[];
   implementation?: ImplementationTarget[];
-  initial: Definitions & { entry: string };
   phases: PhaseRef[];
+}
+
+type FlowTaskPlan = TaskPlanMetadata & { initial: Definitions & { entry: string }; review?: never };
+export type TaskPlan = FlowTaskPlan | (TaskPlanMetadata & { review: TaskReview; initial?: never });
+
+export interface TaskReview {
+  change: string;
+  intent?: string;
+  approach: {
+    technology: string;
+    method: string;
+    reason: string;
+    architectureImpact?: string;
+    alternatives?: TaskReviewAlternative[];
+  };
+  examples: string[];
+  analogy?: string;
+  acceptance: string[];
+}
+
+export interface TaskReviewAlternative {
+  name: string;
+  selected?: boolean;
+  intent: string;
+  architectureImpact: string;
+  advantages: string;
+  disadvantages: string;
+  tradeoff: string;
 }
 
 export interface PhasePlan extends Definitions {
@@ -78,12 +105,19 @@ export interface TaskItem {
   repositoryIds?: string[];
   canCompareCurrent: boolean;
   hasImplementation?: boolean;
+  hasReview?: boolean;
   summary?: TaskSummary;
   error?: string;
 }
 
 export interface TaskList { tasks: TaskItem[]; revision: number; error?: string }
-export interface TaskPreview { preview: PlanPreview | null; planVersion?: string; error?: string; stale?: boolean }
+export interface TaskPreview {
+  preview: PlanPreview | null;
+  review?: TaskReview;
+  planVersion?: string;
+  error?: string;
+  stale?: boolean;
+}
 
 export interface WorkspacePreparationView {
   planVersion: string;
@@ -213,9 +247,57 @@ function definitions(data: PlanObject, field: string): Definitions {
 export const commonPlanName = "worldmap-task.json";
 export const isPhaseFile = (file: string): boolean => /^worldmap-plan-[A-Za-z0-9_-]+\.json$/.test(file);
 
+function reviewTextList(value: unknown, field: string): string[] {
+  const entries = list(value, field, text);
+  if (!entries.length) throw new Error(`${field}에 항목을 하나 이상 적어 주세요.`);
+  return entries;
+}
+
+function parseReviewAlternative(value: unknown, field: string): TaskReviewAlternative {
+  const option = object(value, field);
+  const { selected } = option;
+  if (selected !== undefined && typeof selected !== "boolean") {
+    throw new Error(`${field}의 채택 여부를 true 또는 false로 지정해 주세요.`);
+  }
+  return {
+    name: text(option.name, `${field}의 이름`),
+    selected,
+    intent: text(option.intent, `${field}의 동작 방식`),
+    architectureImpact: text(option.architectureImpact, `${field}의 아키텍처 영향`),
+    advantages: text(option.advantages, `${field}의 장점`),
+    disadvantages: text(option.disadvantages, `${field}의 단점`),
+    tradeoff: text(option.tradeoff, `${field}의 트레이드오프`),
+  };
+}
+
+function parseReview(value: unknown): TaskReview {
+  const review = object(value, "작업 설명");
+  const approach = object(review.approach, "구현 방식과 이유");
+  const alternatives = approach.alternatives === undefined ? undefined : list(approach.alternatives, "검토한 대안", parseReviewAlternative);
+  if (alternatives && alternatives.filter(option => option.selected).length > 1) {
+    throw new Error("검토한 대안의 채택안은 한 개만 지정해 주세요.");
+  }
+  return {
+    change: text(review.change, "변경 내용"),
+    intent: optionalText(review.intent, "작업 의도"),
+    approach: {
+      technology: text(approach.technology, "사용 기술"),
+      method: text(approach.method, "구현 방식"),
+      reason: text(approach.reason, "선택 이유"),
+      architectureImpact: optionalText(approach.architectureImpact, "기존 아키텍처에 미치는 영향"),
+      alternatives,
+    },
+    examples: reviewTextList(review.examples, "사용 예시"),
+    analogy: optionalText(review.analogy, "비유"),
+    acceptance: reviewTextList(review.acceptance, "완료 기준"),
+  };
+}
+
 export function parseTaskPlan(value: unknown): TaskPlan {
   const data = object(value, "공통 계획");
-  if (data.schemaVersion !== 1) throw new Error("공통 계획의 schemaVersion은 1이어야 합니다.");
+  if (data.schemaVersion !== 1 && data.schemaVersion !== 2) {
+    throw new Error("공통 계획의 schemaVersion은 1 또는 2여야 합니다.");
+  }
   const { changesExistingBehavior } = data;
   if (changesExistingBehavior !== undefined && typeof changesExistingBehavior !== "boolean") {
     throw new Error("changesExistingBehavior는 true 또는 false여야 합니다.");
@@ -258,7 +340,6 @@ export function parseTaskPlan(value: unknown): TaskPlan {
         (other.path === space.path || other.path.startsWith(`${space.path}/`)))))) {
     throw new Error("수정 대상의 저장소와 작업 공간은 한 번씩만 지정하고 경로를 겹치지 않게 해 주세요.");
   }
-  const initial = object(data.initial, "초기 흐름");
   const phases = list(data.phases, "세부 계획", (value, at) => {
     const item = object(value, at);
     const file = text(item.file, `${at}.file`);
@@ -269,11 +350,14 @@ export function parseTaskPlan(value: unknown): TaskPlan {
   if (!phases.length) throw new Error("공통 계획에 세부 계획을 하나 이상 지정해 주세요.");
   unique(new Map(), phases);
   if (new Set(phases.map(({ file }) => file)).size !== phases.length) throw new Error("세부 계획 파일이 중복됩니다.");
-  return { id: text(data.id, "작업 ID"), title: text(data.title, "작업 이름"), changesExistingBehavior, workspaces, implementation, phases,
-    initial: { ...definitions(initial, "초기 흐름"), entry: text(initial.entry, "초기 진입 항목") } };
+  const plan = { id: text(data.id, "작업 ID"), title: text(data.title, "작업 이름"),
+    changesExistingBehavior, workspaces, implementation, phases };
+  if (data.schemaVersion === 2) return { ...plan, review: parseReview(data.review) };
+  const initial = object(data.initial, "초기 흐름");
+  return { ...plan, initial: { ...definitions(initial, "초기 흐름"), entry: text(initial.entry, "초기 진입 항목") } };
 }
 
-export function parsePhasePlan(value: unknown, id: string): PhasePlan {
+export function parsePhasePlan(value: unknown, id: string, format: "flow" | "review" = "flow"): PhasePlan {
   const data = object(value, "세부 계획");
   if (data.id !== id) throw new Error(`세부 계획 ID가 공통 계획의 ${id}와 일치해야 합니다.`);
   const changes = list(data.changes, "변경", (value, at) => {
@@ -288,7 +372,7 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
     });
     return { id: text(item.id, `${at}.id`), reason: text(item.reason, `${at}.reason`),
       ...(pullRequests === undefined ? {} : { pullRequests }),
-      effects: list<Effect>(item.effects, `${at}.effects`, (value, at) => {
+      effects: format === "review" ? [] : list<Effect>(item.effects, `${at}.effects`, (value, at) => {
         const effect = object(value, at);
         if (effect.entity !== "step" && effect.entity !== "link") throw new Error(`${at}.entity를 지원하지 않습니다.`);
       const id = text(effect.id, `${at}.id`);
@@ -313,6 +397,9 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
         condition: clearsCondition ? undefined : text(effect.condition, `${at}.condition`) };
       }) };
   });
+  if (format === "review") {
+    return { id, summary: text(data.summary, "세부 계획 설명"), changes, steps: [], links: [], targets: [] };
+  }
   const currentFlowTarget = data.currentFlowTarget === undefined ? undefined : text(data.currentFlowTarget, "현재 구현의 시작 대상");
   return { id, summary: text(data.summary, "세부 계획 설명"), currentFlowTarget, changes, ...definitions(data, "세부 계획") };
 }
@@ -353,7 +440,7 @@ function flowOrder(entry: string, steps: ReadonlySet<string>, links: DetailLink[
   return Array.from(order);
 }
 
-export function composePreview(task: TaskPlan, phases: PhasePlan[]): PlanPreview {
+export function composePreview(task: FlowTaskPlan, phases: PhasePlan[]): PlanPreview {
   const selected = phases.at(-1);
   if (!selected) throw new Error("세부 계획을 선택해 주세요.");
   const targets = new Map<string, Target>();
