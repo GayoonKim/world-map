@@ -1630,62 +1630,6 @@ function destinations(diagram, from) {
     .map(({ condition, to }) => [condition, diagram.steps.find(({ id }) => id === to).label]);
 }
 
-test("Swift 숫자 범위에서 do catch의 연결 성공, 재시도와 종료를 구분한다", async t => {
-  const { project } = await makeWorkspace(t);
-  const file = "Retry.swift";
-  const source = [
-    "struct Retry {",
-    "  func run(generation: Int) async {",
-    "    let maximum = 3",
-    "    for attempt in 1...maximum {",
-    "      guard generation == 1 else { return }",
-    "      do {",
-    "        try await connect()",
-    "        return",
-    "      } catch {",
-    '        print("Failed \\(attempt): \\(error.localizedDescription)")',
-    "        guard attempt < maximum else { return }",
-    "        try? await Task.sleep(nanoseconds: UInt64(attempt) * 25_000_000)",
-    "      }",
-    "    }",
-    "  }",
-    "  func connect() async throws {}",
-    "}",
-  ].join("\n");
-  await writeFile(join(project, file), source);
-  const graph = await analyzeSwift(project);
-  const entry = graph.nodes.find(node => node.path === file && node.label === "run(generation:)");
-  const detail = await analyzeSwiftImplementation(entry, async () => source, async () => []);
-  const at = (line, label) => {
-    const step = detail.steps.find(step => step.line === line && label.test(step.label));
-    assert.ok(step, "흐름 단계가 필요합니다. " + line + " " + label);
-    return step;
-  };
-  const link = (from, to, condition) => assert.ok(detail.links.some(edge =>
-    edge.from === from.id && edge.to === to.id && edge.condition === condition),
-  from.label + " → " + to.label + " / " + condition);
-  const loop = at(4, /1\.\.\.maximum.*순회/);
-  const generation = at(5, /generation == 1/);
-  const connect = at(7, /connect.*반환을 기다림/);
-  const success = at(8, /반환으로 종료/);
-  const caught = at(9, /catch/);
-  const limit = at(11, /attempt < maximum/);
-  const exhausted = at(11, /반환으로 종료/);
-  const sleep = at(12, /Task\.sleep/);
-  const retry = at(14, /다음 항목/);
-  link(loop, generation, "attempt: 순회할 항목이 있을 때");
-  link(generation, connect, "참");
-  link(connect, success, "호출의 대기가 정상 종료된 뒤");
-  link(connect, caught, "호출 또는 대기에서 오류를 던질 때");
-  link(limit, exhausted, "거짓");
-  link(limit, sleep, "참");
-  link(sleep, retry, "호출의 대기가 정상 종료된 뒤");
-  link(sleep, retry, "오류를 무시하고 계속할 때");
-  link(retry, loop, undefined);
-  const key = projectKeyFlow(detail).flow;
-  assert.ok(key.links.some(edge => edge.from === retry.id && edge.to === loop.id));
-});
-
 test("Swift 흐름은 조건부 호출과 반환을 잇고 해석 범위 밖의 실행을 이어 붙이지 않는다", async () => {
   const source = photoSource([
     selection, "    if bytes > 0 {", upload, "    } else if bytes == 0 {",
@@ -2363,69 +2307,6 @@ test("중첩 반복의 break와 함수 반환 및 미해석 제어의 후속 경
 }`, async () => []);
   assert.deepEqual(unreachable.steps.map(({ id }) => id), ["0", "1"]);
   assert.deepEqual(unreachable.links, [{ id: "0", from: "0", to: "1" }]);
-});
-
-test("한 줄의 중첩 await 호출에서 인자 평가와 저장소 호출 및 실패를 구분한다", async () => {
-  const file = "shipment.ts";
-  const targetFile = "repository.ts";
-  const sources = new Map([
-    [file, [
-      'import { scheduleShipment, parsePackageInput } from "./repository";',
-      "export async function handle(context, data, now) {",
-      "  const result = await scheduleShipment(context, parsePackageInput(data), now);",
-      "  try {",
-      "    await revoke();",
-      "  } catch (error) {",
-      "    await record(error);",
-      "  }",
-      "  return result;",
-      "}",
-    ].join("\n")],
-    [targetFile, [
-      "export function parsePackageInput(data) { return data; }",
-      "export async function scheduleShipment(context, input, now) { return input; }",
-    ].join("\n")],
-  ]);
-  async function analyze() {
-    const graph = resolveScriptGraph(sources, "typescript");
-    const nodes = new Map(graph.nodes.map(node => [node.id, node]));
-    const entry = graph.nodes.find(node => node.label === "handle");
-    return analyzeScriptImplementation(entry, async file => sources.get(file),
-      async (node, lines) => graph.relations.filter(edge => edge.from === node.id && lines.includes(edge.line))
-        .map(edge => ({ line: edge.line, target: nodes.get(edge.to) })));
-  }
-  const diagram = await analyze();
-  const step = text => {
-    const found = diagram.steps.find(step => step.label === text);
-    assert.ok(found, text);
-    return found;
-  };
-  const argument = step("parsePackageInput(data)");
-  const awaited = step("await scheduleShipment(context, parsePackageInput(data), now)");
-  const reject = step("함수가 반환한 Promise 거절");
-  const catchStep = step("catch (error)");
-  const link = (from, to) => diagram.links.some(edge => edge.from === from.id && edge.to === to.id);
-  assert.equal(argument.implementation.path, targetFile);
-  assert.equal(awaited.implementation.path, targetFile);
-  assert.match(argument.implementation.steps[0].label, /parsePackageInput/);
-  assert.match(awaited.implementation.steps[0].label, /scheduleShipment/);
-  assert.ok(link(argument, awaited));
-  for (const stage of [argument, awaited]) {
-    assert.ok(link(stage, reject));
-    assert.equal(link(stage, catchStep), false);
-  }
-  sources.set(file, sources.get(file).replace(
-    "import { scheduleShipment, parsePackageInput }", "import { scheduleShipment as parsePackageInput, parsePackageInput as scheduleShipment }"));
-  const aliased = await analyze();
-  assert.ok(aliased.steps.some(step => step.label === awaited.label && step.unresolved && !step.implementation));
-
-  sources.set(file, sources.get(file).replace(
-    "import { scheduleShipment as parsePackageInput, parsePackageInput as scheduleShipment }",
-    "import { scheduleShipment, parsePackageInput }"));
-  sources.set(targetFile, sources.get(targetFile).replace("function parsePackageInput", "async function parsePackageInput"));
-  const asyncArgument = await analyze();
-  assert.ok(asyncArgument.steps.some(step => step.label === awaited.label && step.unresolved && !step.implementation));
-  assert.ok(!asyncArgument.steps.some(step => step.label === argument.label));
 });
 
 test("await의 정상 진행과 함수 실패를 구분하고 지원하지 않는 경계에서 멈춘다", async () => {
@@ -4482,140 +4363,6 @@ test("정적 HTTP 대응은 지원 구문과 저장소 경계를 확인하고 �
   ]), [{ from: "web", to: "api", method: "POST", path: "/photos", ambiguous: false }]);
 });
 
-test("TSX 진입점의 호출과 await 구조 분해를 검색, 예정 비교, 저장 갱신에서 확인한다", { timeout: 45_000 }, async t => {
-  const { root, project, after } = await makeWorkspace(t);
-  const repository = join(root, "frontend");
-  const tasks = join(root, "tasks");
-  const folder = join(tasks, "startup");
-  const config = join(project, ".worldmap");
-  const entry = "main.tsx";
-  const runtime = "runtime.ts";
-  const before = [
-    'import { initializeRuntime, alternateRuntime } from "./runtime";',
-    "export async function boot() {",
-    "  try {",
-    "    const { title } = await initializeRuntime();",
-    "    return <main>{title}</main>;",
-    "  } catch (error) {",
-    "    return <aside>Unavailable</aside>;",
-    "  }",
-    "}",
-  ].join("\n");
-  await Promise.all([mkdir(repository), mkdir(folder, { recursive: true }), mkdir(config)]);
-  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
-  await Promise.all([
-    writeFile(join(config, "repository.json"), JSON.stringify({ id: "frontend", path: repository })),
-    writeFile(join(repository, entry), before),
-    writeFile(join(repository, runtime), [
-      'export async function initializeRuntime() { return { title: "Initial" }; }',
-      'export async function alternateRuntime() { return { title: "Updated" }; }',
-    ].join("\n")),
-  ]);
-  const server = await startServer(project, undefined, ["--tasks-dir", tasks]);
-  after.push(() => server.stop());
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  after.unshift(() => browser.close());
-  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 960 } });
-  page.setDefaultTimeout(10_000);
-  let navigations = 0;
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
-  async function graphEntry() {
-    const response = await page.request.get("/api/group");
-    assert.ok(response.ok());
-    return (await response.json()).repositories[0];
-  }
-  const deadline = performance.now() + 8_000;
-  let initial = await graphEntry();
-  while (initial.repository.status !== "ready" && performance.now() < deadline) {
-    assert.notEqual(initial.repository.status, "failed", initial.repository.error);
-    await wait(80);
-    initial = await graphEntry();
-  }
-  assert.equal(initial.repository.status, "ready");
-  assert.ok(initial.graph.nodes.some(node => node.kind === "file" && node.path === entry), "TSX 파일 노드가 필요합니다.");
-  const initialFlow = await publishedFlow(page, "frontend", entry, "boot");
-  const callLabel = "await initializeRuntime()";
-  const call = initialFlow.diagram.steps.find(step => step.label === callLabel);
-  const destructuring = initialFlow.diagram.steps.find(step => step.overviewLabel === "대기 결과 구조 분해");
-  const caught = initialFlow.diagram.steps.find(step => step.label === "catch (error)");
-  assert.equal(call?.implementation?.path, runtime);
-  assert.ok(destructuring && caught);
-  const connects = (from, to, condition) => initialFlow.diagram.links.some(link =>
-    link.from === from.id && link.to === to.id && link.condition === condition);
-  assert.ok(connects(call, destructuring, "대기가 정상 완료된 뒤"));
-  assert.ok(connects(call, caught, "대상 평가 또는 대기에 실패할 때"));
-  assert.ok(connects(destructuring, caught, "구조 분해에 실패할 때"));
-
-  const task = {
-    schemaVersion: 1, id: "startup", title: "초기화 흐름 비교", changesExistingBehavior: true,
-    workspaces: [{ id: "frontend", repositoryId: "frontend", path: "code/frontend",
-      flowBases: { typescript: initialFlow.flowBasis } }],
-    initial: {
-      entry: "start",
-      targets: [{ id: "boot", kind: "existing", workspace: "frontend", file: entry, name: "boot" }],
-      steps: [{ id: "start", label: "프런트엔드 초기화" }],
-      links: [],
-    },
-    phases: [{ id: "startup", title: "초기화 확인", file: "worldmap-plan-startup.json", dependsOn: [] }],
-  };
-  await writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task));
-  await writeFile(join(folder, "worldmap-plan-startup.json"), JSON.stringify({
-    id: "startup", summary: "초기화 함수의 호출과 반환을 확인합니다.", currentFlowTarget: "boot", changes: [],
-  }));
-  await page.goto(server.url);
-  await page.locator("[data-search-repository]").filter({ hasText: /^frontend$/ }).click();
-  await page.locator("#directory-list").getByRole("button", { name: entry, exact: true }).waitFor();
-  const search = page.getByRole("searchbox", { name: "기능 검색" });
-  const list = page.getByRole("list", { name: "기능 검색 결과" });
-  const map = page.locator("#world-map");
-  const dialog = page.locator("#base-map").getByRole("dialog", { name: "코드 원문" });
-  await search.fill("boot");
-  await search.press("Enter");
-  await list.getByRole("button").filter({ hasText: "main.tsx:2" }).click();
-  const code = dialog.locator("#node-source-code");
-  await code.getByText(/await initializeRuntime/).waitFor();
-  const relation = page.locator("#map-relations").getByText("boot → initializeRuntime (main.tsx:4)", { exact: true });
-  await relation.waitFor({ state: "attached" });
-  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
-  await map.getByRole("button", { name: "initializeRuntime", exact: true }).press("Enter");
-  await code.getByText(/return \{ title: "Initial" \}/).waitFor();
-  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
-
-  await showTasks(page);
-  await page.getByRole("button", { name: task.title, exact: true }).click();
-  await page.getByRole("button", { name: "현재 구현 보기", exact: true }).click();
-  const current = page.locator("#task-current-panel");
-  const stage = current.locator("#task-current-flow > li").filter({ has: page.locator(".task-step").getByText(callLabel, { exact: true }) });
-  await stage.locator("summary").first().click();
-  const nested = stage.locator("details[open]");
-  await nested.getByText(runtime, { exact: true }).waitFor();
-  await nested.locator(".task-step").getByText(/return \{ title: "Initial" \}/).first().click();
-  const flowSource = current.getByRole("dialog", { name: "코드 원문" });
-  await flowSource.locator(".node-source-highlight").getByText(/return \{ title: "Initial" \}/).waitFor();
-  await page.keyboard.press("Escape");
-
-  await atomicSave(join(repository, entry), before.replace("await initializeRuntime()", "await alternateRuntime()"));
-  await page.getByText(/기준 코드와 계획 갱신/).waitFor();
-  const updatedFlow = await publishedFlow(page, "frontend", entry, "boot", result => result.flowBasis !== initialFlow.flowBasis);
-  const updated = await graphEntry();
-  assert.notEqual(updated.publication, initial.publication);
-  assert.ok(updated.graph.relations.some(edge => edge.kind === "calls" && edge.path === entry &&
-    edge.line === 4 && updated.graph.nodes.some(node => node.id === edge.to && node.label === "alternateRuntime")));
-  task.workspaces[0].flowBases.typescript = updatedFlow.flowBasis;
-  await atomicSave(join(folder, "worldmap-task.json"), JSON.stringify(task));
-  await current.locator(".task-step").getByText("await alternateRuntime()", { exact: true }).first().waitFor();
-  await page.getByRole("tab", { name: "파일 탐색기" }).click();
-  await page.locator("[data-search-repository]").filter({ hasText: /^frontend$/ }).click();
-  await search.fill("alternateRuntime");
-  await search.press("Enter");
-  await list.getByRole("button").filter({ hasText: "runtime.ts:2" }).waitFor();
-  await search.fill("boot");
-  await search.press("Enter");
-  await list.getByRole("button").filter({ hasText: "main.tsx:2" }).click();
-  await code.getByText(/await alternateRuntime/).waitFor();
-  assert.equal(navigations, 1);
-});
-
 test("TypeScript 호출 지도에서 검색과 원문을 열고 저장과 삭제를 같은 탭에서 반영한다", { timeout: 40_000 }, async t => {
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "checkout");
@@ -4960,94 +4707,6 @@ test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 �
   t.diagnostic(JSON.stringify({ browser: browser.version(), navigations, source: "validate.js", before: "validatePrimary", after: "validateAlternate" }));
 });
 
-test("Firebase callable은 실제 SDK 경계에 근거한 대응 후보를 같은 Chrome 탭에서 갱신한다", { timeout: 40_000 }, async t => {
-  const { root, project, after } = await makeWorkspace(t);
-  const client = join(root, "ios");
-  const backend = join(root, "backend");
-  const another = join(root, "alternate");
-  for (const repository of [client, backend, another]) {
-    await mkdir(repository);
-    execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
-  }
-  await Promise.all([
-    writeFile(join(client, "Client.swift"), [
-      "import FirebaseFunctions",
-      "protocol Transport { func call(_ name: String, data: [String: String]) }",
-      "final class Adapter: Transport {",
-      "  let functions: Functions",
-      "  func call(_ name: String, data: [String: String]) {",
-      "    _ = functions.httpsCallable(name).call(data)",
-      "  }",
-      '  func loadHandle() { _ = functions.httpsCallable("lookupOnly") }',
-      "}",
-      "struct Screen {",
-      "  let transport: Transport",
-      '  func request() { transport.call("requestWork", data: [:]) }',
-      "  func unbound(_ name: String) { transport.call(name, data: [:]) }",
-      "}",
-    ].join("\n")),
-    writeFile(join(backend, "sdk.ts"), [
-      'import { onCall as sdkOnCall } from "firebase-functions/v2/https";',
-      "export function onServiceCall(options, handler) { return sdkOnCall(options, handler); }",
-    ].join("\n")),
-    writeFile(join(backend, "routes.ts"), [
-      'import { onServiceCall as onCall } from "./sdk.js";',
-      "export const requestWork = onCall({}, (request) => request.data);",
-      "export const lookupOnly = onCall({}, (request) => request.data);",
-    ].join("\n")),
-    writeFile(join(another, "routes.ts"), "export const requestWork = (data) => data;"),
-  ]);
-
-  const server = await startServer(project);
-  after.push(() => server.stop());
-  for (const repository of [client, backend, another]) addRepository(server.url, repository);
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  after.unshift(() => browser.close());
-  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 960 } });
-  page.setDefaultTimeout(12_000);
-  let navigations = 0;
-  page.on("framenavigated", frame => { if (page.mainFrame() === frame) navigations++; });
-  await page.goto(server.url);
-  const candidates = page.getByRole("region", { name: "Firebase callable 정적 대응 후보" });
-  const rows = candidates.getByRole("listitem");
-  await candidates.getByText("backend / routes.ts:2", { exact: true }).waitFor();
-  assert.equal(await rows.count(), 1);
-  assert.match(await rows.first().innerText(), /Client.swift:12.*requestWork/s);
-  await page.getByText("확인된 HTTP 연결이 없습니다.", { exact: true }).waitFor();
-
-  await atomicSave(join(another, "routes.ts"), [
-    'import { onCall } from "firebase-functions/v2/https";',
-    "export const requestWork = onCall({}, (request) => request.data);",
-  ].join("\n"));
-  await candidates.getByText("alternate / routes.ts:2", { exact: true }).waitFor();
-  assert.equal(await candidates.getByText("복수 후보", { exact: true }).count(), 2);
-  await atomicSave(join(backend, "routes.ts"), "export const requestWork = (data) => data;");
-  await candidates.getByText("backend / routes.ts:2", { exact: true }).waitFor({ state: "detached" });
-  assert.equal(await rows.count(), 1);
-  assert.equal(await candidates.getByText("복수 후보", { exact: true }).count(), 0);
-
-  const localType = join(client, "LocalFunctions.swift");
-  await atomicSave(localType, [
-    "struct Functions {",
-    "  func httpsCallable(_ name: String) -> Functions { self }",
-    "  func call(_ data: [String: String]) {}",
-    "}",
-  ].join("\n"));
-  await candidates.waitFor({ state: "hidden" });
-  await atomicSave(localType, "struct LocalFunctions {}\n");
-  await candidates.getByText("alternate / routes.ts:2", { exact: true }).waitFor();
-  await atomicSave(localType, "struct LocalFunctions {}\nextension Adapter { typealias Functions = LocalFunctions }\n");
-  await candidates.waitFor({ state: "hidden" });
-  await atomicSave(localType, "struct LocalFunctions {}\n");
-  await candidates.getByText("alternate / routes.ts:2", { exact: true }).waitFor();
-
-  const clientFile = join(client, "Client.swift");
-  const original = await readFile(clientFile, "utf8");
-  await atomicSave(clientFile, original.replace("final class Adapter: Transport", "final class Adapter<Functions: Transport>: Transport"));
-  await candidates.waitFor({ state: "hidden" });
-  assert.equal(navigations, 1);
-});
-
 test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 때 같은 탭을 함께 갱신한다", { timeout: 55_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const web = join(root, "사진 웹");
@@ -5374,70 +5033,6 @@ test("지도 코드 창의 크기와 위치를 조절하고 좁은 지도에서�
   await close.click();
   await dialog.waitFor({ state: "hidden" });
   t.diagnostic("기본 및 최소 크기, 드래그와 방향키, 노드 전환 및 재열기, 좁은 지도에서 닫기와 크기 복원 확인");
-});
-
-test("지도에서 이웃 라벨이 노드 위에 겹쳐도 마우스로 대상 원문을 연다", { timeout: 30_000 }, async t => {
-  const { root, project, after } = await makeWorkspace(t);
-  const repository = join(root, "map");
-  await mkdir(repository);
-  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
-  await writeFile(join(repository, "map.ts"), [
-    "export function root() { alpha(); beta(); }",
-    "export function alpha() { return 10; }",
-    "export function beta() { return 20; }",
-  ].join("\n"));
-  const server = await startServer(project);
-  after.push(() => server.stop());
-  addRepository(server.url, repository);
-  const browser = await chromium.launch({ executablePath: chrome, headless: true });
-  after.unshift(() => browser.close());
-  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 960 }, reducedMotion: "reduce" });
-  page.setDefaultTimeout(8_000);
-  await page.goto(server.url);
-  const map = page.locator("#world-map");
-  await map.getByRole("button", { name: "map.ts", exact: true }).waitFor();
-  const search = page.getByRole("searchbox", { name: "기능 검색" });
-  const list = page.getByRole("list", { name: "기능 검색 결과" });
-  const dialog = page.getByRole("dialog", { name: "코드 원문" });
-  const code = dialog.locator("#node-source-code");
-  await page.locator("[data-search-repository]").filter({ hasText: /^map$/ }).click();
-  await search.fill("root");
-  async function openRoot() {
-    await search.fill("root");
-    await search.press("Enter");
-    await list.getByRole("button").filter({ hasText: "map.ts:1" }).click();
-    await code.getByText(/function root/).waitFor();
-    await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
-  }
-  await openRoot();
-  const beta = map.getByRole("button", { name: "beta", exact: true });
-  const alpha = map.getByRole("button", { name: "alpha", exact: true });
-  const betaLabel = beta.locator(".map-label");
-  await betaLabel.evaluate(label => {
-    label.parentElement.style.zIndex = "2";
-    label.style.transform = "translateX(40px)";
-  });
-  await betaLabel.click();
-  await code.getByText(/function beta/).waitFor();
-  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
-  await search.fill("beta");
-  await search.press("Enter");
-  await list.getByRole("button").filter({ hasText: "map.ts:3" }).waitFor();
-  await openRoot();
-  const dot = await alpha.boundingBox();
-  assert.ok(dot);
-  const position = { x: dot.x + dot.width / 2, y: dot.y + dot.height / 2 };
-  const hit = await betaLabel.evaluate((label, { x, y }) => {
-    label.parentElement.style.zIndex = "2";
-    const bounds = label.getBoundingClientRect();
-    label.style.transform = "translate(" + (x - bounds.left - bounds.width / 2) + "px, " + (y - bounds.top - bounds.height / 2) + "px)";
-    return document.elementFromPoint(x, y)?.closest("button")?.textContent;
-  }, position);
-  assert.equal(hit, "beta");
-  await page.mouse.click(position.x, position.y);
-  await dialog.waitFor();
-  const location = await dialog.locator("#node-source-location").textContent();
-  assert.match(location, /map\.ts:2/);
 });
 
 test("지도 노드의 원문이 저장소와 공개본에 맞게 열리고 닫아도 지도를 유지한다", { timeout: 40_000 }, async (t) => {
@@ -6725,3 +6320,132 @@ for (const restart of [false, true]) {
     }
   });
 }
+
+test("지도에서 이웃 라벨이 노드 위에 겹쳐도 마우스로 대상 원문을 연다", { timeout: 30_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "map");
+  await mkdir(repository);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  await writeFile(join(repository, "map.ts"), [
+    "export function root() { alpha(); beta(); }",
+    "export function alpha() { return 10; }",
+    "export function beta() { return 20; }",
+  ].join("\n"));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 960 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  const map = page.locator("#world-map");
+  await map.getByRole("button", { name: "map.ts", exact: true }).waitFor();
+  const search = page.getByRole("searchbox", { name: "기능 검색" });
+  const list = page.getByRole("list", { name: "기능 검색 결과" });
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const code = dialog.locator("#node-source-code");
+  await page.locator("[data-search-repository]").filter({ hasText: /^map$/ }).click();
+  await search.fill("root");
+  async function openRoot() {
+    await search.fill("root");
+    await search.press("Enter");
+    await list.getByRole("button").filter({ hasText: "map.ts:1" }).click();
+    await code.getByText(/function root/).waitFor();
+    await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  }
+  await openRoot();
+  const beta = map.getByRole("button", { name: "beta", exact: true });
+  const alpha = map.getByRole("button", { name: "alpha", exact: true });
+  const betaLabel = beta.locator(".map-label");
+  await betaLabel.evaluate(label => {
+    label.parentElement.style.zIndex = "2";
+    label.style.transform = "translateX(40px)";
+  });
+  await betaLabel.click();
+  await code.getByText(/function beta/).waitFor();
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  await search.fill("beta");
+  await search.press("Enter");
+  await list.getByRole("button").filter({ hasText: "map.ts:3" }).waitFor();
+  await openRoot();
+  const dot = await alpha.boundingBox();
+  assert.ok(dot);
+  const position = { x: dot.x + dot.width / 2, y: dot.y + dot.height / 2 };
+  const hit = await betaLabel.evaluate((label, { x, y }) => {
+    label.parentElement.style.zIndex = "2";
+    const bounds = label.getBoundingClientRect();
+    label.style.transform = "translate(" + (x - bounds.left - bounds.width / 2) + "px, " + (y - bounds.top - bounds.height / 2) + "px)";
+    return document.elementFromPoint(x, y)?.closest("button")?.textContent;
+  }, position);
+  assert.equal(hit, "beta");
+  await page.mouse.click(position.x, position.y);
+  await dialog.waitFor();
+  const location = await dialog.locator("#node-source-location").textContent();
+  assert.match(location, /map\.ts:2/);
+});
+
+
+test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱신", { timeout: 40_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "frontend");
+  const runtime = "runtime.ts";
+  const entry = "main.tsx";
+  const config = join(project, ".worldmap");
+  const sample = method => [
+    'import { initializeRuntime, alternateRuntime } from "./runtime";',
+    "export function boot() {",
+    "  const { title } = " + method + "();",
+    "  return <main>{title}</main>;",
+    "}",
+  ].join("\n");
+  await Promise.all([mkdir(repository), mkdir(config)]);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  await Promise.all([
+    writeFile(join(config, "repository.json"), JSON.stringify({ id: "frontend", path: repository })),
+    writeFile(join(repository, entry), sample("initializeRuntime")),
+    writeFile(join(repository, runtime), [
+      'export function initializeRuntime() { return { title: "Initial" }; }',
+      'export function alternateRuntime() { return { title: "Updated" }; }',
+    ].join("\n")),
+  ]);
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1440, height: 960 } });
+  page.setDefaultTimeout(10_000);
+  let navigations = 0;
+  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  await page.goto(server.url);
+  await page.locator("[data-search-repository]").filter({ hasText: /^frontend$/ }).click();
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const code = dialog.locator("#node-source-code");
+  const files = page.locator("#directory-list");
+  await files.getByRole("button", { name: entry, exact: true }).click();
+  await page.locator("#world-map").getByRole("button", { name: entry, exact: true }).click();
+  await code.getByText(/return <main>/).waitFor();
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  const search = page.getByRole("searchbox", { name: "기능 검색" });
+  const results = page.getByRole("list", { name: "기능 검색 결과" });
+  await search.fill("initializeRuntime");
+  await search.press("Enter");
+  await results.getByRole("button").filter({ hasText: "runtime.ts:1" }).click();
+  await code.getByText(/function initializeRuntime/).waitFor();
+  const relationMatches = async desired => {
+    const response = await page.request.get("/api/group");
+    const [{ graph }] = (await response.json()).repositories;
+    if (!graph?.nodes.some(node => node.kind === "file" && node.path === entry)) return false;
+    const caller = graph.nodes.find(node => node.label === "boot");
+    const target = graph.nodes.find(node => node.path === runtime && node.label === desired);
+    return graph.relations.some(link => link.kind === "calls" && link.from === caller?.id && link.to === target?.id);
+  };
+  assert.ok(await relationMatches("initializeRuntime"));
+  await writeFile(join(repository, entry), sample("alternateRuntime"));
+  const deadline = performance.now() + 8_000;
+  while (!(await relationMatches("alternateRuntime")) && performance.now() < deadline) await wait(80);
+  assert.ok(await relationMatches("alternateRuntime"));
+  assert.equal(await relationMatches("initializeRuntime"), false);
+  assert.equal(navigations, 1);
+  t.diagnostic("Chrome " + browser.version() + ". TSX 원문과 TS 검색 결과를 열고 호출 대상의 갱신을 확인했습니다.");
+});

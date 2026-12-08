@@ -47,8 +47,6 @@ async function assembleGraph(
         previous.httpFiles[i].standardPromiseAll !== undefined)) {
     graph.nodes = graph.nodes.concat(previousGraph.nodes.filter(node => node.kind === "function" && isScriptSource(node.path)));
     graph.relations = graph.relations.concat(previousGraph.relations.filter(relation => isScriptSource(relation.path)));
-    const exports = previousGraph.firebaseCallables?.filter(fact => fact.kind === "export");
-    if (exports?.length) graph.firebaseCallables = (graph.firebaseCallables ?? []).concat(exports);
     graph.unresolvedCalls += previousGraph.unresolvedCalls - resolveSwiftGraph(previous).unresolvedCalls;
     return { graph, previousGraph, additionalParsedFiles: 0 };
   }
@@ -69,9 +67,6 @@ async function assembleGraph(
   for (const language of ["typescript", "javascript"] as const) {
     if (!sources[language].size) continue;
     const scriptGraph = resolveScriptGraph(sources[language], language);
-    if (scriptGraph.firebaseCallables) {
-      graph.firebaseCallables = (graph.firebaseCallables ?? []).concat(scriptGraph.firebaseCallables);
-    }
     graph.nodes = graph.nodes.concat(scriptGraph.nodes);
     graph.relations = graph.relations.concat(scriptGraph.nodes.map(node => ({
       from: httpFileId(node.path), to: node.id, kind: "contains", path: node.path, line: node.line,

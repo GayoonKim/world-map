@@ -17,7 +17,7 @@ import { projectKeyFlow, watchProjectFlow } from "./project-flow.js";
 import { readCodeSearch, readGraph } from "./database.js";
 import type { AnalysisRequest, AnalysisResult, FlowBases, GroupView, HttpConnection, HttpFact, ProjectFlowLocation, PublishedImplementation, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
 import { flowBasisForFile, relativePath } from "./plan.js";
-import { matchFirebaseCallables, matchHttp } from "./group.js";
+import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
 import { isAnalyzedSource, isProtected } from "./sources.js";
 import { openTaskCatalog } from "./tasks.js";
@@ -651,10 +651,7 @@ async function readGroup(): Promise<GroupView> {
     publication: database?.publication,
     graph: database ? await readPublished(database, readGraph) : null,
   }));
-  const published = await Promise.all(reads);
-  const firebaseCandidates = matchFirebaseCallables(published);
-  return { repositories: published, connections: currentConnections,
-    ...(firebaseCandidates.length ? { firebaseCandidates } : {}) };
+  return { repositories: await Promise.all(reads), connections: currentConnections };
 }
 
 async function readInput(request: IncomingMessage): Promise<{ path: string; syncBranch?: string }> {

@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
-import type { CodeNode, FirebaseCallableFact, FlowDiagram, Graph } from "./graph.js";
+import type { CodeNode, FlowDiagram, Graph } from "./graph.js";
 import { discoverSources, isSwiftSource, readSource } from "./sources.js";
 import { swiftGrammar } from "./swift-wasm.js";
 
@@ -61,20 +61,12 @@ type Declaration = { node: CodeNode; type: CodeNode; staticMember: boolean; file
 type Call = { caller: Declaration; qualifier?: string; signature: string; line: number };
 type AmbiguousMember = { owner: string; name: string };
 
-type FirebaseSwiftUse =
-  | { kind: "direct"; name: string; file: string; line: number; owner: string }
-  | { kind: "forward"; name: string; file: string; line: number; contract: string; signature: string }
-  | { kind: "adapter"; contract: string; signature: string; owner: string };
-
 export interface SwiftFileFacts extends Graph {
   path: string;
   digest: string;
   calls: Call[];
   declarations: Declaration[];
   ambiguousMembers?: AmbiguousMember[];
-  firebase?: FirebaseSwiftUse[];
-  firebaseFunctionsShadowed?: boolean;
-  firebaseShadowingExtensions?: string[];
 }
 
 export interface SwiftSnapshot {
@@ -123,82 +115,6 @@ function declarationSignature(methodName: SyntaxNode, parameters: SyntaxNode[]):
   ));
 }
 
-function definesFirebaseFunctionsType(node: SyntaxNode): boolean {
-  return (node.type === "typealias_declaration" || node.type === "protocol_declaration" ||
-    (node.type === "class_declaration" && swiftTypeKinds.has(node.childForFieldName("declaration_kind")?.type ?? ""))) &&
-    node.childForFieldName("name")?.text === "Functions";
-}
-
-function firebaseSwiftUses(root: SyntaxNode, path: string): FirebaseSwiftUse[] {
-  const sdk = children(root, "import_declaration").some(node => children(node, "identifier")[0]?.text === "FirebaseFunctions");
-  const uses: FirebaseSwiftUse[] = [];
-  function literalName(node: SyntaxNode | null): string | undefined {
-    if (node?.type === "line_string_literal") return /^"([A-Za-z][A-Za-z0-9_-]*)"$/.exec(node.text)?.[1];
-  }
-
-  for (const owner of children(root, "class_declaration")) {
-    const body = owner.childForFieldName("body");
-    const ownerName = owner.childForFieldName("name")?.text;
-    if (!body || !ownerName || !swiftTypeKinds.has(owner.childForFieldName("declaration_kind")?.type ?? "")) continue;
-    const sdkUnshadowed = sdk && !children(body).some(definesFirebaseFunctionsType) &&
-      !children(owner, "type_parameters").some(parameters => children(parameters, "type_parameter").some(parameter =>
-        children(parameter, "type_identifier")[0]?.text === "Functions"));
-    const fields = new Map<string, string>();
-    for (const property of children(body, "property_declaration")) {
-      const binding = property.childForFieldName("name")?.childForFieldName("bound_identifier");
-      const type = children(property, "type_annotation")[0]?.namedChildren[0];
-      if (binding && type?.type === "user_type" && /^\w+$/.test(type.text)) fields.set(binding.text, type.text);
-    }
-    const contracts = children(owner, "inheritance_specifier").map(specifier => specifier.text)
-      .filter(contract => /^\w+$/.test(contract));
-    for (const method of children(body, "function_declaration")) {
-      const methodBody = method.childForFieldName("body");
-      const name = method.childForFieldName("name");
-      if (!methodBody || methodBody.hasError || !name) continue;
-      const parameters = children(method, "parameter");
-      const firstParameter = parameters[0]?.childForFieldName("name")?.text;
-      const shadowed = new Set<string>();
-      const calls: SyntaxNode[] = [];
-      function walk(node: SyntaxNode): void {
-        if (node.type === "function_declaration" || node.type === "class_declaration") return;
-        const binding = node.childForFieldName("bound_identifier");
-        if (binding) shadowed.add(binding.text);
-        if (node.type === "lambda_parameter") shadowed.add(node.childForFieldName("name")?.text ?? node.text);
-        if (node.type === "call_expression") calls.push(node);
-        for (const child of children(node)) walk(child);
-      }
-      walk(methodBody);
-      const parameterNames = new Set(parameters.map(parameter => parameter.childForFieldName("name")?.text));
-      for (const expression of calls) {
-        const callee = children(expression)[0];
-        const lookup = sdkUnshadowed && callee?.type === "navigation_expression" &&
-          callee.childForFieldName("suffix")?.text.replace(/\s/g, "") === ".call"
-          ? callee.childForFieldName("target") : null;
-        const sdkHandle = lookup?.type === "call_expression" ? lookup : null;
-        const target = sdkHandle ?? expression;
-        const call = callShape(target);
-        if (!call?.qualifier || shadowed.has(call.qualifier) || parameterNames.has(call.qualifier)) continue;
-        const receiver = fields.get(call.qualifier);
-        if (!receiver || children(target)[0].text.replace(/\s/g, "") !==
-            `${call.qualifier}.${call.name}`) continue;
-        const first = call.args[0]?.childForFieldName("value") ?? null;
-        const literal = literalName(first);
-        if (sdkHandle && receiver === "Functions" && call.key === "httpsCallable(_:)") {
-          if (literal) uses.push({ kind: "direct", name: literal, file: path, line: location(expression), owner: ownerName });
-          else if (first?.type === "simple_identifier" && first.text === firstParameter && !shadowed.has(first.text)) {
-            const forwarded = declarationSignature(name, parameters);
-            for (const contract of contracts) uses.push({ kind: "adapter", contract, signature: forwarded, owner: ownerName });
-          }
-        } else if (literal && call.key === "call(_:data:)") {
-          uses.push({ kind: "forward", name: literal, file: path, line: location(expression),
-            contract: receiver, signature: call.key });
-        }
-      }
-    }
-  }
-  return uses;
-}
-
 function extractFile(parser: SwiftParser, path: string, text: string, digest: string): SwiftFileFacts {
   const ambiguousMembers: AmbiguousMember[] = [];
   const graph: SwiftFileFacts = { ...emptyGraph(), path, digest, calls: [], declarations: [], ambiguousMembers };
@@ -217,11 +133,6 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
   const tree = parser.parse(text);
   try {
     if (tree.rootNode.hasError) graph.syntaxIssues++;
-    if (children(tree.rootNode).some(definesFirebaseFunctionsType)) graph.firebaseFunctionsShadowed = true;
-    if (text.includes("httpsCallable") || text.includes("call")) {
-      const uses = firebaseSwiftUses(tree.rootNode, path);
-      if (uses.length) graph.firebase = uses;
-    }
     for (const type of children(tree.rootNode, "class_declaration")) {
       const name = type.childForFieldName("name");
       const body = type.childForFieldName("body");
@@ -230,7 +141,6 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
       if (kind === "extension") {
         const owner = children(name, "type_identifier").at(-1)?.text;
         if (owner) {
-          if (children(body).some(definesFirebaseFunctionsType)) (graph.firebaseShadowingExtensions ??= []).push(owner);
           for (const method of children(body, "function_declaration")) {
             const methodName = method.childForFieldName("name");
             if (methodName) ambiguousMembers.push({ owner, name: methodName.text });
@@ -285,23 +195,10 @@ const plainValue = /^(?:simple_identifier|integer_literal|real_literal|boolean_l
 const comparisonOperator = /^(?:==|!=|<|<=|>|>=)$/;
 const callBoundary = "호출 내부는 현재 분석 범위 밖입니다.";
 
-function simpleStringArgument(node: SyntaxNode | null): boolean {
-  if (node?.type !== "line_string_literal") return false;
-  return children(node, "interpolated_expression").every(part => {
-    const value = part.childForFieldName("value");
-    return plainValue.test(value?.type ?? "") || (value?.type === "navigation_expression" &&
-      value.childForFieldName("target")?.type === "simple_identifier" &&
-      value.childForFieldName("suffix")?.childForFieldName("suffix")?.type === "simple_identifier");
-  });
-}
-
-function flowCall(node: SyntaxNode, strings = false, opaqueArguments = false): string | undefined {
+function flowCall(node: SyntaxNode): string | undefined {
   if (node.type !== "call_expression") return;
   const call = callShape(node);
-  if (!call || (!opaqueArguments && !call.args.every(arg => {
-    const value = arg.childForFieldName("value");
-    return plainValue.test(value?.type ?? "") || strings && simpleStringArgument(value);
-  }))) return;
+  if (!call || !call.args.every((arg) => plainValue.test(arg.childForFieldName("value")?.type ?? ""))) return;
   if (!call.qualifier) return call.key;
   if (children(node)[0].text.replace(/\s/g, "") === `${call.qualifier}.${call.name}`) return `${call.qualifier}.${call.key}`;
 }
@@ -377,7 +274,7 @@ export async function analyzeSwiftFlow(source: string, declaration: string | Cod
 }
 
 type FlowStep = FlowDiagram["steps"][number];
-type Invocation = { expression: SyntaxNode; call: string; awaited: boolean; throwing: boolean; optional: boolean };
+type Invocation = { expression: SyntaxNode; call: string; awaited: boolean; throwing: boolean };
 type CallSite = { line: number; owner: string; signature: string; step: FlowStep };
 type RelatedFlow = { sites: CallSite[]; takeStep: () => boolean };
 export const invalidFlowSource = "Swift 소스의 문법 오류를 고친 뒤 저장해 주세요.";
@@ -482,13 +379,12 @@ function summarizeImplementation(diagram: FlowDiagram, facts: Map<string, Summar
   return lines.length ? [...new Set(lines)].slice(0, 3).join(" ") : undefined;
 }
 
-function flowExpression(expression: SyntaxNode): { value: SyntaxNode; awaited: boolean; throwing: boolean; optional: boolean } | undefined {
+function flowExpression(expression: SyntaxNode): { value: SyntaxNode; awaited: boolean; throwing: boolean } | undefined {
   let value = expression;
-  let operator: string | undefined;
-  if (value.type === "try_expression") {
+  const throwing = value.type === "try_expression";
+  if (throwing) {
     const operand = value.childForFieldName("expr");
-    operator = children(value, "try_operator")[0]?.text;
-    if (!operand || (operator !== "try" && operator !== "try?")) return;
+    if (!operand || children(value, "try_operator")[0]?.text !== "try") return;
     value = operand;
   }
   const awaited = value.type === "await_expression";
@@ -497,29 +393,14 @@ function flowExpression(expression: SyntaxNode): { value: SyntaxNode; awaited: b
     if (!operand) return;
     value = operand;
   }
-  return { value, awaited, throwing: operator === "try", optional: operator === "try?" };
+  return { value, awaited, throwing };
 }
 
 function invocation(expression: SyntaxNode): Invocation | undefined {
   const parsed = flowExpression(expression);
-  if (!parsed || (parsed.optional && !parsed.awaited)) return;
-  const call = flowCall(parsed.value, true, parsed.optional);
-  if (call) return { expression: parsed.value, call, awaited: parsed.awaited, throwing: parsed.throwing, optional: parsed.optional };
-}
-
-function closedIntegerRange(node: SyntaxNode, bindings: Map<string, Binding>): boolean {
-  if (node.type !== "range_expression") return false;
-  const start = node.childForFieldName("start");
-  const end = node.childForFieldName("end");
-  if (!start || !end || !/^\s*\.\.\.\s*$/.test(node.text.slice(start.text.length, -end.text.length))) return false;
-  function integer(bound: SyntaxNode): number {
-    const binding = bound.type === "simple_identifier" ? bindings.get(bound.text) : undefined;
-    const text = binding?.kind === "integer" ? binding.literal : bound.type === "integer_literal" ? bound.text : "";
-    return decimalInteger.test(text) ? Number(text) : NaN;
-  }
-  const lower = integer(start);
-  const upper = integer(end);
-  return Number.isSafeInteger(lower) && Number.isSafeInteger(upper) && lower <= upper;
+  if (!parsed) return;
+  const call = flowCall(parsed.value);
+  if (call) return { expression: parsed.value, call, awaited: parsed.awaited, throwing: parsed.throwing };
 }
 
 // 한 행의 호출 관계가 실제로 이 구문을 가리킬 때만 구현을 연결한다.
@@ -621,14 +502,10 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
     diagram.sourceNode = published.id;
   }
   const summaryFacts = related ? new Map<string, SummaryFact>() : undefined;
-  let hasRangeOrErrorFlow = false;
-  function connect(incoming: Edge[], to: string): void {
-    for (const entry of incoming) diagram.links.push({ id: String(diagram.links.length), ...entry, to });
-  }
   function add(line: number, label: string, incoming: Edge[], unresolved?: string, fact?: SummaryFact): string {
     const id = String(diagram.steps.length);
     diagram.steps.push({ id, label, line, unresolved });
-    connect(incoming, id);
+    for (const entry of incoming) diagram.links.push({ id: String(diagram.links.length), ...entry, to: id });
     if (fact && summaryFacts) {
       summaryFacts.set(id, fact);
       diagram.steps[Number(id)].overviewLabel = overviewLabel(fact);
@@ -650,7 +527,7 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
   }
 
   function walk(nodes: SyntaxNode[], incoming: Edge[], inherited = new Map<string, Binding>(),
-    inheritedTasks = new Set<string>(), failures?: Edge[]): Edge[] {
+    inheritedTasks = new Set<string>()): Edge[] {
     let next = incoming;
     const bindings = new Map(inherited);
     const tasks = new Set(inheritedTasks);
@@ -694,9 +571,7 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
           !children(node, "where_clause").length) {
         const item = node.childForFieldName("item")?.childForFieldName("bound_identifier");
         const collection = node.childForFieldName("collection");
-        const numericRange = collection && closedIntegerRange(collection, bindings);
-        if (item && collection && (collection.type === "simple_identifier" || numericRange)) {
-          hasRangeOrErrorFlow ||= Boolean(numericRange);
+        if (item && collection?.type === "simple_identifier") {
           const loop = add(location(node), `${collection.text}의 항목을 하나씩 순회`, next, undefined,
             { kind: "loop", collection: collection.text });
           const inner = children(node, "statements")[0];
@@ -705,37 +580,16 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
           const loopTasks = new Set(tasks);
           loopTasks.delete(item.text);
           const end = walk(inner ? children(inner) : [],
-            [{ from: loop, condition: `${item.text}: 순회할 항목이 있을 때` }], loopBindings, loopTasks, failures);
-          if (end.length) {
-            const repeated = add(node.endPosition.row + 1, "반복 본문이 끝나면 다음 항목으로 진행", end, undefined,
-              numericRange ? { kind: "action", text: "다음 항목 확인" } : undefined);
-            if (numericRange) connect([{ from: repeated }], loop);
-          }
+            [{ from: loop, condition: `${item.text}: 순회할 항목이 있을 때` }], loopBindings, loopTasks);
+          if (end.length) add(node.endPosition.row + 1, "반복 본문이 끝나면 다음 항목으로 진행", end);
           next = [{ from: loop, condition: iterationFinished }];
-          continue;
-        }
-      }
-      if (related && node.type === "do_statement") {
-        const [handler, ...others] = children(node, "catch_block");
-        if (handler && !others.length && children(handler).every(part =>
-          part.type === "catch_keyword" || part.type === "statements")) {
-          hasRangeOrErrorFlow = true;
-          const attempt = children(node, "statements")[0];
-          const caught: Edge[] = [];
-          const normal = walk(attempt ? children(attempt) : [], next, bindings, tasks, caught);
-          if (caught.length) {
-            const entry = add(location(handler), "catch 오류 처리", caught, undefined, { kind: "action", text: "오류 처리" });
-            const recovery = children(handler, "statements")[0];
-            next = normal.concat(walk(recovery ? children(recovery) : [], [{ from: entry }], bindings, tasks, failures));
-          } else next = normal;
           continue;
         }
       }
       if (node.type === "if_statement" || node.type === "guard_statement") {
         const named = children(node);
         const condition = node.childForFieldName("condition");
-        const candidate = related && condition ? invocation(condition) : undefined;
-        const inspected = candidate?.optional ? undefined : candidate;
+        const inspected = related && condition ? invocation(condition) : undefined;
         const call = inspected?.call ?? (condition && flowCall(condition));
         const reading = published && node.type === "guard_statement" && condition?.text === "let" &&
           named[1]?.type === "simple_identifier" && named[3]?.type === "else"
@@ -754,15 +608,12 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
           const from = inspected && !reading
             ? callStep(node, inspected, inspected.awaited ? `${label} 결과를 기다려 조건 확인` : label, next, fact)
             : add(location(node), label, next, reading?.note ?? (call ? callBoundary : undefined), fact);
-          if (inspected?.throwing && failures) {
-            failures.push(...leaveScope(location(node), [{ from, condition: "호출 또는 대기에서 오류를 던질 때" }]));
-          }
           const yes = [{ from, condition: branches[0] }];
           const no = [{ from, condition: branches[1] }];
           const blocks = children(node, "statements");
           const alternative = children(node, "if_statement")[0];
           if (node.type === "guard_statement") {
-            const failure = walk(blocks[0] ? children(blocks[0]) : [], no, bindings, tasks, failures);
+            const failure = walk(blocks[0] ? children(blocks[0]) : [], no, bindings, tasks);
             if (failure.length) add(location(node), "실패 뒤 흐름 확인 필요", failure, "지원하지 않는 종료 방식",
               { kind: "unknown" });
             if (reading) {
@@ -776,8 +627,8 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
             const thenBlock = beforeElse.find((item) => item.type === "statements");
             const elseBlock = blocks.find((item) => item !== thenBlock);
             next = [
-              ...walk(thenBlock ? children(thenBlock) : [], yes, bindings, tasks, failures),
-              ...walk(alternative ? [alternative] : elseBlock ? children(elseBlock) : [], no, bindings, tasks, failures),
+              ...walk(thenBlock ? children(thenBlock) : [], yes, bindings, tasks),
+              ...walk(alternative ? [alternative] : elseBlock ? children(elseBlock) : [], no, bindings, tasks),
             ];
           }
           continue;
@@ -788,7 +639,7 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
         const expression = propertyValue && immutable && variable ? propertyValue : returns ? children(node)[0] : node;
         const inspected = expression && invocation(expression);
         if (inspected && (asyncBinding ? !inspected.awaited : !property || !!variable && immutable)) {
-          const { call, awaited, throwing, optional } = inspected;
+          const { call, awaited, throwing } = inspected;
           if (asyncBinding && variable) {
             tasks.add(variable);
             unawaited.add(variable);
@@ -801,13 +652,6 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
           const condition = asyncBinding ? "자식 작업을 시작한 뒤" :
             awaited ? "호출의 대기가 정상 종료된 뒤" : throwing ? "오류 없이 반환된 뒤" : "정상 반환 뒤";
           next = [{ from, condition }];
-          if (!asyncBinding && throwing && failures) {
-            failures.push(...leaveScope(location(node), [{ from, condition: "호출 또는 대기에서 오류를 던질 때" }]));
-          }
-          if (optional) {
-            hasRangeOrErrorFlow = true;
-            next.push({ from, condition: "오류를 무시하고 계속할 때" });
-          }
           if (returns) {
             add(location(node), "호출 결과를 반환하고 종료", leaveScope(location(node), next), undefined,
               { kind: "exit", action: "호출 결과를 반환" });
@@ -852,13 +696,8 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
       }
       if (published && node.type === "control_transfer_statement" && children(node, "throw_keyword").length) {
         const value = children(node)[1]?.text ?? "";
-        if (failures) {
-          const from = add(location(node), "오류를 던짐", next, undefined, { kind: "action", text: "오류 전달" });
-          failures.push(...leaveScope(location(node), [{ from, condition: "오류를 던질 때" }]));
-        } else {
-          const error = /^[\p{L}_][\p{L}\p{N}_.]*$/u.test(value) ? `${value} 오류를 던져 종료` : "오류를 던져 종료";
-          add(location(node), error, leaveScope(location(node), next), undefined, { kind: "exit", action: "오류로 종료" });
-        }
+        const error = /^[\p{L}_][\p{L}\p{N}_.]*$/u.test(value) ? `${value} 오류를 던져 종료` : "오류를 던져 종료";
+        add(location(node), error, leaveScope(location(node), next), undefined, { kind: "exit", action: "오류로 종료" });
         return [];
       }
       add(location(node), "이후 흐름 확인 필요", next, "이 구문은 현재 분석 범위 밖입니다.", { kind: "unknown" });
@@ -882,15 +721,6 @@ function describeSwiftFlow(root: SyntaxNode, declaration: string | CodeNode, rel
   const pending = walk(statements ? children(statements) : [], [{ from: start }]);
   if (pending.length) add(body.endPosition.row + 1, "함수 끝", pending, undefined, { kind: "finish" });
   if (summaryFacts) diagram.summary = summarizeImplementation(diagram, summaryFacts);
-  if (hasRangeOrErrorFlow) {
-    const key = (id: string) => "swift-range-error-v1:" + id;
-    for (const step of diagram.steps) step.id = key(step.id);
-    for (const link of diagram.links) {
-      link.id = key(link.id);
-      link.from = key(link.from);
-      link.to = key(link.to);
-    }
-  }
   return { diagram, owner: match.owner, staticMember: match.staticMember };
 }
 
@@ -1009,18 +839,6 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph {
       candidates.push(declaration);
       declarations.set(key, candidates);
     }
-  }
-
-  if (!snapshot.files.some(file => file.firebaseFunctionsShadowed)) {
-    const shadowed = new Set(snapshot.files.flatMap(file => file.firebaseShadowingExtensions ?? []));
-    const evidence = snapshot.files.flatMap(file => file.firebase ?? []).filter(use =>
-      use.kind === "forward" || !shadowed.has(use.owner));
-    const adapters = new Set(evidence.flatMap(use =>
-      use.kind === "adapter" ? [JSON.stringify([use.contract, use.signature])] : []));
-    const firebaseCallables = evidence.flatMap<FirebaseCallableFact>(use =>
-      use.kind === "direct" || (use.kind === "forward" && adapters.has(JSON.stringify([use.contract, use.signature])))
-        ? [{ kind: "request", name: use.name, file: use.file, line: use.line }] : []);
-    if (firebaseCallables.length) graph.firebaseCallables = firebaseCallables;
   }
 
   for (const call of snapshot.files.flatMap((file) => file.calls)) {
