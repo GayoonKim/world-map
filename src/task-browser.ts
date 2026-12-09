@@ -307,17 +307,31 @@ export function showTaskPreviews(
     }));
   }
 
-  function reviewLink(label: string, url: string): HTMLAnchorElement {
+  function reviewLink(label: string, url: string, showArrow = true): HTMLAnchorElement {
     const link = document.createElement("a");
     link.href = url;
     link.target = "_blank";
     link.rel = "noopener noreferrer";
     link.textContent = label;
-    const external = document.createElement("span");
-    external.textContent = " ↗";
-    external.setAttribute("aria-hidden", "true");
-    link.append(external);
+    if (showArrow) {
+      const external = document.createElement("span");
+      external.textContent = " ↗";
+      external.setAttribute("aria-hidden", "true");
+      link.append(external);
+    }
     return link;
+  }
+
+  function reviewAction(control: HTMLElement, description: string, id: string): HTMLElement {
+    const action = document.createElement("div");
+    action.className = "task-pr-action";
+    control.classList.add("task-pr-control");
+    control.setAttribute("aria-describedby", id);
+    const destination = document.createElement("small");
+    destination.id = id;
+    destination.textContent = description;
+    action.append(control, destination);
+    return action;
   }
 
   function showPullReviews(task: TaskItem, reviews: ReviewView[]): void {
@@ -330,21 +344,39 @@ export function showTaskPreviews(
     const rendered = JSON.stringify([taskViewKey(task), reviews]);
     if (rendered === renderedPullReviews) return;
     renderedPullReviews = rendered;
-    get("task-pr-reviews").replaceChildren(...reviews.map(review => {
+    get("task-pr-reviews").replaceChildren(...reviews.map((review, index) => {
+      const id = `task-pr-review-${index}`;
       const article = document.createElement("article");
       article.className = "task-tab-entry";
+      article.setAttribute("aria-labelledby", `${id}-title`);
+      const meta = document.createElement("div");
+      meta.className = "task-pr-meta";
       const badge = document.createElement("span");
       badge.className = "task-pr-status";
       badge.dataset.status = review.status;
       badge.textContent = statusText[review.status];
+      const label = `${review.repository.split("/").at(-1)} #${review.number}`;
+      const filesUrl = `https://github.com/${review.repository}/pull/${review.number}/files`;
       const heading = document.createElement("h2");
-      heading.textContent = review.repository + " #" + review.number;
+      heading.id = `${id}-title`;
+      heading.textContent = review.title ?? label;
+      meta.append(badge);
+      if (review.title) {
+        const number = reviewLink(label, filesUrl, false);
+        number.className = "task-pr-number";
+        number.title = "GitHub PR 변경 파일, 새 탭";
+        meta.append(number);
+      }
       const facts: [string, string][] = [["멈춘 이유", review.reason], ["다음 조치", review.nextAction]];
       if (review.owner) facts.push(["담당 역할", review.owner]);
       const actions = document.createElement("div");
       actions.className = "task-pr-actions";
-      actions.append(reviewLink("GitHub에서 리뷰", "https://github.com/" + review.repository + "/pull/" + review.number + "/files"));
-      if (review.log) actions.append(reviewLink("검사 로그 보기", review.log));
+      if (review.status === "review" || !review.log || !review.title) {
+        actions.append(reviewAction(reviewLink("GitHub에서 리뷰", filesUrl), "PR 변경 파일, 새 탭", `${id}-files`));
+      }
+      if (review.log) {
+        actions.append(reviewAction(reviewLink("검사 로그 보기", review.log), "GitHub Actions 실행 상세, 새 탭", `${id}-log`));
+      }
       const message = document.createElement("p");
       message.className = "message task-error";
       message.setAttribute("role", "status");
@@ -365,9 +397,9 @@ export function showTaskPreviews(
             source.disabled = false;
           }
         });
-        actions.append(source);
+        actions.append(reviewAction(source, "World Map 코드 지도와 원문", `${id}-source`));
       }
-      article.append(badge, heading, reviewFacts(facts), actions, message);
+      article.append(meta, heading, reviewFacts(facts), actions, message);
       return article;
     }));
   }
@@ -401,12 +433,15 @@ export function showTaskPreviews(
           });
         row.className = "sidebar-tree-item";
         row.title = task.title;
+        const name = document.createElement("span");
+        name.className = "task-row-title";
+        name.textContent = task.title;
+        row.replaceChildren(name);
         if (task.reviewStatus) {
           const status = document.createElement("span");
           status.className = "task-row-status";
           status.dataset.status = task.reviewStatus;
           status.textContent = statusText[task.reviewStatus];
-          row.classList.add("task-row-with-status");
           row.append(status);
         }
         item.append(row);

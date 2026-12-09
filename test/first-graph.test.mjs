@@ -707,7 +707,8 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
     await page.mouse.move(x + offset, y, { steps: 4 });
     await page.mouse.up();
   };
-  await resizeChat(-210);
+  const narrowBy = await page.locator(".map").evaluate(panel => panel.clientWidth - 640);
+  await resizeChat(-narrowBy);
   await tables.nth(2).waitFor();
   assert.deepEqual(await headers(), [
     ["검토 기준", "대기 작업을 Task로 관리", "Combine debounce 채택안"],
@@ -716,7 +717,7 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
   ]);
   assert.equal(await alternatives.getByText("채택안", { exact: true }).count(), 1);
   assert.ok(await tables.evaluateAll(items => items.every(table => table.scrollWidth <= table.clientWidth)));
-  await resizeChat(210);
+  await resizeChat(narrowBy);
   await tables.nth(2).waitFor({ state: "detached" });
   assert.deepEqual(await headers(), wideGroups);
   assert.ok(await review.getByText("입력할 때마다 타이머를 처음부터 맞춥니다.", { exact: true }).isVisible());
@@ -1281,7 +1282,7 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   await another.goto(independent ? server.url : proxy.url);
   await Promise.all([page, another].map(showTasks));
   await Promise.all([page, another].map((tab) => tab.getByRole("button", { name: "사진 크기 검사", exact: true }).click()));
-  await page.getByRole("heading", { name: "사진 크기 검사", level: 2, exact: true }).waitFor();
+  await page.locator("#chat").getByRole("heading", { name: "작업 대화" }).waitFor();
   await page.getByRole("button", { name: "GPT-6-Luna medium", exact: true }).waitFor();
   await page.getByText("Main [default]", { exact: true }).waitFor();
   await page.getByText("weekly 43% left", { exact: true }).waitFor();
@@ -3402,6 +3403,7 @@ test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱�
 
 test("작업 계획과 테스트 계획을 나누고 조치가 남은 PR만 같은 탭에 표시한다", { timeout: 40_000 }, async t => {
   const { root, project, repository, after } = await makeFixture(t);
+  const { environment } = await setupCodexFixture(root, after);
   const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trim();
   git("add", ".");
   git("-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "검증 기준");
@@ -3419,7 +3421,8 @@ test("작업 계획과 테스트 계획을 나누고 조치가 남은 PR만 같�
 const endpoint = process.argv.at(-1);
 const number = Number(endpoint.split("/").at(-1));
 const state = JSON.parse(require("node:fs").readFileSync(process.env.WORLDMAP_TEST_PULLS, "utf8"));
-console.log(JSON.stringify({ ...state, number, html_url: "https://github.com/team/fixture/pull/" + number }));
+console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 전송 동작 조정" : "전송 검사 결과 확인",
+  html_url: "https://github.com/team/fixture/pull/" + number }));
 `, { mode: 0o755 });
   const tasks = join(root, "tasks");
   const taskFolder = join(tasks, "photo");
@@ -3435,12 +3438,12 @@ console.log(JSON.stringify({ ...state, number, html_url: "https://github.com/tea
   const report = join(taskFolder, "worldmap-pr-review.json");
   await writeFile(plan, JSON.stringify(task));
   await writeFile(join(taskFolder, "worldmap-plan-limit.json"), JSON.stringify(phase));
-  const server = await startServer(project, { PATH: directory + ":" + process.env.PATH, WORLDMAP_TEST_PULLS: state,
-    WORLDMAP_YWYP_PR_POLICY: policy }, ["--tasks-dir", tasks]);
+  const server = await startServer(project, { ...environment, PATH: directory + ":" + environment.PATH + ":" + process.env.PATH,
+    WORLDMAP_TEST_PULLS: state, WORLDMAP_YWYP_PR_POLICY: policy }, ["--codex-chat", "--tasks-dir", tasks]);
   after.push(() => server.stop());
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   after.unshift(() => browser.close());
-  const page = await browser.newPage({ baseURL: server.url });
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1034, height: 640 } });
   page.setDefaultTimeout(8000);
   await page.goto("/");
   await showTasks(page);
@@ -3495,12 +3498,28 @@ console.log(JSON.stringify({ ...state, number, html_url: "https://github.com/tea
   const panel = page.getByRole("tabpanel", { name: "PR 검토" });
   await panel.getByText(waiting.reason).waitFor();
   await panel.getByText(hold.reason).waitFor();
+  await page.locator("#chat").getByRole("heading", { name: "작업 대화" }).waitFor();
+  assert.deepEqual(await page.locator("#workspace").evaluate(workspace =>
+    ["#sidebar", ".map", "#chat"].map(selector => workspace.querySelector(selector).getBoundingClientRect().width)), [202, 572, 246]);
+  assert.ok(await panel.locator("article").evaluateAll(cards =>
+    cards.length === 2 && cards.every(card => card.getBoundingClientRect().width >= 510 && card.getBoundingClientRect().bottom <= innerHeight)));
+  await panel.getByRole("article", { name: "공용 전송 동작 조정" }).getByText("fixture #12").waitFor();
+  const holdCard = panel.getByRole("article", { name: "전송 검사 결과 확인" });
+  const holdFiles = holdCard.getByRole("link", { name: "fixture #13" });
+  assert.equal(await holdFiles.getAttribute("href"), "https://github.com/team/fixture/pull/13/files");
+  assert.equal(await holdCard.getByRole("link", { name: "GitHub에서 리뷰" }).count(), 0);
   assert.deepEqual(await page.locator("#task-list .task-row-status").allTextContents(), ["검증 보류"]);
   const files = panel.getByRole("link", { name: "GitHub에서 리뷰" }).first();
   assert.equal(await files.getAttribute("href"), "https://github.com/team/fixture/pull/12/files");
   assert.equal(await files.getAttribute("target"), "_blank");
-  assert.equal(await panel.getByRole("link", { name: "검사 로그 보기" }).getAttribute("href"), hold.log);
+  assert.equal(await files.getAttribute("aria-describedby"), "task-pr-review-0-files");
+  await panel.getByText("PR 변경 파일, 새 탭").first().waitFor();
+  const log = panel.getByRole("link", { name: "검사 로그 보기" });
+  assert.equal(await log.getAttribute("href"), hold.log);
+  assert.equal(await log.getAttribute("target"), "_blank");
+  await panel.getByText("GitHub Actions 실행 상세, 새 탭").waitFor();
   const sourceButton = panel.getByRole("button", { name: "관련 코드 보기" });
+  await panel.getByText("World Map 코드 지도와 원문").waitFor();
   await sourceButton.click();
   await page.locator(".node-source-review-line").waitFor();
   assert.equal(await page.locator(".node-source-review-line").textContent(), String(callerLine));

@@ -21,10 +21,10 @@ export type ReviewAssessment = PullRequestReference & {
   { status: "pass"; verification: Verification }
 );
 export type ReviewView = PullRequestReference & {
-  status: HoldStatus; reason: string; nextAction: string; owner?: string; head?: string; source?: SourceLocation; log?: string;
+  status: HoldStatus; title?: string; reason: string; nextAction: string; owner?: string; head?: string; source?: SourceLocation; log?: string;
 };
 export type ReviewFile = { planVersion: string; reviews: ReviewAssessment[] };
-export type CurrentPull = { head: string; base: string; baseRef: string; open: boolean; draft: boolean };
+export type CurrentPull = { head: string; base: string; baseRef: string; open: boolean; draft: boolean; title?: string };
 export type PublicationContext = {
   review: ReviewAssessment; planVersion: string; approved: boolean;
 };
@@ -120,14 +120,14 @@ export async function currentPull(folder: string, ref: PullRequestReference): Pr
   if (!validRepository(ref.repository) || !positive(ref.number)) throw new Error("연결된 PR을 확인해 주세요.");
   const path = "repos/" + ref.repository + "/pulls/" + ref.number;
   const data = await github(folder, ["api", "--hostname", "github.com", path]) as {
-    number?: number; html_url?: string; state?: string; draft?: boolean;
+    number?: number; html_url?: string; state?: string; draft?: boolean; title?: string;
     head?: { sha?: string }; base?: { sha?: string; ref?: string };
   };
   if (data?.number !== ref.number || data.html_url?.toLowerCase() !== "https://github.com/" + ref.repository.toLowerCase() + "/pull/" + ref.number ||
       !commit(data.head?.sha) || !commit(data.base?.sha) || !validBranch(data.base?.ref) ||
       (data.state !== "open" && data.state !== "closed")) throw new Error("GitHub에서 PR의 최신 기준을 확인할 수 없습니다.");
   return { head: data.head.sha, base: data.base.sha, baseRef: data.base.ref,
-    open: data.state === "open", draft: data.draft === true };
+    open: data.state === "open", draft: data.draft === true, title: typeof data.title === "string" ? data.title.trim() || undefined : undefined };
 }
 
 export function matchesPull(review: ReviewAssessment, remote: CurrentPull): boolean {
@@ -141,10 +141,12 @@ export function holdView(ref: PullRequestReference, reason: string): ReviewView 
 
 export function reviewView(review: ReviewAssessment, remote: CurrentPull, currentPlan: boolean): ReviewView | undefined {
   if (!remote.open || remote.draft) return;
-  if (!currentPlan || !matchesPull(review, remote)) return holdView(review, "계획이나 PR의 최신 기준이 바뀌어 다시 검증해야 합니다.");
+  if (!currentPlan || !matchesPull(review, remote)) {
+    return { ...holdView(review, "계획이나 PR의 최신 기준이 바뀌어 다시 검증해야 합니다."), title: remote.title };
+  }
   if (review.status === "pass") return;
   const { repository, number, status, reason, nextAction, owner, head, source, log } = review;
-  return { repository, number, status, reason, nextAction, owner, head, source, log };
+  return { repository, number, status, title: remote.title, reason, nextAction, owner, head, source, log };
 }
 
 export async function commonPolicyDigest(): Promise<string> {

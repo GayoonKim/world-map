@@ -10,38 +10,43 @@ const get = <T extends HTMLElement>(id: string) => document.getElementById(id) a
 
 function showPanels(): void {
   const workspace = get("workspace");
+  const task = get("task-map");
   const wide = matchMedia("(min-width: 901px)");
   const chatEnabled = workspace.dataset.chatEnabled === "true";
   const panels = [
-    { name: "sidebar", enabled: true, width: 244, min: 190, direction: 1 },
-    { name: "chat", enabled: chatEnabled, width: 460, min: 260, direction: -1 },
+    { name: "sidebar", enabled: true, defaultWidth: 244, taskWidth: 202, min: 190, taskMin: 190, direction: 1 },
+    { name: "chat", enabled: chatEnabled, defaultWidth: 460, taskWidth: 246, min: 260, taskMin: 230, direction: -1 },
   ].map(panel => ({
-    ...panel, visible: panel.enabled, panel: get(panel.name), divider: get(`${panel.name}-divider`),
+    ...panel, width: undefined as number | undefined,
+    visible: panel.enabled, panel: get(panel.name), divider: get(`${panel.name}-divider`),
     toggle: get<HTMLButtonElement>(`${panel.name}-toggle`), current: 0, max: 0, overlayWidth: 420, preview: undefined as number | undefined,
   }));
   let overlay: typeof panels[number] | undefined;
   const snapWidth = 24;
   const isExpanded = (panel: typeof panels[number]) => wide.matches ? panel.visible : overlay === panel;
+  const minWidth = (panel: typeof panels[number]) => task.hidden || !wide.matches ? panel.min : panel.taskMin;
 
   function draw(): void {
+    workspace.toggleAttribute("data-task-view", !task.hidden);
     const capacity = workspace.clientWidth - 320 - 7 * panels.filter(panel => panel.visible).length;
     let remaining = capacity;
     panels.forEach((panel, index) => {
-      const laterMin = panels.slice(index + 1).reduce((sum, after) => sum + (after.visible ? after.min : 0), 0);
-      const minimum = panel.preview === undefined ? panel.min : 0;
-      panel.current = panel.visible ? Math.max(minimum, Math.min(panel.preview ?? panel.width, remaining - laterMin)) : 0;
+      const laterMin = panels.slice(index + 1).reduce((sum, after) => sum + (after.visible ? minWidth(after) : 0), 0);
+      const minimum = panel.preview === undefined ? minWidth(panel) : 0;
+      const width = panel.preview ?? panel.width ?? (task.hidden ? panel.defaultWidth : panel.taskWidth);
+      panel.current = panel.visible ? Math.max(minimum, Math.min(width, remaining - laterMin)) : 0;
       remaining -= panel.current;
     });
     for (const panel of panels) {
       const expanded = isExpanded(panel);
       if (wide.matches) {
-        panel.max = Math.max(panel.min, remaining + panel.current);
+        panel.max = Math.max(minWidth(panel), remaining + panel.current);
       } else {
         panel.max = Math.min(420, workspace.clientWidth - 12);
         panel.current = expanded ? Math.min(panel.preview ?? panel.overlayWidth, panel.max) : 0;
       }
       panel.panel.hidden = !expanded;
-      panel.panel.toggleAttribute("data-narrowing", expanded && panel.current < panel.min);
+      panel.panel.toggleAttribute("data-narrowing", expanded && panel.current < minWidth(panel));
       panel.divider.hidden = !expanded;
       panel.toggle.setAttribute("aria-expanded", String(expanded));
       panel.divider.setAttribute("aria-valuemax", String(panel.max));
@@ -62,7 +67,7 @@ function showPanels(): void {
     };
     panel.toggle.addEventListener("click", () => setExpanded(!isExpanded(panel)));
     const resize = (width: number, max: number) => {
-      const chosen = Math.round(Math.min(max, Math.max(panel.min, width)));
+      const chosen = Math.round(Math.min(max, Math.max(minWidth(panel), width)));
       if (wide.matches) panel.width = chosen;
       else panel.overlayWidth = chosen;
       draw();
@@ -99,11 +104,12 @@ function showPanels(): void {
       if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home") return;
       event.preventDefault();
       const step = (event.key === "ArrowRight" ? 20 : -20) * panel.direction;
-      if (event.key === "Home" || (step < 0 && panel.current <= panel.min)) setExpanded(false);
+      if (event.key === "Home" || (step < 0 && panel.current <= minWidth(panel))) setExpanded(false);
       else resize(panel.current + step, panel.max);
     });
   }
   new ResizeObserver(draw).observe(workspace);
+  new MutationObserver(draw).observe(task, { attributes: true, attributeFilter: ["hidden"] });
   draw();
 }
 

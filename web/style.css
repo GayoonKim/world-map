@@ -384,18 +384,86 @@ button:disabled { opacity: .65; cursor: default; }
 }
 @media (max-width: 680px) { .masthead { min-height: 56px; padding: 0 12px; } .brand { font-size: 17px; gap: 7px; } }
 
-.task-tabs { display: flex; flex-wrap: wrap; gap: 18px; border-bottom: 1px solid var(--border); }
-.task-tabs button { background: transparent; color: var(--muted); border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 0; }
+[data-task-view] > .map { padding: 20px clamp(16px, 2.8vw, 33px) 42px; scrollbar-gutter: auto; }
+[data-task-view] #task-title {
+  margin: 0 0 12px; font-size: clamp(21px, 2.5vw, 26px); line-height: 1.28;
+}
+[data-task-view] .sidebar { display: flex; flex-direction: column; padding: 0 12px 14px; }
+[data-task-view] .sidebar-heading { margin: 0 -12px 14px; padding: 10px 9px; }
+[data-task-view] .sidebar-tabs { gap: 3px; }
+[data-task-view] .sidebar-tabs button { padding: 6px 3px; border-radius: 5px; font-size: 12px; font-weight: 500; }
+[data-task-view] #show-base-map {
+  margin-block-start: auto; padding: 8px 4px 0; border-radius: 0;
+  background: transparent; color: var(--muted); font-size: 12px; font-weight: 500; text-align: start;
+}
+[data-task-view] #show-base-map:hover { color: var(--accent); }
+[data-task-view] #tasks-panel { padding-block-end: 14px; }
+[data-task-view] #task-list summary { list-style: none; color: #eef1f1; font-weight: 650; }
+[data-task-view] #task-list summary::-webkit-details-marker { display: none; }
+[data-task-view] #task-list details:not([open]) summary::before { color: var(--muted); }
+[data-task-view] #task-list ul { margin-inline-start: 7px; padding-inline-start: 7px; }
+[data-task-view] #task-list li + li { margin-block-start: 4px; }
+[data-task-view] .sidebar-tree-item {
+  display: grid; grid-template-columns: 9px minmax(0, 1fr); gap: 3px 8px;
+  align-items: start; padding: 8px; border-radius: 5px; white-space: normal;
+}
+[data-task-view] .sidebar-tree-item::before { margin: 3px 0 0; }
+.task-row-title { min-width: 0; overflow-wrap: anywhere; }
+.task-row-status { grid-column: 2; }
+[data-task-view] .chat .panel-heading { padding: 13px 13px 12px; }
+[data-task-view] #chat-title { color: #eef1f1; font-size: 15px; font-weight: 650; }
+[data-task-view] .chat-scroll { padding: 13px 13px 6px; }
+[data-task-view] .chat-message { border-radius: 7px; padding: 9px 10px; }
+[data-task-view] .chat-message p { font-size: 12px; }
+[data-task-view] .chat-footer { padding: 10px 13px 11px; }
+[data-task-view] #chat-input { display: block; min-height: 54px; border-radius: 6px; padding: 7px; font-size: 13px; }
+[data-task-view] #chat-input::placeholder { color: var(--muted); }
+[data-task-view] .chat-metadata { gap: 3px 4px; }
+
+.task-tabs { display: flex; flex-wrap: wrap; gap: 0 18px; border-bottom: 1px solid var(--border); }
+.task-tabs button {
+  min-height: 38px; padding: 6px 0; margin-bottom: -1px; border: 0; border-bottom: 2px solid transparent;
+  border-radius: 0; background: transparent; color: var(--muted); font-size: 13px; font-weight: 550;
+}
 .task-tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--accent); }
-.task-tab-entry { padding: 12px 0; overflow-wrap: anywhere; }
-.task-tab-entry + .task-tab-entry { border-top: 1px solid var(--border); }
-.task-tab-entry h2 { font-size: 15px; margin-block: 7px; }
-.task-tab-entry dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 10px; margin: 0; }
-.task-tab-entry dt { color: var(--muted); }
+#task-pr-panel { padding: 16px 0 0; border: 0; background: transparent; }
+#task-pr-reviews { display: grid; gap: 12px; }
+.task-tab-entry {
+  min-width: 0; padding: 13px 15px 14px; border: 1px solid var(--border); border-radius: 8px;
+  background: var(--panel); font-size: 13px; line-height: 1.55; overflow-wrap: anywhere;
+}
+.task-pr-meta { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.task-pr-number { min-width: 0; color: var(--muted); font-size: 11px; text-align: end; text-decoration: none; }
+.task-pr-number:hover { color: var(--accent); text-decoration: underline; }
+.task-tab-entry h2 { margin: 5px 0 8px; color: #eef1f1; font-size: 15px; font-weight: 650; }
+.task-tab-entry dl { display: grid; grid-template-columns: 65px minmax(0, 1fr); gap: 5px 6px; margin: 0; }
+.task-tab-entry dt { color: var(--muted); font-size: 12px; padding-top: 1px; }
 .task-tab-entry dd { margin: 0; white-space: pre-wrap; }
-.task-pr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 10px; }
-.task-pr-actions a { color: var(--accent); }
-.task-pr-status, .task-row-status { color: #edbd86; font-size: 12px; }
+.task-pr-actions { display: flex; flex-wrap: wrap; align-items: start; gap: 9px 22px; margin-top: 12px; }
+.task-pr-action { display: grid; justify-items: start; gap: 4px; min-width: 0; }
+.task-pr-action small { color: var(--muted); font-size: 11px; }
+.task-pr-control {
+  display: inline-flex; align-items: center; justify-content: center; gap: 5px; min-height: 33px;
+  padding: 5px 10px; border: 1px solid var(--field-border); border-radius: 6px;
+  background: var(--surface); color: var(--accent); font: inherit; font-size: 12px; text-decoration: none;
+}
+.task-pr-control:hover { background: var(--raised); }
+.task-pr-control:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.task-pr-status, .task-row-status { color: #ebbc87; font-size: 11px; }
 .task-pr-status[data-status="hold"], .task-row-status[data-status="hold"] { color: #edada9; }
-.task-row-status { display: block; padding-inline-start: 19px; }
+.task-pr-status {
+  display: inline-flex; align-items: center; gap: 6px; border-radius: 4px; padding: 2px 7px;
+  background: #2b231b; font-weight: 650; white-space: nowrap;
+}
+.task-pr-status[data-status="hold"] { background: #2a2023; }
+.task-pr-status::before { content: ""; width: 5px; height: 5px; border: 1px solid currentColor; border-radius: 50%; }
+.task-pr-status[data-status="hold"]::before { border-radius: 1px; }
+@media (pointer: coarse) {
+  .task-tabs button, .task-pr-control, [data-task-view] .sidebar-tree-item { min-height: 44px; }
+}
+@media (max-width: 480px) {
+  [data-task-view] > .map { padding-block-start: 20px; }
+  .task-tab-entry dl { grid-template-columns: minmax(0, 1fr); gap: 0; }
+  .task-tab-entry dd + dt { margin-block-start: 7px; }
+}
 .node-source-review-line { background: #284638; color: #c7f1df; }
