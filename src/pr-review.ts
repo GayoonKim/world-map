@@ -15,15 +15,15 @@ export type SourceLocation = { path: string; line: number };
 type HoldStatus = "review" | "hold";
 type Verification = { author: string; reviewer: string; evidence: string; checks: { name: string; evidence: string }[] };
 export type ReviewAssessment = PullRequestReference & {
-  head: string; base: string; baseRef: string; commonPolicy: string; projectPolicy?: string; projectPolicyPath?: string;
+  head: string; base: string; baseRef: string; commonPolicy?: string; projectPolicy?: string; projectPolicyPath?: string;
 } & (
   { status: HoldStatus; reason: string; nextAction: string; owner?: string; source?: SourceLocation; log?: string } |
-  { status: "pass"; verification: Verification }
+  { status: "pass"; verification?: Verification }
 );
 export type ReviewView = PullRequestReference & {
   status: HoldStatus; title?: string; reason: string; nextAction: string; owner?: string; head?: string; source?: SourceLocation; log?: string;
 };
-export type ReviewFile = { planVersion: string; reviews: ReviewAssessment[] };
+export type ReviewFile = { schemaVersion: 1 | 2; planVersion: string; reviews: ReviewAssessment[] };
 export type CurrentPull = { head: string; base: string; baseRef: string; open: boolean; draft: boolean; title?: string };
 export type PublicationContext = {
   review: ReviewAssessment; planVersion: string; approved: boolean;
@@ -67,18 +67,24 @@ function checkLog(value: unknown, repository: string): string {
   return url.origin + url.pathname;
 }
 
-function parseAssessment(value: unknown): ReviewAssessment {
+function legacyPolicy(input: Record<string, unknown>) {
+  if (!digest(input.commonPolicy) || (input.projectPolicy !== undefined && !digest(input.projectPolicy)) ||
+      (input.projectPolicyPath !== undefined && input.projectPolicy === undefined)) {
+    throw new Error("PR 검토의 정책 버전을 확인해 주세요.");
+  }
+  return { commonPolicy: input.commonPolicy, projectPolicy: input.projectPolicy,
+    projectPolicyPath: input.projectPolicyPath === undefined ? undefined : repositoryPath(input.projectPolicyPath) };
+}
+
+function parseAssessment(value: unknown, schemaVersion: ReviewFile["schemaVersion"]): ReviewAssessment {
   const input = record(value, "PR 판정");
   if (!validRepository(input.repository) || !positive(input.number) ||
-      !commit(input.head) || !commit(input.base) || !validBranch(input.baseRef) ||
-      !digest(input.commonPolicy) || (input.projectPolicy !== undefined && !digest(input.projectPolicy)) ||
-      (input.projectPolicyPath !== undefined && input.projectPolicy === undefined)) {
-    throw new Error("PR, 최신 커밋, 기준 브랜치 및 정책 버전을 확인해 주세요.");
+      !commit(input.head) || !commit(input.base) || !validBranch(input.baseRef)) {
+    throw new Error("PR, 최신 커밋과 기준 브랜치를 확인해 주세요.");
   }
   const basis = {
     repository: input.repository.toLowerCase(), number: input.number, head: input.head, base: input.base,
-    baseRef: input.baseRef, commonPolicy: input.commonPolicy, projectPolicy: input.projectPolicy,
-    projectPolicyPath: input.projectPolicyPath === undefined ? undefined : repositoryPath(input.projectPolicyPath),
+    baseRef: input.baseRef, ...(schemaVersion === 1 ? legacyPolicy(input) : {}),
   };
   if (input.status === "review" || input.status === "hold") {
     return { ...basis, status: input.status, reason: shortText(input.reason, "멈춘 이유"),
@@ -87,7 +93,9 @@ function parseAssessment(value: unknown): ReviewAssessment {
       source: input.source === undefined ? undefined : sourceLocation(input.source),
       log: input.log === undefined ? undefined : checkLog(input.log, basis.repository) };
   }
-  if (input.status !== "pass" || input.risk !== "low" || input.planMatched !== true) {
+  if (input.status !== "pass") throw new Error("PR 판정 상태를 확인해 주세요.");
+  if (schemaVersion === 2) return { ...basis, status: "pass" };
+  if (input.risk !== "low" || input.planMatched !== true) {
     throw new Error("통과 판정에는 저위험 확인과 승인된 계획 대조가 필요합니다.");
   }
   const evidence = record(input.verification, "독립 실행 검증");
@@ -108,12 +116,13 @@ function parseAssessment(value: unknown): ReviewAssessment {
 
 export function parseReviewFile(value: unknown): ReviewFile {
   const input = record(value, "PR 검토 기록");
-  if (input.schemaVersion !== 1 || !digest(input.planVersion) || !Array.isArray(input.reviews) || input.reviews.length > 100) {
+  const { schemaVersion, planVersion, reviews: values } = input;
+  if ((schemaVersion !== 1 && schemaVersion !== 2) || !digest(planVersion) || !Array.isArray(values) || values.length > 100) {
     throw new Error("PR 검토 기록의 버전, 계획 버전과 판정 목록을 확인해 주세요.");
   }
-  const reviews = input.reviews.map(parseAssessment);
+  const reviews = values.map(value => parseAssessment(value, schemaVersion));
   if (new Set(reviews.map(pullKey)).size !== reviews.length) throw new Error("같은 PR의 판정은 하나만 기록해 주세요.");
-  return { planVersion: input.planVersion, reviews };
+  return { schemaVersion, planVersion, reviews };
 }
 
 export async function currentPull(folder: string, ref: PullRequestReference): Promise<CurrentPull> {

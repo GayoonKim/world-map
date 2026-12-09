@@ -48,6 +48,7 @@ async function main(): Promise<void> {
         !result.review || pullKey(result.review) !== pullKey(ref)) {
       throw new Error(result.error ?? "같은 World Map에서 최신 PR 판정을 확인해 주세요.");
     }
+    if (!result.review.commonPolicy) throw new Error("YWYP 게시는 기존 정책 판정 기록이 필요합니다.");
     if (await commonPolicyDigest() !== result.review.commonPolicy) throw new Error("YWYP 공통 기준이 달라졌습니다. 최신 기준으로 다시 판정해 주세요.");
     if (result.review.projectPolicy) {
       const path = (result.review.projectPolicyPath ?? "REVIEW.md").split("/").map(encodeURIComponent).join("/");

@@ -28,7 +28,10 @@ export async function publishPrReview(load: () => Promise<PublicationContext>, c
       throw new Error("계획이나 PR 검토 기준이 바뀌었습니다. 최신 판정을 다시 확인해 주세요.");
     }
   };
-  if (review.status === "pass" && !context.approved) throw new Error("승인한 계획의 준비 기록이 필요합니다.");
+  const verification = review.status === "pass" ? review.verification : undefined;
+  if (review.status === "pass" && (!context.approved || !verification)) {
+    throw new Error("승인한 계획과 YWYP 검증 근거를 확인해 주세요.");
+  }
 
   const [comments, checks] = await Promise.all([client.comments(), client.checks(review.head)]);
   const owned = comments.filter(comment => comment.body?.startsWith(marker + "\n") &&
@@ -81,10 +84,10 @@ export async function publishPrReview(load: () => Promise<PublicationContext>, c
     await comment([marker, review.status === "review" ? "**리뷰 대기**" : "**검증 보류**",
       "", "**멈춘 이유** " + safe(review.reason), "**다음 조치** " + safe(review.nextAction),
       review.owner ? "**담당 역할** " + safe(review.owner) : undefined, "", links].filter(line => line !== undefined).join("\n"));
-  } else {
+  } else if (verification) {
     await check("success", { title: "YWYP 독립 검증 통과",
       summary: "승인한 계획과 변경을 대조하고 비작성자 실행 검증 및 필수 검사 " +
-        review.verification.checks.length + "개를 확인했습니다.\n\n" + reviewed +
+        verification.checks.length + "개를 확인했습니다.\n\n" + reviewed +
         "\n\n<!-- worldmap-review-version:" + initial + " -->" });
     if (owned[0]) await comment([marker, "**조치 완료**", "", "최신 판정에서 요청한 조치가 해소됐습니다. 검증 결과는 Checks를 확인해 주세요.", "", reviewed].join("\n"));
   }
