@@ -149,6 +149,14 @@ node <World Map 설치 위치>/dist/pr-review-cli.js <작업 폴더명> <작업 
 
 CLI는 설치된 YWYP의 `references/pr-operations.md`를 대조합니다. 다른 위치의 같은 원문을 사용하면 `WORLDMAP_YWYP_PR_POLICY`로 지정합니다. GitHub App 자격으로 게시하는 경우 실제 봇 로그인을 `WORLDMAP_REVIEW_PUBLISHER`에 지정합니다. PR 댓글 게시 권한과 GitHub App의 Check runs 쓰기 권한을 사용하며, 게시 결과에는 댓글이나 Check의 ID와 링크가 출력됩니다.
 
+YWYP에 병합을 위임한 저장소와 대상 브랜치의 PR 한 건은 같은 프로젝트 폴더에서 다음 명령으로 처리할 수 있습니다.
+
+```sh
+node <World Map 설치 위치>/dist/pr-review-cli.js --merge <작업 폴더명> <작업 ID> <owner/repo> <PR 번호> <대상 브랜치>
+```
+
+병합 명령은 승인된 계획의 저위험 통과 판정과 GitHub의 현재 병합 상태를 대조합니다. GitHub에 검증한 PR 커밋을 지정해 병합 커밋을 요청하고, 실제 원격 병합과 두 부모 커밋을 확인합니다. 기준 브랜치 커밋은 요청 직전과 병합 뒤에 대조합니다. 원격 응답이 불확실하면 먼저 PR 상태를 확인합니다. 병합 커밋을 사용할 수 있는 저장소의 단일 PR에 적용합니다.
+
 ## 연결 대응 정보의 CLI 보완
 
 자동 분석으로 확인하기 어려운 연결의 대응 정보를 **별도 CLI 명령으로 추가하는 기능**을 설계하고 있습니다.

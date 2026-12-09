@@ -26,6 +26,7 @@
     "prepack": "npm run build",
     "start": "node dist/server.js",
     "pr:publish": "node dist/pr-review-cli.js",
+    "pr:merge": "node dist/pr-review-cli.js --merge",
     "repo:add": "node scripts/add-repository.mjs",
     "test": "npm run build && node --test test/check-staged.test.mjs test/first-graph.test.mjs test/pr-review.test.mjs test/npm-pack.test.mjs"
   },
