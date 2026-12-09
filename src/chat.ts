@@ -150,8 +150,10 @@ function reviewPlanInstructions(project: string, taskRoot?: string, task?: Targe
     "review.change에는 사용자에게 생길 변화, review.approach의 technology, method, reason에는 기술 이름, 구현 방식, 선택 이유를 각각 적습니다. review.examples와 review.acceptance는 비어 있지 않은 문자열 목록이며 실제 사용 예시와 완료 기준을 담습니다. 비유가 이해에 도움이 되면 review.analogy에 적습니다.",
     "review.intent에는 해결할 문제와 목적을, review.approach.architectureImpact에는 기존 코드에서 달라지는 책임과 호출 또는 데이터 흐름을 확인한 근거에 맞춰 적습니다.",
     "review.approach.alternatives에는 채택안을 포함해 실제 비교한 후보를 적습니다. 채택안 한 개에만 selected: true를 지정합니다. 항목마다 문자열 name, intent(같은 작업 의도에 대한 동작 방식), architectureImpact(기존 구조에 미치는 영향), advantages(장점), disadvantages(단점), tradeoff(얻는 것과 감수하는 점)를 적습니다. 채택안 외에 비교한 후보가 없으면 alternatives는 생략합니다.",
+    "review.tests에는 구현 전에 검토할 테스트를 적습니다. 각 항목에는 name(검증할 동작), steps(초기 상태, 입력과 실행 순서), expected(관찰할 합격 기준), 선택 사항 basis(REVIEW.md 규칙 ID 또는 운영 근거 위치)를 적으세요. 직접 실행한 결과는 테스트 계획과 구분합니다.",
     "작업 설명에서 기술 이름, 코드 식별자와 중요한 수치는 `Combine`, `debounce`, `500ms`처럼 백틱 한 쌍으로 감싸 강조할 수 있습니다.",
     "phases의 각 항목에는 id, title, file, dependsOn을 적습니다. file은 같은 폴더의 worldmap-plan-이름.json입니다. 세부 파일은 일치하는 id, 변경 범위와 충돌 및 진행 조건을 설명하는 summary, 변경을 추적할 changes 목록을 가집니다. changes 항목은 id와 reason을 사용합니다. 간단한 작업은 세부 파일 하나로 작성할 수 있습니다.",
+    "연결된 PR 검토를 요청받으면 설치된 YWYP의 PR 위험도 판정, 대상 브랜치의 AGENTS.md와 연결된 프로젝트 REVIEW.md를 읽으세요. 승인된 계획과 실제 diff, 최신 head와 base, 필수 검사 및 비작성자 실행 증거를 대조하고 작업 폴더의 worldmap-pr-review.json을 갱신하세요. 입력 계약은 World Map의 PR 검토 안내를 따릅니다. 실제 변경의 영향 범위와 복구 근거를 확인해 저위험으로 판정하고, 승인된 계획과 일치하며 최신 독립 검증과 필수 검사를 모두 통과했을 때만 통과를 기록하세요. GitHub 게시는 명확히 요청된 범위에서만 실행합니다.",
     "수치나 결정이 바뀌면 작업 의도, 구현 방식, 아키텍처 영향, 선택 이유와 대안, 예시와 완료 기준 중 영향을 받는 내용을 함께 맞춘 뒤 공통 JSON을 한 번에 교체합니다. 계획을 작성하거나 갱신하는 요청에서는 계획 파일을 편집합니다.",
   ].join("\n");
 }

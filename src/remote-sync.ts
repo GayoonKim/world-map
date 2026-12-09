@@ -74,7 +74,7 @@ export async function syncRemote(folder: string, remote: RemoteBranch): Promise<
   return next;
 }
 
-async function github(folder: string, args: string[]): Promise<unknown> {
+export async function github(folder: string, args: string[]): Promise<unknown> {
   try {
     const { stdout } = await exec("gh", args, { cwd: folder, timeout: 8_000, maxBuffer: 256 * 1024,
       env: { ...process.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1" } });

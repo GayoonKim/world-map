@@ -1,6 +1,10 @@
 import { showFloatingWindow } from "./source-window-browser.js";
 import type { CompletedTask, TaskItem, TaskList, TaskPreview,
-  TaskReview, TaskReviewAlternative, WorkspacePreparationView } from "./plan.js";
+  TaskReview, TaskReviewAlternative } from "./plan.js";
+
+import type { ReviewView } from "./pr-review.js";
+
+const statusText = { review: "리뷰 대기", hold: "검증 보류" } as const;
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const taskViewKey = ({ key, id }: Pick<TaskItem, "key" | "id">): string => JSON.stringify([key, id]);
@@ -86,6 +90,7 @@ function renderReviewTable(candidates: ReviewTableOption[]): HTMLElement {
 
 export function showTaskPreviews(
   events: EventTarget, selectChat: (task?: TaskItem, reviewedPlan?: string) => void, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
+  openRelatedCode: (task: TaskItem, review: ReviewView, trigger: HTMLButtonElement) => Promise<void>,
 ): (names: Map<string, string>) => void {
   const navigation = get("task-list");
   const back = get<HTMLButtonElement>("show-base-map");
@@ -115,24 +120,44 @@ export function showTaskPreviews(
   const spinner = get("task-preview-spinner");
   const alternativesPanel = get("task-review-alternatives");
   const alternativeTables = get("task-review-alternative-tables");
-  const chatEnabled = get("workspace").dataset.chatEnabled === "true";
-  const approvalPanel = get("task-preparation");
-  const approvalTargets = get("task-preparation-targets");
-  const approve = get<HTMLButtonElement>("approve-implementation");
-  const preparationMessage = get("task-preparation-status");
-  const preparationSpinner = get("task-preparation-spinner");
   let catalog: TaskList = { tasks: [], revision: 0 };
   let repositoryNames = new Map<string, string>();
   let selected: TaskItem | undefined;
   let listRequest = 0;
   let previewRequest = 0;
-  let connected = false;
-  let reviewedPlan: string | undefined;
-  let preparationRequest = 0;
-  let preparation: WorkspacePreparationView | undefined;
-  let preparationError: string | undefined;
-  const sendingApprovals = new Set<string>();
-  const cache = new Map<string, TaskReview>();
+  const cache = new Map<string, TaskPreview>();
+  const planTab = get<HTMLButtonElement>("task-plan-tab");
+  const prTab = get<HTMLButtonElement>("task-pr-tab");
+  const tabs = [planTab, get<HTMLButtonElement>("task-tests-tab"), prTab];
+  let activeTab = planTab;
+  let renderedPullReviews = "";
+
+  function showTab(next: HTMLButtonElement): void {
+    activeTab = next;
+    for (const tab of tabs) {
+      const active = tab === next;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      const panel = get(tab.getAttribute("aria-controls")!);
+      panel.hidden = !active;
+      if (active) panel.prepend(notice, spinner);
+    }
+  }
+
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => showTab(tab));
+    tab.addEventListener("keydown", event => {
+      const visible = tabs.filter(candidate => !candidate.hidden);
+      const index = visible.indexOf(tab);
+      const next = event.key === "Home" ? visible[0] : event.key === "End" ? visible.at(-1) :
+        event.key === "ArrowRight" ? visible[(index + 1) % visible.length] :
+        event.key === "ArrowLeft" ? visible[(index + visible.length - 1) % visible.length] : undefined;
+      if (!next) return;
+      event.preventDefault();
+      showTab(next);
+      next.focus();
+    });
+  }
   let reviewComparison: { approach: TaskReview["approach"]; groupSize: number } | undefined;
 
   function showReviewComparisons(approach: TaskReview["approach"]): void {
@@ -211,75 +236,13 @@ export function showTaskPreviews(
     return response.json() as Promise<T>;
   }
 
-  function showPreparation(): void {
-    approvalPanel.hidden = chatEnabled || !selected?.hasImplementation;
-    if (approvalPanel.hidden) return;
-    const preparing = sendingApprovals.has(taskViewKey(selected!)) || preparation?.status === "preparing";
-    const ready = preparation?.status === "ready" && preparation.planVersion === reviewedPlan;
-    const retry = preparation?.status === "failed";
-    approve.textContent = retry ? "작업 공간 준비 다시 시도" : "구현 승인";
-    approve.hidden = Boolean(ready);
-    approve.disabled = Boolean(!connected || preparing || !reviewedPlan || preparation?.planVersion !== reviewedPlan);
-    preparationSpinner.hidden = !preparing;
-    approvalTargets.replaceChildren(...(preparation?.workspaces ?? []).map(({ repository, path, baseCommit }) => {
-      const row = document.createElement("li");
-      const commit = document.createElement("code");
-      commit.textContent = baseCommit;
-      row.append(`${repository} / ${path} / `, commit);
-      return row;
-    }));
-    const error = preparationError ?? preparation?.error;
-    preparationMessage.classList.toggle("task-error", Boolean(error));
-    preparationMessage.textContent = error ?? (ready ? "전용 작업 공간이 준비됐습니다." : "");
-  }
-
-  async function refreshPreparation(): Promise<void> {
-    const task = selected;
-    if (chatEnabled || !task?.id || !task.hasImplementation) return;
-    const request = ++preparationRequest;
-    const params = new URLSearchParams({ task: task.key, id: task.id });
-    try {
-      const response = await graphFetch(`/api/task-preparation?${params}`);
-      const result = await response.json() as WorkspacePreparationView;
-      if (request !== preparationRequest || !selected || taskViewKey(task) !== taskViewKey(selected)) return;
-      preparation = response.ok ? result : undefined;
-      preparationError = response.ok ? undefined : result.error ?? "작업 공간 준비 상태를 확인해 주세요.";
-    } catch {
-      if (request !== preparationRequest) return;
-      preparation = undefined;
-      preparationError = "작업 공간 준비 상태를 확인할 수 없습니다. 연결을 확인해 주세요.";
-    }
-    showPreparation();
-  }
-
-  approve.addEventListener("click", async () => {
-    const task = selected;
-    if (!task?.id || !reviewedPlan || approve.disabled) return;
-    const params = new URLSearchParams({ task: task.key, id: task.id });
-    const key = taskViewKey(task);
-    sendingApprovals.add(key);
-    showPreparation();
-    try {
-      const response = await graphFetch(`/api/task-preparation?${params}`, {
-        method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ planVersion: reviewedPlan }),
-      });
-      const result = await response.json() as WorkspacePreparationView;
-      if (!response.ok) throw new Error(result.error ?? "구현 승인을 다시 시도해 주세요.");
-      if (selected && taskViewKey(task) === taskViewKey(selected)) await refreshPreparation();
-    } catch (error) {
-      if (selected && taskViewKey(task) === taskViewKey(selected)) {
-        preparationError = (error as Error).message;
-      }
-    } finally {
-      sendingApprovals.delete(key);
-      showPreparation();
-    }
-  });
-
   function showPlan(): void {
     const task = selected;
     if (!task) return;
-    const review = cache.get(taskViewKey(task));
+    const preview = cache.get(taskViewKey(task));
+    showTests(preview?.review);
+    showPullReviews(task, preview?.pullReviews ?? []);
+    const review = preview?.review;
     get("task-review").hidden = !review;
     if (!review) return;
     renderReviewText(get("task-review-change"), review.change);
@@ -305,6 +268,140 @@ export function showTaskPreviews(
         return item;
       }));
     }
+  }
+
+  function reviewFacts(items: [string, string][]): HTMLDListElement {
+    const list = document.createElement("dl");
+    for (const [label, text] of items) {
+      const term = document.createElement("dt");
+      const detail = document.createElement("dd");
+      term.textContent = label;
+      renderReviewText(detail, text);
+      list.append(term, detail);
+    }
+    return list;
+  }
+
+  function showTests(review: TaskReview | undefined): void {
+    const tests = review?.tests ?? [];
+    get("task-tests-empty").hidden = !review || Boolean(tests.length);
+    get("task-tests").replaceChildren(...tests.map(test => {
+      const article = document.createElement("article");
+      article.className = "task-plan-copy";
+      const fields = [["검증 대상", test.name], ["실행 조건과 절차", test.steps], ["통과 기준", test.expected]];
+      if (test.basis) fields.push(["운영 근거", test.basis]);
+      for (const [index, [label, value]] of fields.entries()) {
+        const section = document.createElement("section");
+        const heading = document.createElement("h2");
+        heading.textContent = label;
+        const body = document.createElement("p");
+        renderReviewText(body, value);
+        if (index === 0) {
+          section.className = "task-plan-lead";
+          body.className = "task-plan-emphasis";
+        }
+        section.append(heading, body);
+        article.append(section);
+      }
+      return article;
+    }));
+  }
+
+  function reviewLink(label: string, url: string, showArrow = true): HTMLAnchorElement {
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = label;
+    if (showArrow) {
+      const external = document.createElement("span");
+      external.textContent = " ↗";
+      external.setAttribute("aria-hidden", "true");
+      link.append(external);
+    }
+    return link;
+  }
+
+  function reviewAction(control: HTMLElement, description: string, id: string): HTMLElement {
+    const action = document.createElement("div");
+    action.className = "task-pr-action";
+    control.classList.add("task-pr-control");
+    control.setAttribute("aria-describedby", id);
+    const destination = document.createElement("small");
+    destination.id = id;
+    destination.textContent = description;
+    action.append(control, destination);
+    return action;
+  }
+
+  function showPullReviews(task: TaskItem, reviews: ReviewView[]): void {
+    prTab.hidden = !task.reviewStatus;
+    if (prTab.hidden && activeTab === prTab) {
+      const focused = document.activeElement === prTab || get("task-pr-panel").contains(document.activeElement);
+      showTab(planTab);
+      if (focused) planTab.focus();
+    }
+    const rendered = JSON.stringify([taskViewKey(task), reviews]);
+    if (rendered === renderedPullReviews) return;
+    renderedPullReviews = rendered;
+    get("task-pr-reviews").replaceChildren(...reviews.map((review, index) => {
+      const id = `task-pr-review-${index}`;
+      const article = document.createElement("article");
+      article.className = "task-tab-entry";
+      article.setAttribute("aria-labelledby", `${id}-title`);
+      const meta = document.createElement("div");
+      meta.className = "task-pr-meta";
+      const badge = document.createElement("span");
+      badge.className = "task-pr-status";
+      badge.dataset.status = review.status;
+      badge.textContent = statusText[review.status];
+      const label = `${review.repository.split("/").at(-1)} #${review.number}`;
+      const filesUrl = `https://github.com/${review.repository}/pull/${review.number}/files`;
+      const heading = document.createElement("h2");
+      heading.id = `${id}-title`;
+      heading.textContent = review.title ?? label;
+      meta.append(badge);
+      if (review.title) {
+        const number = reviewLink(label, filesUrl, false);
+        number.className = "task-pr-number";
+        number.title = "GitHub PR 변경 파일, 새 탭";
+        meta.append(number);
+      }
+      const facts: [string, string][] = [["멈춘 이유", review.reason], ["다음 조치", review.nextAction]];
+      if (review.owner) facts.push(["담당 역할", review.owner]);
+      const actions = document.createElement("div");
+      actions.className = "task-pr-actions";
+      if (review.status === "review" || !review.log || !review.title) {
+        actions.append(reviewAction(reviewLink("GitHub에서 리뷰", filesUrl), "PR 변경 파일, 새 탭", `${id}-files`));
+      }
+      if (review.log) {
+        actions.append(reviewAction(reviewLink("검사 로그 보기", review.log), "GitHub Actions 실행 상세, 새 탭", `${id}-log`));
+      }
+      const message = document.createElement("p");
+      message.className = "message task-error";
+      message.setAttribute("role", "status");
+      message.hidden = true;
+      if (review.source) {
+        const source = document.createElement("button");
+        source.type = "button";
+        source.textContent = "관련 코드 보기";
+        source.addEventListener("click", async () => {
+          message.hidden = true;
+          source.disabled = true;
+          try {
+            await openRelatedCode(task, review, source);
+          } catch (error) {
+            message.textContent = (error as Error).message;
+            message.hidden = false;
+          } finally {
+            source.disabled = false;
+          }
+        });
+        actions.append(reviewAction(source, "World Map 코드 지도와 원문", `${id}-source`));
+      }
+      article.append(meta, heading, reviewFacts(facts), actions, message);
+      return article;
+    }));
   }
 
   function listView(): void {
@@ -336,6 +433,17 @@ export function showTaskPreviews(
           });
         row.className = "sidebar-tree-item";
         row.title = task.title;
+        const name = document.createElement("span");
+        name.className = "task-row-title";
+        name.textContent = task.title;
+        row.replaceChildren(name);
+        if (task.reviewStatus) {
+          const status = document.createElement("span");
+          status.className = "task-row-status";
+          status.dataset.status = task.reviewStatus;
+          status.textContent = statusText[task.reviewStatus];
+          row.append(status);
+        }
         item.append(row);
         list.append(item);
       }
@@ -347,10 +455,6 @@ export function showTaskPreviews(
 
   function close(): void {
     selected = undefined;
-    preparationRequest++;
-    reviewedPlan = undefined;
-    preparation = undefined;
-    preparationError = undefined;
     selectChat();
     previewRequest++;
     taskMap.hidden = back.hidden = true;
@@ -363,14 +467,7 @@ export function showTaskPreviews(
   function open(task: TaskItem): void {
     const changedTask = !selected || taskViewKey(task) !== taskViewKey(selected);
     selected = task;
-    reviewedPlan = undefined;
-    if (changedTask) {
-      preparationRequest++;
-      preparation = undefined;
-      preparationError = undefined;
-    }
-    showPreparation();
-    void refreshPreparation();
+    if (changedTask) showTab(planTab);
     selectChat(task);
     const number = ++previewRequest;
     completionWindow.cancelDrag();
@@ -394,11 +491,9 @@ export function showTaskPreviews(
       spinner.hidden = true;
       if (result.stale) { void refresh(); return; }
       if (result.review) {
-        cache.set(key, result.review);
+        cache.set(key, result);
         showPlan();
-        reviewedPlan = result.planVersion;
-        selectChat(task, reviewedPlan);
-        showPreparation();
+        selectChat(task, result.planVersion);
       }
       if (result.error) showError(result.error);
       else notice.textContent = "";
@@ -436,22 +531,13 @@ export function showTaskPreviews(
   }
 
   back.addEventListener("click", close);
-  events.addEventListener("open", () => {
-    connected = true;
-    void refresh();
-  });
+  events.addEventListener("open", () => void refresh());
   events.addEventListener("error", () => {
-    connected = false;
     listRequest++;
     previewRequest++;
-    preparationRequest++;
-    showPreparation();
     spinner.hidden = true;
   });
   events.addEventListener("tasks", () => void refresh());
-  events.addEventListener("task-preparation", (event) => {
-    if (JSON.parse((event as MessageEvent<string>).data).task === selected?.id) void refreshPreparation();
-  });
   return (names) => {
     if (names.size === repositoryNames.size && Array.from(names).every(([id, name]) => repositoryNames.get(id) === name)) return;
     repositoryNames = names;

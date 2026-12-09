@@ -1,7 +1,9 @@
+import type { ReviewView } from "./pr-review.js";
+
 type PlanObject = Record<string, unknown>;
 type Workspace = { id: string; repositoryId: string; path: string };
 type ImplementationTarget = { workspace: string; baseCommit: string };
-type PullRequestReference = { repository: string; number: number };
+export type PullRequestReference = { repository: string; number: number };
 type Change = { id: string; reason: string; pullRequests?: PullRequestReference[] };
 type PhaseRef = { id: string; title: string; file: string; dependsOn: string[] };
 export interface TaskPlan {
@@ -26,6 +28,14 @@ export interface TaskReview {
   examples: string[];
   analogy?: string;
   acceptance: string[];
+  tests?: PlannedTest[];
+}
+
+export interface PlannedTest {
+  name: string;
+  steps: string;
+  expected: string;
+  basis?: string;
 }
 
 export interface TaskReviewAlternative {
@@ -59,12 +69,14 @@ export interface TaskItem {
   repositoryIds?: string[];
   hasImplementation?: boolean;
   summary?: TaskSummary;
+  reviewStatus?: ReviewView["status"];
   error?: string;
 }
 
 export interface TaskList { tasks: TaskItem[]; revision: number; error?: string }
 export interface TaskPreview {
   review?: TaskReview;
+  pullReviews?: ReviewView[];
   planVersion?: string;
   error?: string;
   stale?: boolean;
@@ -164,6 +176,15 @@ function parseReview(value: unknown): TaskReview {
     examples: reviewTextList(review.examples, "사용 예시"),
     analogy: optionalText(review.analogy, "비유"),
     acceptance: reviewTextList(review.acceptance, "완료 기준"),
+    tests: review.tests === undefined ? undefined : list(review.tests, "테스트 계획", (value, field) => {
+      const test = object(value, field);
+      return {
+        name: text(test.name, `${field}의 검증 대상`),
+        steps: text(test.steps, `${field}의 실행 조건과 절차`),
+        expected: text(test.expected, `${field}의 기대 결과`),
+        basis: optionalText(test.basis, `${field}의 운영 근거`),
+      };
+    }),
   };
 }
 

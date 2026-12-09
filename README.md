@@ -104,7 +104,7 @@ World Map은 파일과 선언, 직접 호출을 찾기 위해 등록 범위의 �
 
 **진행 중 작업**에서 항목을 선택하면 가운데에 변경 내용, 구현 방식, 선택 이유, 사용 예시, 완료 기준이 표시됩니다. `npm start -- --tasks-dir ./진행작업`으로 작업 폴더를 지정할 수 있으며, 기본 위치는 `.worldmap/tasks`입니다. [계획 입력 계약](docs/architecture.md#작업-설명은-하나의-계획-버전으로-검토)
 
-작업 화면이나 작업 대화에서 구현을 승인하면 검토한 계획의 수정 대상과 기준 커밋에 맞는 전용 Git worktree를 준비합니다. [승인과 작업 공간](docs/architecture.md#구현-승인은-수정할-저장소만-준비)
+작업 대화에서 구현을 요청하면 검토한 계획의 수정 대상과 기준 커밋에 맞는 전용 Git worktree를 준비합니다. [승인과 작업 공간](docs/architecture.md#구현-승인은-수정할-저장소만-준비)
 
 Codex 웹 대화는 `npm start -- --codex-chat`에서 열 수 있습니다. 프로젝트 대화에서 계획을 작성해 달라고 요청하고, 저장한 계획이 목록에 나타나면 해당 작업을 선택해 전용 대화를 엽니다.
 
@@ -129,6 +129,25 @@ Codex 웹 대화는 `npm start -- --codex-chat`에서 열 수 있습니다. 프�
 취소에 따른 원격 브랜치 정리와 PR 닫기는 팀이 맡습니다. 이미 병합한 변경을 유지할지 되돌릴지도 팀이 협의합니다. 일부 PR이 이미 병합됐다면 World Map에서 확인된 PR 상태와 링크를 볼 수 있습니다. 팀이 필요한 GitHub 처리를 마친 뒤 로컬 정리를 요청합니다.
 
 보존할 문서나 민감정보가 든 파일, 다시 구하기 어려운 재현 자료는 처음부터 작업 폴더와 worktree 밖에 보관하세요.
+
+## PR 검토와 게시
+
+작업 상세에서 **작업 계획**과 **테스트 계획**을 각각 읽습니다. 테스트는 설명형 JSON의 `review.tests`에 이름 `name`, 실행 조건과 절차 `steps`, 통과 기준 `expected`, 선택 항목인 운영 근거 `basis`로 기록합니다.
+
+YWYP로 연결된 PR을 판정한 뒤 공통 계획 옆의 `worldmap-pr-review.json`을 갱신합니다. 공통 기준과 프로젝트 규칙은 설치된 YWYP의 PR 위험도 판정 절차를 따릅니다. GitHub 조회와 게시는 `gh`를 사용합니다.
+
+- 검토 파일에는 `schemaVersion: 1`, 작업 상세 API에서 확인한 `planVersion`, `reviews` 배열을 지정합니다.
+- 각 판정은 `repository`, `number`, `head`, `base`, `baseRef`, `commonPolicy`를 가집니다. 정책 필드는 원문 파일의 SHA-256입니다. 대상 브랜치의 `REVIEW.md`를 적용했다면 `projectPolicy`를 지정합니다. AGENTS.md에 연결된 다른 기준 파일은 `projectPolicyPath`로 지정합니다.
+- 사람 리뷰는 `status: "review"`, 추가 검증은 `status: "hold"`입니다. 두 판정에 `reason`과 `nextAction`을 기록합니다. 필요하면 담당 역할 `owner`, PR 커밋의 관련 파일 `source: { "path": "...", "line": 1 }`, 같은 저장소의 GitHub Actions 실행 주소 `log`를 연결합니다.
+- 실제 변경의 영향과 복구 방법을 확인해 저위험으로 판정하고 승인된 계획과 일치할 때 `status: "pass"`, `risk: "low"`, `planMatched: true`를 기록합니다. `verification`에 `head`, `author`, `reviewer`, 독립 실행 원문 `evidence`, 실제로 통과한 필수 검사 `checks`를 기록합니다. 검사마다 `name`, `result: "pass"`, 원본 결과 `evidence`가 필요합니다.
+
+작업에 검토할 PR이 있으면 목록에 상태 하나가 나타나고 **PR 검토** 탭에서 이유와 다음 조치를 볼 수 있습니다. 브라우저로 보기와 GitHub 게시는 각각 실행합니다. 게시 권한이 승인된 경우, World Map을 실행한 프로젝트 폴더에서 배포본의 CLI를 사용합니다.
+
+```sh
+node <World Map 설치 위치>/dist/pr-review-cli.js <작업 폴더명> <작업 ID> <owner/repo> <PR 번호>
+```
+
+CLI는 설치된 YWYP의 `references/pr-operations.md`를 대조합니다. 다른 위치의 같은 원문을 사용하면 `WORLDMAP_YWYP_PR_POLICY`로 지정합니다. GitHub App 자격으로 게시하는 경우 실제 봇 로그인을 `WORLDMAP_REVIEW_PUBLISHER`에 지정합니다. PR 댓글 게시 권한과 GitHub App의 Check runs 쓰기 권한을 사용하며, 게시 결과에는 댓글이나 Check의 ID와 링크가 출력됩니다.
 
 ## 연결 대응 정보의 CLI 보완
 

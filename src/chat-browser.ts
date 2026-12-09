@@ -797,8 +797,9 @@ export function showChat(
     const next = task ? JSON.stringify([task.key, task.id, Boolean(task.error)]) : "";
     selected = task;
     showRemoteFailure();
-    title.textContent = task?.title ?? "프로젝트 대화";
-    title.title = title.textContent;
+    title.textContent = task ? "작업 대화" : "프로젝트 대화";
+    title.title = task?.title ?? title.textContent;
+    input.placeholder = task ? "메시지" : "";
     if (scope === next) return;
     drafts.set(scope, input.value);
     scope = next;

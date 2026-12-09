@@ -22,7 +22,6 @@
           <button id="tasks-tab" role="tab" type="button" aria-selected="false" aria-controls="tasks-panel" tabindex="-1">진행 중 작업</button>
         </div>
       </header>
-      <button id="show-base-map" class="map-nav" type="button" hidden>전체 코드 지도</button>
       <section id="files-panel" role="tabpanel" aria-labelledby="files-tab">
         <ul id="directory-list" class="sidebar-tree"></ul>
       </section>
@@ -30,6 +29,7 @@
         <p id="task-list-message" class="message" role="status"></p>
         <ul id="task-list" class="sidebar-tree"></ul>
       </section>
+      <button id="show-base-map" class="map-nav" type="button" hidden>전체 코드 지도</button>
     </aside>
     <div id="sidebar-divider" class="panel-divider" role="separator" aria-orientation="vertical" aria-controls="sidebar" aria-label="탐색 패널 폭" aria-valuemin="0" title="가장자리로 끌어서 접기" tabindex="0"></div>
     <section class="map" aria-labelledby="map-heading">
@@ -91,23 +91,18 @@
       </div>
       <section id="task-map" aria-labelledby="task-title" hidden>
         <h1 id="task-title"></h1>
-        <section id="task-preparation" class="task-panel task-preparation" aria-labelledby="task-preparation-heading" hidden>
-          <h2 id="task-preparation-heading">구현 준비</h2>
-          <p class="message">이 작업의 전체 계획에 적용됩니다.</p>
-          <ul id="task-preparation-targets" aria-label="수정할 저장소와 기준 커밋"></ul>
-          <div class="task-preparation-actions">
-            <button id="approve-implementation" type="button" disabled>구현 승인</button>
-            <span id="task-preparation-spinner" class="task-spinner" role="progressbar" aria-label="작업 공간 준비" hidden></span>
-          </div>
-          <p id="task-preparation-status" class="message" role="status"></p>
-        </section>
-        <section id="task-planned-panel" class="task-panel" aria-label="작업 계획" tabindex="-1">
-          <p id="task-preview-error" class="message task-error" role="status"></p>
-          <span id="task-preview-spinner" class="task-spinner" aria-hidden="true" hidden></span>
-          <article id="task-review" hidden>
-            <section aria-labelledby="task-review-change-heading">
+        <div class="task-tabs" role="tablist" aria-label="작업 상세">
+          <button id="task-plan-tab" type="button" role="tab" aria-selected="true" aria-controls="task-planned-panel">작업 계획</button>
+          <button id="task-tests-tab" type="button" role="tab" aria-selected="false" aria-controls="task-tests-panel" tabindex="-1">테스트 계획</button>
+          <button id="task-pr-tab" type="button" role="tab" aria-selected="false" aria-controls="task-pr-panel" tabindex="-1" hidden>PR 검토</button>
+        </div>
+        <p id="task-preview-error" class="message task-error" role="status"></p>
+        <span id="task-preview-spinner" class="task-spinner" aria-hidden="true" hidden></span>
+        <section id="task-planned-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-plan-tab" tabindex="0">
+          <article id="task-review" class="task-plan-copy" hidden>
+            <section class="task-plan-lead" aria-labelledby="task-review-change-heading">
               <h2 id="task-review-change-heading">변경 내용</h2>
-              <p id="task-review-change"></p>
+              <p id="task-review-change" class="task-plan-emphasis"></p>
               <div id="task-review-intent" class="task-review-note" hidden>
                 <h3>작업 의도</h3>
                 <p></p>
@@ -143,6 +138,13 @@
               <ul id="task-review-acceptance"></ul>
             </section>
           </article>
+        </section>
+        <section id="task-tests-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-tests-tab" tabindex="0" hidden>
+          <p id="task-tests-empty" class="message" hidden>등록된 테스트 계획이 없습니다.</p>
+          <div id="task-tests"></div>
+        </section>
+        <section id="task-pr-panel" class="task-panel" role="tabpanel" aria-labelledby="task-pr-tab" tabindex="0" hidden>
+          <div id="task-pr-reviews"></div>
         </section>
       </section>
     </section>

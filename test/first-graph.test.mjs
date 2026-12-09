@@ -42,6 +42,21 @@ async function showTasks(page) {
   await page.getByRole("tab", { name: "진행 중 작업" }).click();
 }
 
+async function approveTaskPlan(page, route, origin, planVersion) {
+  const approved = await page.request.post(route, { headers: { Origin: origin }, data: { planVersion } });
+  assert.equal(approved.status(), 202);
+  const deadline = performance.now() + 8_000;
+  while (performance.now() < deadline) {
+    const response = await page.request.get(route);
+    assert.equal(response.status(), 200);
+    const result = await response.json();
+    if (result.status === "ready") return;
+    assert.notEqual(result.status, "failed", result.error);
+    await wait(50);
+  }
+  assert.fail("작업 공간 준비 완료를 확인하지 못했습니다.");
+}
+
 async function makeWorkspace(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-test-")));
   const after = [];
@@ -633,7 +648,7 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
   await page.getByText("검색 입력 개선 계획을 작성했습니다.", { exact: true }).waitFor();
   await showTasks(page);
   const taskButton = page.getByRole("button", { name: "검색 입력 개선", exact: true });
-  const review = page.getByRole("region", { name: "작업 계획", exact: true });
+  const review = page.getByRole("tabpanel", { name: "작업 계획", exact: true });
   let holdReview = true;
   await page.route("**/api/task?*", async route => {
     if (holdReview) await route.abort();
@@ -692,7 +707,8 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
     await page.mouse.move(x + offset, y, { steps: 4 });
     await page.mouse.up();
   };
-  await resizeChat(-210);
+  const narrowBy = await page.locator(".map").evaluate(panel => panel.clientWidth - 640);
+  await resizeChat(-narrowBy);
   await tables.nth(2).waitFor();
   assert.deepEqual(await headers(), [
     ["검토 기준", "대기 작업을 Task로 관리", "Combine debounce 채택안"],
@@ -701,7 +717,7 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
   ]);
   assert.equal(await alternatives.getByText("채택안", { exact: true }).count(), 1);
   assert.ok(await tables.evaluateAll(items => items.every(table => table.scrollWidth <= table.clientWidth)));
-  await resizeChat(210);
+  await resizeChat(narrowBy);
   await tables.nth(2).waitFor({ state: "detached" });
   assert.deepEqual(await headers(), wideGroups);
   assert.ok(await review.getByText("입력할 때마다 타이머를 처음부터 맞춥니다.", { exact: true }).isVisible());
@@ -873,8 +889,7 @@ test("PR 연결을 갱신해도 이미 준비한 작업 공간을 유지한다",
   const worktree = join(folder, task.workspaces[0].path);
   const route = `/api/task-preparation?${new URLSearchParams({ task: "photo", id: task.id })}`;
   const { planVersion } = await (await page.request.get(route)).json();
-  await page.getByRole("button", { name: "구현 승인", exact: true }).click();
-  await page.getByText("전용 작업 공간이 준비됐습니다.", { exact: true }).waitFor();
+  await approveTaskPlan(page, route, server.url, planVersion);
   assert.equal((await (await page.request.get(route)).json()).planVersion, planVersion);
   assert.equal(git("worktree", "list", "--porcelain").split("\n").includes("worktree " + worktree), true);
   assert.equal(git("status", "--porcelain"), "");
@@ -1267,7 +1282,7 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   await another.goto(independent ? server.url : proxy.url);
   await Promise.all([page, another].map(showTasks));
   await Promise.all([page, another].map((tab) => tab.getByRole("button", { name: "사진 크기 검사", exact: true }).click()));
-  await page.getByRole("heading", { name: "사진 크기 검사", level: 2, exact: true }).waitFor();
+  await page.locator("#chat").getByRole("heading", { name: "작업 대화" }).waitFor();
   await page.getByRole("button", { name: "GPT-6-Luna medium", exact: true }).waitFor();
   await page.getByText("Main [default]", { exact: true }).waitFor();
   await page.getByText("weekly 43% left", { exact: true }).waitFor();
@@ -1565,12 +1580,9 @@ struct PhotoUpload {
   await page.goto(server.url);
   await showTasks(page);
   await page.getByRole("button", { name: task.title, exact: true }).first().click();
-  const panel = page.getByRole("region", { name: "구현 준비" });
-  const approve = panel.getByRole("button", { name: "구현 승인", exact: true });
-  await panel.getByText(base, { exact: true }).waitFor();
-  assert.doesNotMatch(await panel.textContent(), /백엔드 저장소/);
   const route = "/api/task-preparation?" + new URLSearchParams({ task: "photo", id: task.id });
   const previous = await (await page.request.get(route)).json();
+  assert.deepEqual(previous.workspaces, [{ repository: basename(app), path: task.workspaces[0].path, baseCommit: base }]);
   phase.summary = "수정 대상을 다시 확인합니다.";
   task.review.change = "사진 한도를 조정합니다.";
   await atomicSave(planFile, JSON.stringify(phase));
@@ -1578,8 +1590,8 @@ struct PhotoUpload {
   const stale = await page.request.post(route, { headers: { Origin: server.url }, data: { planVersion: previous.planVersion } });
   assert.equal(stale.status(), 409);
   await page.getByText(task.review.change, { exact: true }).waitFor();
-  await approve.click();
-  await panel.getByText("전용 작업 공간이 준비됐습니다.", { exact: true }).waitFor();
+  const latest = await (await page.request.get(route)).json();
+  await approveTaskPlan(page, route, server.url, latest.planVersion);
   assert.equal(git(worktree, "rev-parse", "HEAD"), base);
   assert.deepEqual(git(backend, "worktree", "list", "--porcelain").match(/^worktree .+$/gm), ["worktree " + backend]);
 });
@@ -3387,4 +3399,248 @@ test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱�
   assert.deepEqual(legacyRequests, []);
   for (const path of legacyRoutes) assert.equal((await page.request.get(path)).status(), 404);
   t.diagnostic("Chrome " + browser.version() + ". TSX 원문과 TS 검색 결과를 열고 호출 대상의 갱신을 확인했습니다.");
+});
+
+test("작업 계획과 테스트 계획을 나누고 조치가 남은 PR만 같은 탭에 표시한다", { timeout: 40_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t);
+  const { environment } = await setupCodexFixture(root, after);
+  const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trim();
+  git("add", ".");
+  git("-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "검증 기준");
+  const base = git("rev-parse", "HEAD");
+  git("remote", "add", "origin", "https://github.com/team/fixture.git");
+  const remote = { state: "open", draft: false, base: { sha: base, ref: "main" }, head: { sha: base } };
+  const directory = join(root, "fixture-tools");
+  await mkdir(directory);
+  const state = join(root, "pulls.json");
+  const policy = join(root, "pr-operations.md");
+  const policyText = "합성 검토 정책";
+  await writeFile(policy, policyText);
+  await writeFile(state, JSON.stringify(remote));
+  await writeFile(join(directory, "gh"), `#!/usr/bin/env node
+const endpoint = process.argv.at(-1);
+const number = Number(endpoint.split("/").at(-1));
+const state = JSON.parse(require("node:fs").readFileSync(process.env.WORLDMAP_TEST_PULLS, "utf8"));
+console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 전송 동작 조정" : "전송 검사 결과 확인",
+  html_url: "https://github.com/team/fixture/pull/" + number }));
+`, { mode: 0o755 });
+  const tasks = join(root, "tasks");
+  const taskFolder = join(tasks, "photo");
+  await mkdir(taskFolder, { recursive: true });
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "검증용 앱", path: repository }));
+  const { task, phase } = photoPlan();
+  task.implementation = [{ workspace: "app", baseCommit: base }];
+  const tests = [{ name: "운영 경계 조건", steps: "10MB 사진을 선택하고 전송합니다.", expected: "한 번 전송됩니다.", basis: "UP-01" }];
+  task.review.tests = tests;
+  phase.changes[0].pullRequests = [{ repository: "team/fixture", number: 12 }, { repository: "team/fixture", number: 13 }];
+  const plan = join(taskFolder, "worldmap-task.json");
+  const report = join(taskFolder, "worldmap-pr-review.json");
+  await writeFile(plan, JSON.stringify(task));
+  await writeFile(join(taskFolder, "worldmap-plan-limit.json"), JSON.stringify(phase));
+  const server = await startServer(project, { ...environment, PATH: directory + ":" + environment.PATH + ":" + process.env.PATH,
+    WORLDMAP_TEST_PULLS: state, WORLDMAP_YWYP_PR_POLICY: policy }, ["--codex-chat", "--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1034, height: 640 } });
+  page.setDefaultTimeout(8000);
+  await page.goto("/");
+  await showTasks(page);
+  await page.getByRole("button", { name: "사진 크기 검사" }).click();
+  const taskDetail = page.getByRole("tablist", { name: "작업 상세" });
+  const planTab = taskDetail.getByRole("tab", { name: "작업 계획" });
+  const testTab = taskDetail.getByRole("tab", { name: "테스트 계획" });
+  const prTab = taskDetail.getByRole("tab", { name: "PR 검토" });
+  assert.equal(await planTab.getAttribute("aria-selected"), "true");
+  assert.equal(await prTab.count(), 0);
+  const planPanel = page.getByRole("tabpanel", { name: "작업 계획" });
+  await planPanel.getByText(task.review.change, { exact: true }).waitFor();
+  const layout = panel => panel.evaluate(element => {
+    const frame = getComputedStyle(element);
+    const lead = getComputedStyle(element.querySelector("section"));
+    const heading = getComputedStyle(element.querySelector("h2"));
+    return {
+      padding: frame.padding,
+      background: frame.backgroundColor,
+      leadBackground: lead.backgroundColor,
+      leadBorder: lead.borderInlineStartWidth,
+      headingColor: heading.color,
+    };
+  });
+  const workLayout = await layout(planPanel);
+  await testTab.click();
+  await page.getByText("UP-01").waitFor();
+  assert.deepEqual({
+    approvalPanel: await page.getByRole("region", { name: "구현 준비" }).count(),
+    approvalButton: await page.getByRole("button", { name: "구현 승인", exact: true }).count(),
+    testLayout: await layout(page.getByRole("tabpanel", { name: "테스트 계획" })),
+  }, { approvalPanel: 0, approvalButton: 0, testLayout: workLayout });
+  assert.equal(await planPanel.count(), 0);
+  tests[0].steps = "10MB 사진을 선택하고 전송을 다시 누릅니다.";
+  await atomicSave(plan, JSON.stringify(task));
+  await page.getByText(tests[0].steps).waitFor();
+  assert.equal(await testTab.getAttribute("aria-selected"), "true");
+  const getPreparation = () => page.request.get("/api/task-preparation?task=photo&id=photo-size").then(response => response.json());
+  const preparation = await getPreparation();
+  assert.equal(preparation.status, "review");
+  assert.match(preparation.planVersion, /^[a-f0-9]{64}$/);
+  await assert.rejects(access(join(taskFolder, "code/app")), { code: "ENOENT" });
+
+  const basis = { repository: "team/fixture", head: base, base, baseRef: "main", commonPolicy: createHash("sha256").update(policyText).digest("hex") };
+  const waiting = { ...basis, number: 12, status: "review", reason: "공용 동작을 확인해야 합니다.", nextAction: "기능 담당자가 확인해 주세요.",
+    source: { path: callerPath, line: callerLine } };
+  const hold = { ...basis, number: 13, status: "hold", reason: "실기기 검증 결과가 없습니다.", nextAction: "검사를 실행해 주세요.",
+    log: "https://github.com/team/fixture/actions/runs/45/job/67" };
+  const save = reviews => atomicSave(report, JSON.stringify({ schemaVersion: 1, planVersion: preparation.planVersion, reviews }));
+  await save([waiting, hold]);
+  await prTab.click();
+  const panel = page.getByRole("tabpanel", { name: "PR 검토" });
+  await panel.getByText(waiting.reason).waitFor();
+  await panel.getByText(hold.reason).waitFor();
+  await page.locator("#chat").getByRole("heading", { name: "작업 대화" }).waitFor();
+  assert.deepEqual(await page.locator("#workspace").evaluate(workspace =>
+    ["#sidebar", ".map", "#chat"].map(selector => workspace.querySelector(selector).getBoundingClientRect().width)), [202, 572, 246]);
+  assert.ok(await panel.locator("article").evaluateAll(cards =>
+    cards.length === 2 && cards.every(card => card.getBoundingClientRect().width >= 510 && card.getBoundingClientRect().bottom <= innerHeight)));
+  await panel.getByRole("article", { name: "공용 전송 동작 조정" }).getByText("fixture #12").waitFor();
+  const holdCard = panel.getByRole("article", { name: "전송 검사 결과 확인" });
+  const holdFiles = holdCard.getByRole("link", { name: "fixture #13" });
+  assert.equal(await holdFiles.getAttribute("href"), "https://github.com/team/fixture/pull/13/files");
+  assert.equal(await holdCard.getByRole("link", { name: "GitHub에서 리뷰" }).count(), 0);
+  assert.deepEqual(await page.locator("#task-list .task-row-status").allTextContents(), ["검증 보류"]);
+  const files = panel.getByRole("link", { name: "GitHub에서 리뷰" }).first();
+  assert.equal(await files.getAttribute("href"), "https://github.com/team/fixture/pull/12/files");
+  assert.equal(await files.getAttribute("target"), "_blank");
+  assert.equal(await files.getAttribute("aria-describedby"), "task-pr-review-0-files");
+  await panel.getByText("PR 변경 파일, 새 탭").first().waitFor();
+  const log = panel.getByRole("link", { name: "검사 로그 보기" });
+  assert.equal(await log.getAttribute("href"), hold.log);
+  assert.equal(await log.getAttribute("target"), "_blank");
+  await panel.getByText("GitHub Actions 실행 상세, 새 탭").waitFor();
+  const sourceButton = panel.getByRole("button", { name: "관련 코드 보기" });
+  await panel.getByText("World Map 코드 지도와 원문").waitFor();
+  await sourceButton.click();
+  await page.locator(".node-source-review-line").waitFor();
+  assert.equal(await page.locator(".node-source-review-line").textContent(), String(callerLine));
+  await page.getByRole("button", { name: /사진 크기 검사/ }).click();
+  await prTab.click();
+  await save([{ ...waiting, reason: "다음 검토에서 확인할 동작이 바뀌었습니다." }]);
+  await panel.getByText("다음 검토에서 확인할 동작이 바뀌었습니다.").waitFor();
+  assert.deepEqual(await page.locator("#task-list .task-row-status").allTextContents(), ["리뷰 대기"]);
+  await save([]);
+  await prTab.waitFor({ state: "hidden" });
+  assert.equal(await planTab.getAttribute("aria-selected"), "true");
+  assert.equal(await page.locator("#task-list .task-row-status").count(), 0);
+  assert.equal(page.url(), server.url + "/");
+});
+
+test("PR 조회 중 계획과 승인이 바뀌면 이전 판정을 게시용으로 반환하지 않는다", { timeout: 20_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t);
+  const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trim();
+  git("add", ".");
+  git("-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "검증 기준");
+  const head = git("rev-parse", "HEAD");
+  const directory = join(root, "fixture-tools");
+  const taskFolder = join(root, "tasks", "photo");
+  await mkdir(directory);
+  await mkdir(taskFolder, { recursive: true });
+  await mkdir(join(project, ".worldmap"));
+  const policy = join(root, "pr-operations.md");
+  const policyText = "합성 검토 정책";
+  await writeFile(policy, policyText);
+  const { task, phase } = photoPlan();
+  const ref = { repository: "team/fixture", number: 12 };
+  task.implementation = [{ workspace: "app", baseCommit: head }];
+  phase.changes[0].pullRequests = [ref];
+  const phaseFile = join(taskFolder, "worldmap-plan-limit.json");
+  await writeFile(join(taskFolder, "worldmap-task.json"), JSON.stringify(task));
+  await writeFile(phaseFile, JSON.stringify(phase));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "검증용 앱", path: repository }));
+
+  const arm = join(directory, "arm");
+  const paused = join(directory, "paused");
+  const release = join(directory, "release");
+  const remote = { number: ref.number, html_url: "https://github.com/team/fixture/pull/12", state: "open",
+    draft: false, head: { sha: head }, base: { sha: head, ref: "main" } };
+  await writeFile(join(directory, "gh"), `#!/usr/bin/env node
+const fs = require("node:fs/promises");
+const delay = require("node:timers/promises").setTimeout;
+(async () => {
+  if (process.cwd() === ${JSON.stringify(project)}) {
+    const paused = await fs.rename(${JSON.stringify(arm)}, ${JSON.stringify(paused)}).then(() => true, error => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    });
+    if (paused) {
+      for (let i = 0; i < 250; i++) {
+        if (await fs.access(${JSON.stringify(release)}).then(() => true, () => false)) break;
+        await delay(20);
+      }
+      await fs.access(${JSON.stringify(release)});
+    }
+  }
+  console.log(${JSON.stringify(JSON.stringify(remote))});
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+`, { mode: 0o755 });
+  const server = await startServer(project, { PATH: directory + ":" + process.env.PATH, WORLDMAP_YWYP_PR_POLICY: policy },
+    ["--tasks-dir", join(root, "tasks")]);
+  after.push(() => server.stop());
+  const request = (path, options) => fetch(server.url + path, { ...options, signal: AbortSignal.timeout(8_000) });
+  const preparation = "/api/task-preparation?task=photo&id=photo-size";
+  const review = "/api/task-pr-review?task=photo&id=photo-size&pullRepository=team%2Ffixture&pull=12";
+  const currentPlan = async () => {
+    const response = await request(preparation);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  async function approve(planVersion) {
+    const response = await request(preparation, { method: "POST", headers: { Origin: server.url, "Content-Type": "application/json" },
+      body: JSON.stringify({ planVersion }) });
+    assert.equal(response.status, 202);
+    const deadline = performance.now() + 4_000;
+    while (performance.now() < deadline) {
+      const current = await currentPlan();
+      if (current.status === "ready") return assert.equal(current.planVersion, planVersion);
+      assert.notEqual(current.status, "failed", current.error);
+      await wait(40);
+    }
+    assert.fail("계획 승인 기록이 준비되지 않았습니다.");
+  }
+  const report = join(taskFolder, "worldmap-pr-review.json");
+  const pass = { ...ref, status: "pass", risk: "low", planMatched: true, head, base: head, baseRef: "main",
+    commonPolicy: createHash("sha256").update(policyText).digest("hex"),
+    verification: { head, author: "작성자", reviewer: "비작성자", evidence: "실행 기록",
+      checks: [{ name: "필수 검사", result: "pass", evidence: "검사 원문" }] } };
+  const publishable = planVersion => atomicSave(report, JSON.stringify({ schemaVersion: 1, planVersion, reviews: [pass] }));
+  const versionA = (await currentPlan()).planVersion;
+  await approve(versionA);
+  await publishable(versionA);
+  assert.equal((await request(review)).status, 200);
+  await writeFile(arm, "");
+  const pending = request(review);
+  try {
+    const deadline = performance.now() + 3_000;
+    while (performance.now() < deadline && await access(paused).then(() => false, () => true)) await wait(25);
+    await access(paused);
+    phase.changes[0].reason = "새 계획에서 확인할 동작을 갱신합니다.";
+    await atomicSave(phaseFile, JSON.stringify(phase));
+    const versionB = (await currentPlan()).planVersion;
+    assert.notEqual(versionB, versionA);
+    await approve(versionB);
+    await writeFile(release, "");
+    const stale = await pending;
+    const body = await stale.json();
+    assert.equal(stale.status, 409, JSON.stringify(body));
+    assert.match(body.error, /최신 작업 계획과 연결된 PR의 판정/);
+    await publishable(versionB);
+    const fresh = await request(review);
+    assert.equal(fresh.status, 200);
+    const result = await fresh.json();
+    assert.equal(result.planVersion, versionB);
+    assert.equal(result.approved, true);
+  } finally {
+    await writeFile(release, "");
+    await pending.catch(() => undefined);
+  }
 });
