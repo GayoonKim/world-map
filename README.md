@@ -134,28 +134,26 @@ Codex 웹 대화는 `npm start -- --codex-chat`에서 열 수 있습니다. 프�
 
 작업 상세에서 **작업 계획**과 **테스트 계획**을 각각 읽습니다. 테스트는 설명형 JSON의 `review.tests`에 이름 `name`, 실행 조건과 절차 `steps`, 통과 기준 `expected`, 선택 항목인 운영 근거 `basis`로 기록합니다.
 
-YWYP로 연결된 PR을 판정한 뒤 공통 계획 옆의 `worldmap-pr-review.json`을 갱신합니다. 공통 기준과 프로젝트 규칙은 설치된 YWYP의 PR 위험도 판정 절차를 따릅니다. GitHub 조회와 게시는 `gh`를 사용합니다.
+에이전트는 팀의 PR 검토 기준을 적용하고, 공통 계획 옆의 `worldmap-pr-review.json`에 결과를 저장합니다. World Map은 작업 계획과 연결된 PR을 대조해 표시합니다. GitHub의 변경 파일과 검사 로그를 열어볼 수 있습니다.
 
-- 검토 파일에는 `schemaVersion: 1`, 작업 상세 API에서 확인한 `planVersion`, `reviews` 배열을 지정합니다.
-- 각 판정은 `repository`, `number`, `head`, `base`, `baseRef`, `commonPolicy`를 가집니다. 정책 필드는 원문 파일의 SHA-256입니다. 대상 브랜치의 `REVIEW.md`를 적용했다면 `projectPolicy`를 지정합니다. AGENTS.md에 연결된 다른 기준 파일은 `projectPolicyPath`로 지정합니다.
-- 사람 리뷰는 `status: "review"`, 추가 검증은 `status: "hold"`입니다. 두 판정에 `reason`과 `nextAction`을 기록합니다. 필요하면 담당 역할 `owner`, PR 커밋의 관련 파일 `source: { "path": "...", "line": 1 }`, 같은 저장소의 GitHub Actions 실행 주소 `log`를 연결합니다.
-- 실제 변경의 영향과 복구 방법을 확인해 저위험으로 판정하고 승인된 계획과 일치할 때 `status: "pass"`, `risk: "low"`, `planMatched: true`를 기록합니다. `verification`에 `head`, `author`, `reviewer`, 독립 실행 원문 `evidence`, 실제로 통과한 필수 검사 `checks`를 기록합니다. 검사마다 `name`, `result: "pass"`, 원본 결과 `evidence`가 필요합니다.
+- 검토 파일에는 `schemaVersion: 2`, 작업 상세 API에서 확인한 `planVersion`, `reviews` 배열을 지정합니다.
+- 각 판정에는 `repository`, `number`, PR 커밋 `head`, 기준 브랜치 커밋 `base`, 기준 브랜치 이름 `baseRef`를 넣습니다.
+- 통과는 `status: "pass"`로 기록합니다. 최신 승인 계획과 일치하는 통과는 조치할 상태를 숨깁니다. 사람 리뷰는 `"review"`, 검증 보류는 `"hold"`로 저장하고 `reason`과 `nextAction`을 함께 기록합니다. 담당 역할 `owner`, 코드 위치 `source: { "path": "...", "line": 1 }`, 같은 저장소의 GitHub Actions 실행 주소 `log`도 연결할 수 있습니다.
+- 계획 버전, PR 커밋 또는 기준 브랜치 커밋이 바뀌면 다시 검토할 수 있도록 검증 보류를 표시합니다.
 
-작업에 검토할 PR이 있으면 목록에 상태 하나가 나타나고 **PR 검토** 탭에서 이유와 다음 조치를 볼 수 있습니다. 브라우저로 보기와 GitHub 게시는 각각 실행합니다. 게시 권한이 승인된 경우, World Map을 실행한 프로젝트 폴더에서 배포본의 CLI를 사용합니다.
+PR 생성, 검토 결과 게시와 병합은 팀이 선택한 절차에 따라 에이전트가 요청받은 범위에서 처리합니다.
+
+### 기존 YWYP 판정과 게시
+
+`schemaVersion: 1` 기록은 YWYP 호환 형식입니다. 기존 필드 `commonPolicy`는 YWYP 기준 파일의 SHA-256입니다. 적용된 프로젝트 기준은 `projectPolicy`와 선택 항목 `projectPolicyPath`로 연결합니다. 통과에는 `risk: "low"`, `planMatched: true` 및 `verification`의 `head`, 작성자 `author`, 비작성자 `reviewer`, 실행 근거 `evidence`, 통과한 `checks`가 필요합니다. 검사마다 `name`, `result: "pass"`, `evidence`를 넣습니다.
+
+기존 형식의 결과를 GitHub에 게시하도록 승인받은 경우 다음 명령을 사용합니다.
 
 ```sh
 node <World Map 설치 위치>/dist/pr-review-cli.js <작업 폴더명> <작업 ID> <owner/repo> <PR 번호>
 ```
 
-CLI는 설치된 YWYP의 `references/pr-operations.md`를 대조합니다. 다른 위치의 같은 원문을 사용하면 `WORLDMAP_YWYP_PR_POLICY`로 지정합니다. GitHub App 자격으로 게시하는 경우 실제 봇 로그인을 `WORLDMAP_REVIEW_PUBLISHER`에 지정합니다. PR 댓글 게시 권한과 GitHub App의 Check runs 쓰기 권한을 사용하며, 게시 결과에는 댓글이나 Check의 ID와 링크가 출력됩니다.
-
-YWYP에 병합을 위임한 저장소와 대상 브랜치의 PR 한 건은 같은 프로젝트 폴더에서 다음 명령으로 처리할 수 있습니다.
-
-```sh
-node <World Map 설치 위치>/dist/pr-review-cli.js --merge <작업 폴더명> <작업 ID> <owner/repo> <PR 번호> <대상 브랜치>
-```
-
-병합 명령은 승인된 계획의 저위험 통과 판정과 GitHub의 현재 병합 상태를 대조합니다. GitHub에 검증한 PR 커밋을 지정해 병합 커밋을 요청하고, 실제 원격 병합과 두 부모 커밋을 확인합니다. 기준 브랜치 커밋은 요청 직전과 병합 뒤에 대조합니다. 원격 응답이 불확실하면 먼저 PR 상태를 확인합니다. 병합 커밋을 사용할 수 있는 저장소의 단일 PR에 적용합니다.
+게시 CLI는 설치된 YWYP의 `references/pr-operations.md`와 대조합니다. 같은 원문을 다른 위치에서 읽으려면 `WORLDMAP_YWYP_PR_POLICY`를 지정합니다. GitHub App으로 게시할 때는 `WORLDMAP_REVIEW_PUBLISHER`에 실제 봇 로그인을 지정합니다. 게시 결과에는 댓글이나 Check의 ID와 링크가 출력됩니다.
 
 ## 연결 대응 정보의 CLI 보완
 

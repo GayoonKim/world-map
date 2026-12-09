@@ -1,7 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { parseReviewFile, reviewView } from "../dist/pr-review.js";
-import { mergeReviewedPull } from "../dist/pr-review-merge.js";
 import { publishPrReview } from "../dist/pr-review-publisher.js";
 
 const base = { repository: "Team/Fixture", number: 12, head: "1".repeat(40), base: "2".repeat(40), baseRef: "main",
@@ -109,54 +108,4 @@ test("판정 기준이 달라지면 현재 커밋에 오래된 판정을 게시�
   await assert.rejects(publishPrReview(async () => context(calls++ ? changed : waiting), client, "tester"), /기준이 바뀌었습니다/);
   assert.deepEqual(comments, []);
   assert.deepEqual(checks, []);
-});
-
-function mergeClient() {
-  const merge = "a".repeat(40);
-  const merged = { repository: "team/fixture", number: 12, base: "main", head: base.head, merge };
-  const requests = [];
-  const client = {
-    load: async () => context(passed),
-    check: async () => {},
-    merge: async head => { requests.push(head); },
-    confirm: async () => merged,
-    matchesParents: async (commit, first, second) => commit === merge && first === base.base && second === base.head,
-  };
-  return { client, requests, merged };
-}
-
-test("병합 위임 브랜치, 계획 승인 또는 판정이 맞지 않으면 병합 요청을 보내지 않는다", async () => {
-  const { client, requests } = mergeClient();
-  assert.equal((await mergeReviewedPull("release", client)).status, "hold");
-  client.load = async () => context(waiting);
-  assert.deepEqual(await mergeReviewedPull("main", client), {
-    status: "review", reason: waiting.reason, nextAction: waiting.nextAction,
-  });
-  client.load = async () => context({ ...waiting, status: "hold" });
-  assert.equal((await mergeReviewedPull("main", client)).status, "hold");
-  client.load = async () => context(passed, false);
-  assert.equal((await mergeReviewedPull("main", client)).status, "hold");
-  let reads = 0;
-  client.load = async () => reads++ ? context(waiting) : context(passed);
-  assert.equal((await mergeReviewedPull("main", client)).status, "hold");
-  client.load = async () => context(passed);
-  client.check = async () => { throw new Error("필수 검사 실패"); };
-  assert.equal((await mergeReviewedPull("main", client)).reason, "필수 검사 실패");
-  client.check = async () => ({ status: "review", reason: "GitHub 리뷰 대기", nextAction: "담당자가 리뷰해 주세요." });
-  assert.equal((await mergeReviewedPull("main", client)).status, "review");
-  assert.deepEqual(requests, []);
-});
-
-test("검증한 head로 한 번 요청하고 원격에 기록된 병합과 부모 커밋을 확인한다", async () => {
-  const { client, requests, merged } = mergeClient();
-  assert.deepEqual(await mergeReviewedPull("main", client), { status: "merged", ...merged });
-  assert.deepEqual(requests, [base.head]);
-
-  client.merge = async () => { throw new Error("응답 유실"); };
-  assert.deepEqual(await mergeReviewedPull("main", client), { status: "merged", ...merged });
-  client.confirm = async () => undefined;
-  assert.equal((await mergeReviewedPull("main", client)).status, "hold");
-  client.confirm = async () => merged;
-  client.matchesParents = async () => false;
-  assert.equal((await mergeReviewedPull("main", client)).status, "merged-review");
 });

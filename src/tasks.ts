@@ -49,6 +49,7 @@ export interface TaskCatalog {
   list(): TaskList;
   preview(task: string, listRevision: number): TaskPreview;
   preparation(key: string, id: string): Promise<PreparationPlan>;
+  refreshPullReviews(): Promise<void>;
   review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; prepared: PreparationPlan } | undefined>;
   completion(key: string, id: string): Promise<CompletionPlan>;
   chatTarget(key: string, id: string): TaskChatTarget | undefined;
@@ -178,11 +179,25 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   return entry;
 }
 
-export async function openTaskCatalog(project: string, config: string, argv: string[], changed: () => void): Promise<TaskCatalog> {
-  return openTaskCatalogAt(await taskFolder(project, config, argv), changed);
+function taskPreparation(entry: TaskEntry, folder: string, id: string): PreparationPlan {
+  const { plan, planVersion, legacyPlanVersion, item } = entry;
+  if (plan?.id !== id || !planVersion || !plan.implementation?.length) {
+    throw new Error("공통 계획에 수정 대상과 기준 커밋을 지정한 뒤 다시 시도해 주세요.");
+  }
+  for (const phase of plan.phases) phaseSequence(plan, entry.phases, phase.id);
+  return { key: item.key, id, folder, planVersion, legacyPlanVersion, targets: plan.implementation.map(target => ({
+    ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
+  })) };
 }
 
-export async function openTaskCatalogAt(root: string, changed: () => void): Promise<TaskCatalog> {
+type PlanApproval = (plan: PreparationPlan) => Promise<boolean>;
+
+export async function openTaskCatalog(project: string, config: string, argv: string[], changed: () => void,
+  approved: PlanApproval): Promise<TaskCatalog> {
+  return openTaskCatalogAt(await taskFolder(project, config, argv), changed, approved);
+}
+
+export async function openTaskCatalogAt(root: string, changed: () => void, approved?: PlanApproval): Promise<TaskCatalog> {
   if (await realpath(root).catch(() => undefined) !== root || !(await lstat(root).catch(() => undefined))?.isDirectory()) {
     throw new Error("작업 폴더의 실제 경로와 읽기 권한을 확인해 주세요.");
   }
@@ -205,7 +220,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     remoteReading = true;
     try {
       const pulls = new Map<string, CurrentPull | undefined>();
-      const policy = await commonPolicyDigest().catch(() => undefined);
+      let ywypPolicy: Promise<string | undefined> | undefined;
       let updated = false;
       for (const [key, entry] of candidates) {
         const refs = references(entry);
@@ -224,11 +239,21 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
           const id = pullKey(ref);
           if (!pulls.has(id)) pulls.set(id, await currentPull(root, ref).catch(() => undefined));
           const remote = pulls.get(id);
+          const { assessment } = candidate;
+          const policy = assessment.commonPolicy;
+          const currentPlan = entry.planVersion === (entry.reviewFile as ReviewFile).planVersion &&
+            (policy === undefined || policy === await (ywypPolicy ??= commonPolicyDigest().catch(() => undefined)));
           const view = remote
-            ? reviewView(candidate.assessment, remote, entry.planVersion === (entry.reviewFile as ReviewFile).planVersion &&
-              policy === candidate.assessment.commonPolicy)
+            ? reviewView(assessment, remote, currentPlan)
             : holdView(ref, "GitHub에서 PR의 최신 상태를 확인하지 못했습니다.");
           if (view) next.push(view);
+          else if (remote?.open && !remote.draft && policy === undefined && assessment.status === "pass" && approved) {
+            const confirmed = await Promise.resolve().then(() =>
+              approved(taskPreparation(entry, join(root, key), entry.plan!.id))).catch(() => false);
+            if (!confirmed) {
+              next.push({ ...holdView(ref, "현재 계획의 승인 기록을 확인하지 못했습니다."), title: remote.title });
+            }
+          }
         }
         if (closed || snapshot !== entries) return;
         if (JSON.stringify(entry.pullReviews ?? []) !== JSON.stringify(next)) {
@@ -327,21 +352,13 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     const folder = join(root, key);
     if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
     const entry = await readTask(root, key);
-    if (entry?.plan?.id !== id || !entry.planVersion || !entry.plan.implementation?.length) {
-      throw new Error("공통 계획에 수정 대상과 기준 커밋을 지정한 뒤 다시 시도해 주세요.");
-    }
-    const { plan } = entry;
-    for (const phase of plan.phases) {
-      phaseSequence(plan, entry.phases, phase.id);
-    }
-    return { entry, prepared: { key, id, folder, planVersion: entry.planVersion, legacyPlanVersion: entry.legacyPlanVersion,
-      targets: plan.implementation!.map(target => ({
-        ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
-      })) } };
+    if (!entry) throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
+    return { entry, prepared: taskPreparation(entry, folder, id) };
   }
 
   return {
     root,
+    refreshPullReviews,
     list: () => ({ tasks: Array.from(entries.values(), ({ item }) => item), revision: publishedRevision, error }),
     chatTarget(key, id) {
       const entry = entries.get(key);

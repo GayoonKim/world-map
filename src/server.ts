@@ -233,7 +233,10 @@ const preparation = workspacePreparation(config, id => repositories.get(id)?.sta
     ...gitOptions, timeout: 60_000, env: { ...gitOptions.env, GIT_NO_REPLACE_OBJECTS: "1", GIT_NO_LAZY_FETCH: "1" },
   });
   return stdout.trim();
-}, verifyWorktree, task => emitEvent("task-preparation", { task }));
+}, verifyWorktree, task => {
+  emitEvent("task-preparation", { task });
+  void tasks?.refreshPullReviews();
+});
 const completion = remoteCompletion(config, () => tasks, {
   remote: id => repositories.get(id)?.remote,
   sync: refreshForCompletion,
@@ -896,10 +899,8 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
 
 await loadRegistration();
 try {
-  tasks = await openTaskCatalog(project, config, process.argv.slice(2), () => {
-    emitEvent("tasks");
-
-  });
+  tasks = await openTaskCatalog(project, config, process.argv.slice(2), () => emitEvent("tasks"),
+    async plan => (await preparation.view(plan)).status === "ready");
 } catch (error) {
   tasksError = `작업 폴더를 열 수 없습니다. ${(error as Error).message}`;
 }
