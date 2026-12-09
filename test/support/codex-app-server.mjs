@@ -211,6 +211,8 @@ async function handle(line, client) {
       assert.match(text, /공통 JSON을 한 번에 교체/);
       assert.match(text, /implementation 배열에 실제 수정할 저장소의 작업 공간만/);
       assert.doesNotMatch(text, /currentFlowTarget|project-flow-location/);
+      assert.match(text, /자체 검사를 통과했더라도[^\n]*선행 PR[^\n]*status: "hold"/);
+      assert.match(text, /선행 PR[^\n]*reason[^\n]*nextAction/);
       if (taskPlan) assert.ok(text.includes(join(thread.cwd, "worldmap-task.json")));
       thread.canReportCompletion = text.includes("[[worldmap-task-completed]]");
       thread.canTrackRemote = text.includes("[[worldmap-remote-finish-ready]]");

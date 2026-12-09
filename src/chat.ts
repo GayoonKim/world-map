@@ -154,6 +154,7 @@ function reviewPlanInstructions(project: string, taskRoot?: string, task?: Targe
     "작업 설명에서 기술 이름, 코드 식별자와 중요한 수치는 `Combine`, `debounce`, `500ms`처럼 백틱 한 쌍으로 감싸 강조할 수 있습니다.",
     "phases의 각 항목에는 id, title, file, dependsOn을 적습니다. file은 같은 폴더의 worldmap-plan-이름.json입니다. 세부 파일은 일치하는 id, 변경 범위와 충돌 및 진행 조건을 설명하는 summary, 변경을 추적할 changes 목록을 가집니다. changes 항목은 id와 reason을 사용합니다. 간단한 작업은 세부 파일 하나로 작성할 수 있습니다.",
     "연결된 PR 검토를 요청받으면 대상 저장소와 팀의 PR 검토 규칙을 확인하고, 승인된 계획과 실제 diff 및 최신 검토 결과를 대조하세요. 작업 폴더의 worldmap-pr-review.json에 계획 버전, PR 커밋과 기준 브랜치 커밋, 통과 또는 조치가 필요한 이유와 다음 조치를 기록하세요. 입력 계약은 World Map의 PR 검토 안내를 따릅니다. PR 생성, 검증 결과 게시와 병합은 요청받은 범위에서 팀이 사용하는 절차와 도구를 따르세요.",
+    '자체 검사를 통과했더라도 선행 PR 때문에 병합을 기다리면, 영향받는 작업의 worldmap-pr-review.json에서 해당 PR을 status: "hold"로 기록하세요. reason에는 어떤 선행 PR을 기다리는지와 그 이유를, nextAction에는 선행 PR 처리 후 다시 확인할 항목을 적으세요.',
     "수치나 결정이 바뀌면 작업 의도, 구현 방식, 아키텍처 영향, 선택 이유와 대안, 예시와 완료 기준 중 영향을 받는 내용을 함께 맞춘 뒤 공통 JSON을 한 번에 교체합니다. 계획을 작성하거나 갱신하는 요청에서는 계획 파일을 편집합니다.",
   ].join("\n");
 }
