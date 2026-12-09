@@ -385,3 +385,19 @@ button:disabled { opacity: .65; cursor: default; }
   .chat { inset-inline-end: 0; width: var(--chat-width, 0px); }
 }
 @media (max-width: 680px) { .masthead { min-height: 56px; padding: 0 12px; } .brand { font-size: 17px; gap: 7px; } }
+
+.task-tabs { display: flex; flex-wrap: wrap; gap: 18px; border-bottom: 1px solid var(--border); }
+.task-tabs button { background: transparent; color: var(--muted); border: 0; border-bottom: 2px solid transparent; border-radius: 0; padding: 8px 0; }
+.task-tabs button[aria-selected="true"] { border-bottom-color: var(--accent); color: var(--accent); }
+.task-tab-entry { padding: 12px 0; overflow-wrap: anywhere; }
+.task-tab-entry + .task-tab-entry { border-top: 1px solid var(--border); }
+.task-tab-entry h2 { font-size: 15px; margin-block: 7px; }
+.task-tab-entry dl { display: grid; grid-template-columns: max-content minmax(0, 1fr); gap: 5px 10px; margin: 0; }
+.task-tab-entry dt { color: var(--muted); }
+.task-tab-entry dd { margin: 0; white-space: pre-wrap; }
+.task-pr-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; margin-top: 10px; }
+.task-pr-actions a { color: var(--accent); }
+.task-pr-status, .task-row-status { color: #edbd86; font-size: 12px; }
+.task-pr-status[data-status="hold"], .task-row-status[data-status="hold"] { color: #edada9; }
+.task-row-status { display: block; padding-inline-start: 19px; }
+.node-source-review-line { background: #284638; color: #c7f1df; }

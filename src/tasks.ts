@@ -5,7 +5,9 @@ import { join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { watch } from "chokidar";
 import { commonPlanName, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
-import type { PhasePlan, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
+import type { PhasePlan, PullRequestReference, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
+import { commonPolicyDigest, currentPull, holdView, parseReviewFile, pullKey, pullReviewFile, reviewView } from "./pr-review.js";
+import type { CurrentPull, ReviewAssessment, ReviewFile, ReviewView } from "./pr-review.js";
 import { isProtected, readSource } from "./sources.js";
 
 interface TaskEntry {
@@ -15,6 +17,8 @@ interface TaskEntry {
   phases: Map<string, PhasePlan | string>;
   planVersion?: string;
   legacyPlanVersion?: string;
+  reviewFile?: ReviewFile | string;
+  pullReviews?: ReviewView[];
 }
 
 export interface PreparationPlan {
@@ -45,6 +49,7 @@ export interface TaskCatalog {
   list(): TaskList;
   preview(task: string, listRevision: number): TaskPreview;
   preparation(key: string, id: string): Promise<PreparationPlan>;
+  review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; planVersion: string } | undefined>;
   completion(key: string, id: string): Promise<CompletionPlan>;
   chatTarget(key: string, id: string): TaskChatTarget | undefined;
   close(): Promise<void>;
@@ -106,6 +111,12 @@ function phaseSequence(plan: TaskPlan, phases: TaskEntry["phases"], chosen: stri
   });
 }
 
+function references(entry: TaskEntry): PullRequestReference[] {
+  const linked = [...entry.phases.values()].flatMap(phase =>
+    typeof phase === "string" ? [] : phase.changes.flatMap(change => change.pullRequests ?? []));
+  return [...new Map(linked.map(ref => [pullKey(ref), { ...ref, repository: ref.repository.toLowerCase() }])).values()];
+}
+
 async function readTask(root: string, key: string, before?: TaskEntry): Promise<TaskEntry | undefined> {
   const fallback = before?.item ?? { key, title: key, phases: [] };
   const folder = join(root, key);
@@ -147,12 +158,24 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   }
   const completionVersion = legacyDigest.copy().digest("hex");
   const hasImplementation = Boolean(plan.implementation?.length);
-  return { plan, phases, completionVersion, planVersion: hasImplementation ? digest.digest("hex") : undefined,
+  const planVersion = hasImplementation ? digest.digest("hex") : undefined;
+  let reviewFile: ReviewFile | string | undefined;
+  try {
+    reviewFile = parseReviewFile(await readJson(root, join(folder, pullReviewFile)));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") reviewFile = (error as Error).message;
+  }
+  const entry = { plan, phases, completionVersion, planVersion, reviewFile,
     legacyPlanVersion: hasImplementation ? legacyDigest.digest("hex") : undefined, item: {
     key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
     hasImplementation, summary: { changes: [plan.review.change], locations: [] },
-  } };
+  } } satisfies TaskEntry;
+  if (before && reviewFile !== undefined && before.planVersion === planVersion &&
+      JSON.stringify(references(before)) === JSON.stringify(references(entry))) {
+    return { ...entry, pullReviews: before.pullReviews, item: { ...entry.item, reviewStatus: before.item.reviewStatus } };
+  }
+  return entry;
 }
 
 export async function openTaskCatalog(project: string, config: string, argv: string[], changed: () => void): Promise<TaskCatalog> {
@@ -171,6 +194,63 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
   let first: number | undefined;
   let reading: Promise<void> = Promise.resolve();
   let closed = false;
+  let remoteReading = false;
+  let checkAgain = false;
+
+  async function refreshPullReviews(): Promise<void> {
+    if (remoteReading) { checkAgain = true; return; }
+    const snapshot = entries;
+    const candidates = [...snapshot].filter(([, entry]) => entry.reviewFile !== undefined && !entry.item.error);
+    if (!candidates.length) return;
+    remoteReading = true;
+    try {
+      const pulls = new Map<string, CurrentPull | undefined>();
+      const policy = await commonPolicyDigest().catch(() => undefined);
+      let updated = false;
+      for (const [key, entry] of candidates) {
+        const refs = references(entry);
+        const assessments: { ref: PullRequestReference; assessment?: ReviewAssessment }[] =
+          typeof entry.reviewFile === "string" ? refs.map(ref => ({ ref })) :
+          entry.reviewFile!.reviews.flatMap(assessment => refs.some(ref => pullKey(ref) === pullKey(assessment))
+            ? [{ ref: assessment, assessment }] : []);
+        const next: ReviewView[] = [];
+        for (const candidate of assessments) {
+          if (closed || snapshot !== entries) return;
+          const { ref } = candidate;
+          if (!candidate.assessment) {
+            next.push(holdView(ref, "PR 검토 기록을 읽을 수 없습니다. " + entry.reviewFile));
+            continue;
+          }
+          const id = pullKey(ref);
+          if (!pulls.has(id)) pulls.set(id, await currentPull(root, ref).catch(() => undefined));
+          const remote = pulls.get(id);
+          const view = remote
+            ? reviewView(candidate.assessment, remote, entry.planVersion === (entry.reviewFile as ReviewFile).planVersion &&
+              policy === candidate.assessment.commonPolicy)
+            : holdView(ref, "GitHub에서 PR의 최신 상태를 확인하지 못했습니다.");
+          if (view) next.push(view);
+        }
+        if (closed || snapshot !== entries) return;
+        if (JSON.stringify(entry.pullReviews ?? []) !== JSON.stringify(next)) {
+          const status = next.find(review => review.status === "hold")?.status ?? next[0]?.status;
+          entries.set(key, { ...entry, pullReviews: next, item: { ...entry.item, reviewStatus: status } });
+          updated = true;
+        }
+      }
+      if (updated) {
+        publishedRevision++;
+        changed();
+      }
+    } finally {
+      remoteReading = false;
+      if (!closed && checkAgain) {
+        checkAgain = false;
+        void refreshPullReviews();
+      }
+    }
+  }
+
+  const pullTimer = setInterval(() => void refreshPullReviews(), 30_000).unref();
 
   async function reload(number: number): Promise<void> {
     try {
@@ -199,6 +279,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     }
     publishedRevision++;
     changed();
+    void refreshPullReviews();
   }
 
   const watcher = watch(root, {
@@ -208,7 +289,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
       if (!scoped) return false;
       const parts = scoped.split(sep);
       if (parts[0] === ".." || isProtected(root, path) || parts.length > 2) return true;
-      return parts.length === 2 && parts[1] !== commonPlanName && !isPhaseFile(parts[1]);
+      return parts.length === 2 && parts[1] !== commonPlanName && parts[1] !== pullReviewFile && !isPhaseFile(parts[1]);
     },
   });
   watcher.on("all", () => {
@@ -234,6 +315,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     reading = reload(revision);
     await reading;
   } catch (error) {
+    clearInterval(pullTimer);
     await watcher.close();
     throw error;
   }
@@ -278,10 +360,18 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
       } catch (error) {
         return { error: (error as Error).message };
       }
-      return { review: entry.plan.review, planVersion: entry.planVersion };
+      return { review: entry.plan.review, pullReviews: entry.pullReviews, planVersion: entry.planVersion };
     },
     async preparation(key, id) {
       return (await preparation(key, id)).prepared;
+    },
+    async review(key, id, ref) {
+      const { entry, prepared } = await preparation(key, id);
+      const file = entry.reviewFile;
+      if (!file || typeof file === "string" || file.planVersion !== prepared.planVersion ||
+          !references(entry).some(linked => pullKey(linked) === pullKey(ref))) return;
+      const review = file.reviews.find(candidate => pullKey(candidate) === pullKey(ref));
+      return review ? { review, planVersion: prepared.planVersion } : undefined;
     },
     async completion(key, id) {
       const { entry, prepared } = await preparation(key, id);
@@ -297,6 +387,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
     },
     async close() {
       closed = true;
+      clearInterval(pullTimer);
       clearTimeout(timer);
       await watcher.close();
       await reading;

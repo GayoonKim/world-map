@@ -2,6 +2,10 @@ import { showFloatingWindow } from "./source-window-browser.js";
 import type { CompletedTask, TaskItem, TaskList, TaskPreview,
   TaskReview, TaskReviewAlternative, WorkspacePreparationView } from "./plan.js";
 
+import type { ReviewView } from "./pr-review.js";
+
+const statusText = { review: "리뷰 대기", hold: "검증 보류" } as const;
+
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const taskViewKey = ({ key, id }: Pick<TaskItem, "key" | "id">): string => JSON.stringify([key, id]);
 
@@ -86,6 +90,7 @@ function renderReviewTable(candidates: ReviewTableOption[]): HTMLElement {
 
 export function showTaskPreviews(
   events: EventTarget, selectChat: (task?: TaskItem, reviewedPlan?: string) => void, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
+  openRelatedCode: (task: TaskItem, review: ReviewView, trigger: HTMLButtonElement) => Promise<void>,
 ): (names: Map<string, string>) => void {
   const navigation = get("task-list");
   const back = get<HTMLButtonElement>("show-base-map");
@@ -132,7 +137,39 @@ export function showTaskPreviews(
   let preparation: WorkspacePreparationView | undefined;
   let preparationError: string | undefined;
   const sendingApprovals = new Set<string>();
-  const cache = new Map<string, TaskReview>();
+  const cache = new Map<string, TaskPreview>();
+  const planTab = get<HTMLButtonElement>("task-plan-tab");
+  const prTab = get<HTMLButtonElement>("task-pr-tab");
+  const tabs = [planTab, get<HTMLButtonElement>("task-tests-tab"), prTab];
+  let activeTab = planTab;
+  let renderedPullReviews = "";
+
+  function showTab(next: HTMLButtonElement): void {
+    activeTab = next;
+    for (const tab of tabs) {
+      const active = tab === next;
+      tab.setAttribute("aria-selected", String(active));
+      tab.tabIndex = active ? 0 : -1;
+      const panel = get(tab.getAttribute("aria-controls")!);
+      panel.hidden = !active;
+      if (active) panel.prepend(notice, spinner);
+    }
+  }
+
+  for (const tab of tabs) {
+    tab.addEventListener("click", () => showTab(tab));
+    tab.addEventListener("keydown", event => {
+      const visible = tabs.filter(candidate => !candidate.hidden);
+      const index = visible.indexOf(tab);
+      const next = event.key === "Home" ? visible[0] : event.key === "End" ? visible.at(-1) :
+        event.key === "ArrowRight" ? visible[(index + 1) % visible.length] :
+        event.key === "ArrowLeft" ? visible[(index + visible.length - 1) % visible.length] : undefined;
+      if (!next) return;
+      event.preventDefault();
+      showTab(next);
+      next.focus();
+    });
+  }
   let reviewComparison: { approach: TaskReview["approach"]; groupSize: number } | undefined;
 
   function showReviewComparisons(approach: TaskReview["approach"]): void {
@@ -279,7 +316,10 @@ export function showTaskPreviews(
   function showPlan(): void {
     const task = selected;
     if (!task) return;
-    const review = cache.get(taskViewKey(task));
+    const preview = cache.get(taskViewKey(task));
+    showTests(preview?.review);
+    showPullReviews(task, preview?.pullReviews ?? []);
+    const review = preview?.review;
     get("task-review").hidden = !review;
     if (!review) return;
     renderReviewText(get("task-review-change"), review.change);
@@ -305,6 +345,98 @@ export function showTaskPreviews(
         return item;
       }));
     }
+  }
+
+  function reviewFacts(items: [string, string][]): HTMLDListElement {
+    const list = document.createElement("dl");
+    for (const [label, text] of items) {
+      const term = document.createElement("dt");
+      const detail = document.createElement("dd");
+      term.textContent = label;
+      renderReviewText(detail, text);
+      list.append(term, detail);
+    }
+    return list;
+  }
+
+  function showTests(review: TaskReview | undefined): void {
+    const tests = review?.tests ?? [];
+    get("task-tests-empty").hidden = !review || Boolean(tests.length);
+    get("task-tests").replaceChildren(...tests.map(test => {
+      const section = document.createElement("section");
+      section.className = "task-tab-entry";
+      const heading = document.createElement("h2");
+      heading.textContent = test.name;
+      const facts: [string, string][] = [["실행 조건과 절차", test.steps], ["통과 기준", test.expected]];
+      if (test.basis) facts.push(["운영 근거", test.basis]);
+      section.append(heading, reviewFacts(facts));
+      return section;
+    }));
+  }
+
+  function reviewLink(label: string, url: string): HTMLAnchorElement {
+    const link = document.createElement("a");
+    link.href = url;
+    link.target = "_blank";
+    link.rel = "noopener noreferrer";
+    link.textContent = label;
+    const external = document.createElement("span");
+    external.textContent = " ↗";
+    external.setAttribute("aria-hidden", "true");
+    link.append(external);
+    return link;
+  }
+
+  function showPullReviews(task: TaskItem, reviews: ReviewView[]): void {
+    prTab.hidden = !task.reviewStatus;
+    if (prTab.hidden && activeTab === prTab) {
+      const focused = document.activeElement === prTab || get("task-pr-panel").contains(document.activeElement);
+      showTab(planTab);
+      if (focused) planTab.focus();
+    }
+    const rendered = JSON.stringify([taskViewKey(task), reviews]);
+    if (rendered === renderedPullReviews) return;
+    renderedPullReviews = rendered;
+    get("task-pr-reviews").replaceChildren(...reviews.map(review => {
+      const article = document.createElement("article");
+      article.className = "task-tab-entry";
+      const badge = document.createElement("span");
+      badge.className = "task-pr-status";
+      badge.dataset.status = review.status;
+      badge.textContent = statusText[review.status];
+      const heading = document.createElement("h2");
+      heading.textContent = review.repository + " #" + review.number;
+      const facts: [string, string][] = [["멈춘 이유", review.reason], ["다음 조치", review.nextAction]];
+      if (review.owner) facts.push(["담당 역할", review.owner]);
+      const actions = document.createElement("div");
+      actions.className = "task-pr-actions";
+      actions.append(reviewLink("GitHub에서 리뷰", "https://github.com/" + review.repository + "/pull/" + review.number + "/files"));
+      if (review.log) actions.append(reviewLink("검사 로그 보기", review.log));
+      const message = document.createElement("p");
+      message.className = "message task-error";
+      message.setAttribute("role", "status");
+      message.hidden = true;
+      if (review.source) {
+        const source = document.createElement("button");
+        source.type = "button";
+        source.textContent = "관련 코드 보기";
+        source.addEventListener("click", async () => {
+          message.hidden = true;
+          source.disabled = true;
+          try {
+            await openRelatedCode(task, review, source);
+          } catch (error) {
+            message.textContent = (error as Error).message;
+            message.hidden = false;
+          } finally {
+            source.disabled = false;
+          }
+        });
+        actions.append(source);
+      }
+      article.append(badge, heading, reviewFacts(facts), actions, message);
+      return article;
+    }));
   }
 
   function listView(): void {
@@ -336,6 +468,14 @@ export function showTaskPreviews(
           });
         row.className = "sidebar-tree-item";
         row.title = task.title;
+        if (task.reviewStatus) {
+          const status = document.createElement("span");
+          status.className = "task-row-status";
+          status.dataset.status = task.reviewStatus;
+          status.textContent = statusText[task.reviewStatus];
+          row.classList.add("task-row-with-status");
+          row.append(status);
+        }
         item.append(row);
         list.append(item);
       }
@@ -368,6 +508,7 @@ export function showTaskPreviews(
       preparationRequest++;
       preparation = undefined;
       preparationError = undefined;
+      showTab(planTab);
     }
     showPreparation();
     void refreshPreparation();
@@ -394,7 +535,7 @@ export function showTaskPreviews(
       spinner.hidden = true;
       if (result.stale) { void refresh(); return; }
       if (result.review) {
-        cache.set(key, result.review);
+        cache.set(key, result);
         showPlan();
         reviewedPlan = result.planVersion;
         selectChat(task, reviewedPlan);

@@ -2,6 +2,8 @@ import type { CodeNode, GroupView, PublishedSource, RepositorySearch, Repository
 import { showChat } from "./chat-browser.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
 import { showTaskPreviews } from "./task-browser.js";
+import type { TaskItem } from "./plan.js";
+import type { ReviewView } from "./pr-review.js";
 import { showWorldMap } from "./world-map-browser.js";
 
 const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -154,7 +156,10 @@ let searchQuery = "";
 let searchPublication: string | undefined;
 let searchNumber = 0;
 let sourceNumber = 0;
-type SourceSelection = { repository: string; node: string; trigger?: HTMLButtonElement; requestedPublication?: string };
+type SourceLocation = { head: string; line: number };
+type SourceSelection = {
+  repository: string; node: string; trigger?: HTMLButtonElement; requestedPublication?: string; location?: SourceLocation;
+};
 let sourceSelection: SourceSelection | undefined;
 const worldMap = showWorldMap((selection, manual) => {
   const focused = get("world-map").dataset.hasMapFocus === "true";
@@ -222,8 +227,8 @@ function closeNodeSource(restoreFocus: boolean): void {
   }
 }
 
-function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement): void {
-  const target: SourceSelection = { repository, node: node.id, trigger };
+function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement, reviewLocation?: SourceLocation): void {
+  const target: SourceSelection = { repository, node: node.id, trigger, location: reviewLocation };
   const { label, path, line } = node;
   sourceNumber++;
   sourceSelection = target;
@@ -256,6 +261,7 @@ async function refreshNodeSource(): Promise<void> {
   sourceMessage.textContent = "";
   try {
     const params = new URLSearchParams({ repository: target.repository, node: target.node, publication });
+    if (target.location) params.set("commit", target.location.head);
     const source = await request<PublishedSource>(`/api/node-source?${params}`);
     if (number !== sourceNumber) return;
     if (source.publication !== publication || source.node !== target.node || source.path !== path) {
@@ -267,10 +273,23 @@ async function refreshNodeSource(): Promise<void> {
     const position = last === source.line ? String(source.line) : `${source.line}~${last}`;
     const location = get("node-source-location");
     location.title = location.textContent = `${repositoryNames().get(target.repository) ?? target.repository} / ${source.path}:${position}`;
-    get("node-source-lines").textContent = Array.from({ length: count }, (_, index) => source.line + index).join("\n");
+    const lineNumbers = get("node-source-lines");
+    lineNumbers.textContent = Array.from({ length: count }, (_, index) => source.line + index).join("\n");
+    let highlight: HTMLElement | undefined;
+    const reviewLine = target.location?.line;
+    if (reviewLine !== undefined && reviewLine >= source.line && reviewLine <= last) {
+      highlight = document.createElement("mark");
+      highlight.className = "node-source-review-line";
+      highlight.textContent = String(reviewLine);
+      const numbers = lineNumbers.textContent.split("\n");
+      const offset = reviewLine - source.line;
+      lineNumbers.replaceChildren(numbers.slice(0, offset).map(number => number + "\n").join(""),
+        highlight, numbers.slice(offset + 1).map(number => "\n" + number).join(""));
+    }
     renderSourceCode(get("node-source-code"), source.path, source.text);
     sourceBody.hidden = !source.text;
     sourceBody.scrollTo({ top: 0, left: 0, behavior: "instant" });
+    highlight?.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
     if (!source.text) sourceMessage.textContent = "빈 파일입니다.";
   } catch (error) {
     if (number !== sourceNumber) return;
@@ -293,6 +312,21 @@ document.addEventListener("keydown", event => {
 function revealMapNode(repository: string, node: string): boolean {
   if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
   return worldMap.reveal(repository, node);
+}
+
+async function openRelatedCode(task: TaskItem, review: ReviewView, trigger: HTMLButtonElement): Promise<void> {
+  const params = new URLSearchParams({ task: task.key, id: task.id ?? "", pullRepository: review.repository,
+    pull: String(review.number), head: review.head ?? "" });
+  const destination = await request<SourceLocation & { repository: string; node: string; publication: string }>(
+    `/api/task-pr-source?${params}`);
+  if (!trigger.isConnected) return;
+  const entry = view.repositories.find(({ repository }) => repository.id === destination.repository);
+  const file = entry?.publication === destination.publication ?
+    entry.graph?.nodes.find(node => node.id === destination.node) : undefined;
+  if (!file || !revealMapNode(destination.repository, file.id)) {
+    throw new Error("지도의 공개본이 바뀌었습니다. 다시 시도하거나 GitHub에서 변경 파일을 확인해 주세요.");
+  }
+  openNodeSource(destination.repository, file, trigger, destination);
 }
 
 function setSearchRepository(repository?: string): void {
@@ -597,7 +631,7 @@ function connectGraph(events: EventTarget): void {
 const events = new EventTarget();
 showPanels();
 showSidebarTabs();
-const updateTaskRepositories = showTaskPreviews(events, showChat(events, graphFetch), graphFetch);
+const updateTaskRepositories = showTaskPreviews(events, showChat(events, graphFetch), graphFetch, openRelatedCode);
 events.addEventListener("task-selected", () => closeNodeSource(false));
 events.addEventListener("open", () => {
   graphConnected = true;

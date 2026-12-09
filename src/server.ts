@@ -17,6 +17,7 @@ import type { AnalysisRequest, AnalysisResult, GroupView, HttpConnection, HttpFa
 import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
 import { isAnalyzedSource, isProtected } from "./sources.js";
+import { currentPull, matchesPull } from "./pr-review.js";
 import { openTaskCatalog } from "./tasks.js";
 import type { TaskCatalog } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
@@ -641,6 +642,13 @@ async function readInput(request: IncomingMessage): Promise<{ path: string; sync
   return { path: data.path.trim(), syncBranch: data.syncBranch };
 }
 
+async function matchesReviewSource(entry: Entry, commit: string, source: { path: string; line: number; text: string }): Promise<boolean> {
+  if (source.line !== 1 || !/^[a-f0-9]{40}$/.test(commit)) return false;
+  const content = Buffer.from(source.text, "utf8");
+  const blob = createHash("sha1").update("blob " + content.length + "\0").update(content).digest("hex");
+  return git(entry.state.path, "rev-parse", "--verify", commit + ":" + source.path).then(expected => expected === blob, () => false);
+}
+
 async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
   if (request.headers.host !== new URL(origin).host) throw new RequestError(403, "이 World Map의 로컬 주소로 접속해 주세요.");
   response.setHeader("X-World-Map-Project", projectId);
@@ -745,6 +753,54 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       json(response, 200, { publication: database?.publication, matches } satisfies RepositorySearch);
       return;
     }
+    if (route === "/api/task-pr-review" || route === "/api/task-pr-source") {
+      const key = url.searchParams.get("task");
+      const id = url.searchParams.get("id");
+      const repository = url.searchParams.get("pullRepository");
+      const number = Number(url.searchParams.get("pull"));
+      if (!tasks || !key || !id || !validRepository(repository) || !Number.isSafeInteger(number) || number < 1) {
+        throw new RequestError(400, "작업에 연결된 PR을 지정해 주세요.");
+      }
+      const ref = { repository: repository.toLowerCase(), number };
+      const context = await tasks.review(key, id, ref).catch(error => { throw new RequestError(409, (error as Error).message); });
+      if (!context) throw new RequestError(409, "최신 작업 계획과 연결된 PR의 판정을 저장해 주세요.");
+      const remote = await currentPull(project, ref).catch(error => { throw new RequestError(409, (error as Error).message); });
+      if (!remote.open || remote.draft || !matchesPull(context.review, remote)) {
+        throw new RequestError(409, "검토 가능한 PR의 최신 커밋과 기준 브랜치를 다시 판정해 주세요.");
+      }
+      if (route === "/api/task-pr-review") {
+        const approved = context.review.status === "pass" &&
+          (await preparation.view(await tasks.preparation(key, id))).status === "ready";
+        json(response, 200, { ...context, approved });
+        return;
+      }
+      const review = context.review;
+      const requestedHead = url.searchParams.get("head");
+      if (review.status === "pass" || !review.source || review.head !== requestedHead) {
+        throw new RequestError(409, "검토한 코드 위치가 바뀌었습니다. 최신 PR 검토를 확인해 주세요.");
+      }
+      for (const candidate of repositories.values()) {
+        const { database, rootIdentity } = candidate;
+        if (!database || !rootIdentity || candidate.state.watch) continue;
+        const remoteName = candidate.remote?.repository ?? githubRepository(
+          await git(candidate.state.path, "config", "--get", "remote.origin.url").catch(() => ""));
+        if (remoteName !== ref.repository) continue;
+        const location = review.source;
+        const file = await readPublished(database, async path =>
+          (await readGraph(path)).nodes.find(node => node.kind === "file" && node.path === location.path));
+        if (!file) continue;
+        const result = await readPublished(database, databasePath => runAnalysis({
+          mode: "source", target: file.id, analysisId: randomUUID(), databasePath,
+          sourcePath: candidate.state.path, rootIdentity,
+        })).catch(() => undefined);
+        if (!result || !("source" in result) || !result.source || result.source === "missing" ||
+            !await matchesReviewSource(candidate, review.head, result.source) || candidate.database !== database || candidate.state.watch) continue;
+        json(response, 200, { repository: candidate.state.id, publication: database.publication, node: file.id,
+          head: review.head, line: location.line });
+        return;
+      }
+      throw new RequestError(409, "검토한 커밋과 일치하는 원문을 지도에서 찾을 수 없습니다. GitHub에서 변경 파일을 확인해 주세요.");
+    }
     if (route === "/api/node-source") {
       const node = url.searchParams.get("node");
       const publication = url.searchParams.get("publication");
@@ -765,6 +821,10 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       }
       if (entry.database !== database || entry.state.watch || !("source" in result) || result.source === null) throw changed();
       if (result.source === "missing") throw new RequestError(404, "이 노드의 원문을 찾을 수 없습니다. 지도에서 노드를 다시 선택해 주세요.");
+      const commit = url.searchParams.get("commit");
+      if (commit !== null && (!await matchesReviewSource(entry, commit, result.source) || entry.database !== database || entry.state.watch)) {
+        throw new RequestError(409, "검토한 커밋과 원문이 일치하지 않습니다. GitHub에서 변경 파일을 확인해 주세요.");
+      }
       json(response, 200, { publication, node, ...result.source } satisfies PublishedSource);
       return;
     }
