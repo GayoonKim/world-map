@@ -613,7 +613,7 @@ function connectGraph(events: EventTarget): void {
       previousRun = run;
       events.dispatchEvent(new CustomEvent("open", { detail: { restarted, reconnected } }));
     });
-    for (const name of ["repository", "tasks", "task-preparation", "chat", "remote-completion"]) {
+    for (const name of ["repository", "tasks", "chat", "remote-completion"]) {
       stream.addEventListener(name, (event: MessageEvent<string>) => {
         if (source === stream && verified) events.dispatchEvent(new MessageEvent(name, { data: event.data }));
       });

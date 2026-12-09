@@ -42,6 +42,21 @@ async function showTasks(page) {
   await page.getByRole("tab", { name: "진행 중 작업" }).click();
 }
 
+async function approveTaskPlan(page, route, origin, planVersion) {
+  const approved = await page.request.post(route, { headers: { Origin: origin }, data: { planVersion } });
+  assert.equal(approved.status(), 202);
+  const deadline = performance.now() + 8_000;
+  while (performance.now() < deadline) {
+    const response = await page.request.get(route);
+    assert.equal(response.status(), 200);
+    const result = await response.json();
+    if (result.status === "ready") return;
+    assert.notEqual(result.status, "failed", result.error);
+    await wait(50);
+  }
+  assert.fail("작업 공간 준비 완료를 확인하지 못했습니다.");
+}
+
 async function makeWorkspace(t) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-test-")));
   const after = [];
@@ -873,8 +888,7 @@ test("PR 연결을 갱신해도 이미 준비한 작업 공간을 유지한다",
   const worktree = join(folder, task.workspaces[0].path);
   const route = `/api/task-preparation?${new URLSearchParams({ task: "photo", id: task.id })}`;
   const { planVersion } = await (await page.request.get(route)).json();
-  await page.getByRole("button", { name: "구현 승인", exact: true }).click();
-  await page.getByText("전용 작업 공간이 준비됐습니다.", { exact: true }).waitFor();
+  await approveTaskPlan(page, route, server.url, planVersion);
   assert.equal((await (await page.request.get(route)).json()).planVersion, planVersion);
   assert.equal(git("worktree", "list", "--porcelain").split("\n").includes("worktree " + worktree), true);
   assert.equal(git("status", "--porcelain"), "");
@@ -1565,12 +1579,9 @@ struct PhotoUpload {
   await page.goto(server.url);
   await showTasks(page);
   await page.getByRole("button", { name: task.title, exact: true }).first().click();
-  const panel = page.getByRole("region", { name: "구현 준비" });
-  const approve = panel.getByRole("button", { name: "구현 승인", exact: true });
-  await panel.getByText(base, { exact: true }).waitFor();
-  assert.doesNotMatch(await panel.textContent(), /백엔드 저장소/);
   const route = "/api/task-preparation?" + new URLSearchParams({ task: "photo", id: task.id });
   const previous = await (await page.request.get(route)).json();
+  assert.deepEqual(previous.workspaces, [{ repository: basename(app), path: task.workspaces[0].path, baseCommit: base }]);
   phase.summary = "수정 대상을 다시 확인합니다.";
   task.review.change = "사진 한도를 조정합니다.";
   await atomicSave(planFile, JSON.stringify(phase));
@@ -1578,8 +1589,8 @@ struct PhotoUpload {
   const stale = await page.request.post(route, { headers: { Origin: server.url }, data: { planVersion: previous.planVersion } });
   assert.equal(stale.status(), 409);
   await page.getByText(task.review.change, { exact: true }).waitFor();
-  await approve.click();
-  await panel.getByText("전용 작업 공간이 준비됐습니다.", { exact: true }).waitFor();
+  const latest = await (await page.request.get(route)).json();
+  await approveTaskPlan(page, route, server.url, latest.planVersion);
   assert.equal(git(worktree, "rev-parse", "HEAD"), base);
   assert.deepEqual(git(backend, "worktree", "list", "--porcelain").match(/^worktree .+$/gm), ["worktree " + backend]);
 });
@@ -3440,9 +3451,29 @@ console.log(JSON.stringify({ ...state, number, html_url: "https://github.com/tea
   const prTab = taskDetail.getByRole("tab", { name: "PR 검토" });
   assert.equal(await planTab.getAttribute("aria-selected"), "true");
   assert.equal(await prTab.count(), 0);
+  const planPanel = page.getByRole("tabpanel", { name: "작업 계획" });
+  await planPanel.getByText(task.review.change, { exact: true }).waitFor();
+  const layout = panel => panel.evaluate(element => {
+    const frame = getComputedStyle(element);
+    const lead = getComputedStyle(element.querySelector("section"));
+    const heading = getComputedStyle(element.querySelector("h2"));
+    return {
+      padding: frame.padding,
+      background: frame.backgroundColor,
+      leadBackground: lead.backgroundColor,
+      leadBorder: lead.borderInlineStartWidth,
+      headingColor: heading.color,
+    };
+  });
+  const workLayout = await layout(planPanel);
   await testTab.click();
   await page.getByText("UP-01").waitFor();
-  assert.equal(await page.getByRole("tabpanel", { name: "작업 계획" }).count(), 0);
+  assert.deepEqual({
+    approvalPanel: await page.getByRole("region", { name: "구현 준비" }).count(),
+    approvalButton: await page.getByRole("button", { name: "구현 승인", exact: true }).count(),
+    testLayout: await layout(page.getByRole("tabpanel", { name: "테스트 계획" })),
+  }, { approvalPanel: 0, approvalButton: 0, testLayout: workLayout });
+  assert.equal(await planPanel.count(), 0);
   tests[0].steps = "10MB 사진을 선택하고 전송을 다시 누릅니다.";
   await atomicSave(plan, JSON.stringify(task));
   await page.getByText(tests[0].steps).waitFor();
