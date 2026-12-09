@@ -139,6 +139,7 @@ Codex 웹 대화는 `npm start -- --codex-chat`에서 열 수 있습니다. 프�
 - 검토 파일에는 `schemaVersion: 2`, 작업 상세 API에서 확인한 `planVersion`, `reviews` 배열을 지정합니다.
 - 각 판정에는 `repository`, `number`, PR 커밋 `head`, 기준 브랜치 커밋 `base`, 기준 브랜치 이름 `baseRef`를 넣습니다.
 - 통과는 `status: "pass"`로 기록합니다. 최신 승인 계획과 일치하는 통과는 조치할 상태를 숨깁니다. 사람 리뷰는 `"review"`, 검증 보류는 `"hold"`로 저장하고 `reason`과 `nextAction`을 함께 기록합니다. 담당 역할 `owner`, 코드 위치 `source: { "path": "...", "line": 1 }`, 같은 저장소의 GitHub Actions 실행 주소 `log`도 연결할 수 있습니다.
+- PR 자체 검사를 통과해도 선행 PR 때문에 병합을 기다리면, 영향받는 작업의 검토 기록에서 해당 PR을 `"hold"`로 저장합니다. `reason`에는 기다리는 선행 PR과 보류 이유를, `nextAction`에는 선행 PR 처리 후 다시 확인할 항목을 적습니다. 작업 목록에는 검증 보류가 표시되고 PR 검토 탭에는 두 설명이 표시됩니다.
 - 계획 버전, PR 커밋 또는 기준 브랜치 커밋이 바뀌면 다시 검토할 수 있도록 검증 보류를 표시합니다.
 
 PR 생성, 검토 결과 게시와 병합은 팀이 선택한 절차에 따라 에이전트가 요청받은 범위에서 처리합니다.
