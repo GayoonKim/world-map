@@ -139,7 +139,7 @@ YWYP로 연결된 PR을 판정한 뒤 공통 계획 옆의 `worldmap-pr-review.j
 - 검토 파일에는 `schemaVersion: 1`, 작업 상세 API에서 확인한 `planVersion`, `reviews` 배열을 지정합니다.
 - 각 판정은 `repository`, `number`, `head`, `base`, `baseRef`, `commonPolicy`를 가집니다. 정책 필드는 원문 파일의 SHA-256입니다. 대상 브랜치의 `REVIEW.md`를 적용했다면 `projectPolicy`를 지정합니다. AGENTS.md에 연결된 다른 기준 파일은 `projectPolicyPath`로 지정합니다.
 - 사람 리뷰는 `status: "review"`, 추가 검증은 `status: "hold"`입니다. 두 판정에 `reason`과 `nextAction`을 기록합니다. 필요하면 담당 역할 `owner`, PR 커밋의 관련 파일 `source: { "path": "...", "line": 1 }`, 같은 저장소의 GitHub Actions 실행 주소 `log`를 연결합니다.
-- 통과는 `status: "pass"`, `risk: "low"`, `planMatched: true`, 허용한 유형 `allowedType`을 사용합니다. `verification`에 `head`, `author`, `reviewer`, 독립 실행 원문 `evidence`, 실제로 통과한 필수 검사 `checks`를 기록합니다. 검사마다 `name`, `result: "pass"`, 원본 결과 `evidence`가 필요합니다.
+- 실제 변경의 영향과 복구 방법을 확인해 저위험으로 판정하고 승인된 계획과 일치할 때 `status: "pass"`, `risk: "low"`, `planMatched: true`를 기록합니다. `verification`에 `head`, `author`, `reviewer`, 독립 실행 원문 `evidence`, 실제로 통과한 필수 검사 `checks`를 기록합니다. 검사마다 `name`, `result: "pass"`, 원본 결과 `evidence`가 필요합니다.
 
 작업에 검토할 PR이 있으면 목록에 상태 하나가 나타나고 **PR 검토** 탭에서 이유와 다음 조치를 볼 수 있습니다. 브라우저로 보기와 GitHub 게시는 각각 실행합니다. 게시 권한이 승인된 경우, World Map을 실행한 프로젝트 폴더에서 배포본의 CLI를 사용합니다.
 

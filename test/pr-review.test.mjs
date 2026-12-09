@@ -8,7 +8,7 @@ const base = { repository: "Team/Fixture", number: 12, head: "1".repeat(40), bas
 const planVersion = "4".repeat(64);
 const waiting = { ...base, status: "review", reason: "공용 코드가 바뀌었습니다.", nextAction: "두 화면을 확인해 주세요.",
   owner: "기능 담당", source: { path: "src/fixture.ts", line: 3 } };
-const passed = { ...base, status: "pass", risk: "low", planMatched: true, allowedType: "안내 문서",
+const passed = { ...base, status: "pass", risk: "low", planMatched: true,
   verification: { author: "작성자", reviewer: "검증 담당", head: base.head, evidence: "독립 실행 원본",
     checks: [{ name: "회귀 검사", result: "pass", evidence: "회귀 검사 실행 로그" }] } };
 const file = value => parseReviewFile({ schemaVersion: 1, planVersion, reviews: [value] });
@@ -36,6 +36,15 @@ function publisher() {
   };
   return { client, comments, checks };
 }
+
+test("변경 유형 없이 통과를 읽고 기존 유형 필드도 수용한다", () => {
+  const current = file(passed).reviews[0];
+  assert.equal(current.status, "pass");
+  assert.deepEqual(file({ ...passed, allowedType: "안내 문서" }).reviews[0], current);
+  assert.throws(() => file({ ...passed, risk: "medium" }), /저위험/);
+  assert.throws(() => file({ ...passed, planMatched: false }), /승인된 계획/);
+  assert.throws(() => file({ ...passed, verification: { ...passed.verification, checks: [] } }), /필수 검사/);
+});
 
 test("PR 검토 원문의 버전과 증거, 코드 위치 및 검사 로그 주소를 확인한다", () => {
   assert.equal(file(waiting).reviews[0].repository, "team/fixture");

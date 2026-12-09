@@ -18,7 +18,7 @@ export type ReviewAssessment = PullRequestReference & {
   head: string; base: string; baseRef: string; commonPolicy: string; projectPolicy?: string; projectPolicyPath?: string;
 } & (
   { status: HoldStatus; reason: string; nextAction: string; owner?: string; source?: SourceLocation; log?: string } |
-  { status: "pass"; allowedType: string; verification: Verification }
+  { status: "pass"; verification: Verification }
 );
 export type ReviewView = PullRequestReference & {
   status: HoldStatus; reason: string; nextAction: string; owner?: string; head?: string; source?: SourceLocation; log?: string;
@@ -102,7 +102,7 @@ function parseAssessment(value: unknown): ReviewAssessment {
     if (check.result !== "pass") throw new Error("필수 검사에 실패했거나 실행 근거가 없습니다.");
     return { name: shortText(check.name, "검사 이름", 120), evidence: shortText(check.evidence, "검사 결과 원문") };
   });
-  return { ...basis, status: "pass", allowedType: shortText(input.allowedType, "허용한 변경 유형", 120),
+  return { ...basis, status: "pass",
     verification: { author, reviewer, evidence: shortText(evidence.evidence, "독립 실행 기록"), checks } };
 }
 
