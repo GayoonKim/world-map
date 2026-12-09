@@ -3534,3 +3534,113 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   assert.equal(await page.locator("#task-list .task-row-status").count(), 0);
   assert.equal(page.url(), server.url + "/");
 });
+
+test("PR 조회 중 계획과 승인이 바뀌면 이전 판정을 게시용으로 반환하지 않는다", { timeout: 20_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t);
+  const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trim();
+  git("add", ".");
+  git("-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "검증 기준");
+  const head = git("rev-parse", "HEAD");
+  const directory = join(root, "fixture-tools");
+  const taskFolder = join(root, "tasks", "photo");
+  await mkdir(directory);
+  await mkdir(taskFolder, { recursive: true });
+  await mkdir(join(project, ".worldmap"));
+  const policy = join(root, "pr-operations.md");
+  const policyText = "합성 검토 정책";
+  await writeFile(policy, policyText);
+  const { task, phase } = photoPlan();
+  const ref = { repository: "team/fixture", number: 12 };
+  task.implementation = [{ workspace: "app", baseCommit: head }];
+  phase.changes[0].pullRequests = [ref];
+  const phaseFile = join(taskFolder, "worldmap-plan-limit.json");
+  await writeFile(join(taskFolder, "worldmap-task.json"), JSON.stringify(task));
+  await writeFile(phaseFile, JSON.stringify(phase));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "검증용 앱", path: repository }));
+
+  const arm = join(directory, "arm");
+  const paused = join(directory, "paused");
+  const release = join(directory, "release");
+  const remote = { number: ref.number, html_url: "https://github.com/team/fixture/pull/12", state: "open",
+    draft: false, head: { sha: head }, base: { sha: head, ref: "main" } };
+  await writeFile(join(directory, "gh"), `#!/usr/bin/env node
+const fs = require("node:fs/promises");
+const delay = require("node:timers/promises").setTimeout;
+(async () => {
+  if (process.cwd() === ${JSON.stringify(project)}) {
+    const paused = await fs.rename(${JSON.stringify(arm)}, ${JSON.stringify(paused)}).then(() => true, error => {
+      if (error.code !== "ENOENT") throw error;
+      return false;
+    });
+    if (paused) {
+      for (let i = 0; i < 250; i++) {
+        if (await fs.access(${JSON.stringify(release)}).then(() => true, () => false)) break;
+        await delay(20);
+      }
+      await fs.access(${JSON.stringify(release)});
+    }
+  }
+  console.log(${JSON.stringify(JSON.stringify(remote))});
+})().catch(error => { console.error(error.message); process.exitCode = 1; });
+`, { mode: 0o755 });
+  const server = await startServer(project, { PATH: directory + ":" + process.env.PATH, WORLDMAP_YWYP_PR_POLICY: policy },
+    ["--tasks-dir", join(root, "tasks")]);
+  after.push(() => server.stop());
+  const request = (path, options) => fetch(server.url + path, { ...options, signal: AbortSignal.timeout(8_000) });
+  const preparation = "/api/task-preparation?task=photo&id=photo-size";
+  const review = "/api/task-pr-review?task=photo&id=photo-size&pullRepository=team%2Ffixture&pull=12";
+  const currentPlan = async () => {
+    const response = await request(preparation);
+    assert.equal(response.status, 200);
+    return response.json();
+  };
+  async function approve(planVersion) {
+    const response = await request(preparation, { method: "POST", headers: { Origin: server.url, "Content-Type": "application/json" },
+      body: JSON.stringify({ planVersion }) });
+    assert.equal(response.status, 202);
+    const deadline = performance.now() + 4_000;
+    while (performance.now() < deadline) {
+      const current = await currentPlan();
+      if (current.status === "ready") return assert.equal(current.planVersion, planVersion);
+      assert.notEqual(current.status, "failed", current.error);
+      await wait(40);
+    }
+    assert.fail("계획 승인 기록이 준비되지 않았습니다.");
+  }
+  const report = join(taskFolder, "worldmap-pr-review.json");
+  const pass = { ...ref, status: "pass", risk: "low", planMatched: true, head, base: head, baseRef: "main",
+    commonPolicy: createHash("sha256").update(policyText).digest("hex"),
+    verification: { head, author: "작성자", reviewer: "비작성자", evidence: "실행 기록",
+      checks: [{ name: "필수 검사", result: "pass", evidence: "검사 원문" }] } };
+  const publishable = planVersion => atomicSave(report, JSON.stringify({ schemaVersion: 1, planVersion, reviews: [pass] }));
+  const versionA = (await currentPlan()).planVersion;
+  await approve(versionA);
+  await publishable(versionA);
+  assert.equal((await request(review)).status, 200);
+  await writeFile(arm, "");
+  const pending = request(review);
+  try {
+    const deadline = performance.now() + 3_000;
+    while (performance.now() < deadline && await access(paused).then(() => false, () => true)) await wait(25);
+    await access(paused);
+    phase.changes[0].reason = "새 계획에서 확인할 동작을 갱신합니다.";
+    await atomicSave(phaseFile, JSON.stringify(phase));
+    const versionB = (await currentPlan()).planVersion;
+    assert.notEqual(versionB, versionA);
+    await approve(versionB);
+    await writeFile(release, "");
+    const stale = await pending;
+    const body = await stale.json();
+    assert.equal(stale.status, 409, JSON.stringify(body));
+    assert.match(body.error, /최신 작업 계획과 연결된 PR의 판정/);
+    await publishable(versionB);
+    const fresh = await request(review);
+    assert.equal(fresh.status, 200);
+    const result = await fresh.json();
+    assert.equal(result.planVersion, versionB);
+    assert.equal(result.approved, true);
+  } finally {
+    await writeFile(release, "");
+    await pending.catch(() => undefined);
+  }
+});
