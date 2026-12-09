@@ -49,7 +49,7 @@ export interface TaskCatalog {
   list(): TaskList;
   preview(task: string, listRevision: number): TaskPreview;
   preparation(key: string, id: string): Promise<PreparationPlan>;
-  review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; planVersion: string } | undefined>;
+  review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; prepared: PreparationPlan } | undefined>;
   completion(key: string, id: string): Promise<CompletionPlan>;
   chatTarget(key: string, id: string): TaskChatTarget | undefined;
   close(): Promise<void>;
@@ -371,7 +371,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void): Prom
       if (!file || typeof file === "string" || file.planVersion !== prepared.planVersion ||
           !references(entry).some(linked => pullKey(linked) === pullKey(ref))) return;
       const review = file.reviews.find(candidate => pullKey(candidate) === pullKey(ref));
-      return review ? { review, planVersion: prepared.planVersion } : undefined;
+      return review ? { review, prepared } : undefined;
     },
     async completion(key, id) {
       const { entry, prepared } = await preparation(key, id);

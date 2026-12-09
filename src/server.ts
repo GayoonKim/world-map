@@ -758,23 +758,30 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       const id = url.searchParams.get("id");
       const repository = url.searchParams.get("pullRepository");
       const number = Number(url.searchParams.get("pull"));
-      if (!tasks || !key || !id || !validRepository(repository) || !Number.isSafeInteger(number) || number < 1) {
+      const catalog = tasks;
+      if (!catalog || !key || !id || !validRepository(repository) || !Number.isSafeInteger(number) || number < 1) {
         throw new RequestError(400, "작업에 연결된 PR을 지정해 주세요.");
       }
       const ref = { repository: repository.toLowerCase(), number };
-      const context = await tasks.review(key, id, ref).catch(error => { throw new RequestError(409, (error as Error).message); });
-      if (!context) throw new RequestError(409, "최신 작업 계획과 연결된 PR의 판정을 저장해 주세요.");
+      const readContext = () => catalog.review(key, id, ref).catch(error => { throw new RequestError(409, (error as Error).message); });
+      const stale = () => new RequestError(409, "최신 작업 계획과 연결된 PR의 판정을 저장해 주세요.");
+      const context = await readContext();
+      if (!context) throw stale();
+      const { review, prepared } = context;
       const remote = await currentPull(project, ref).catch(error => { throw new RequestError(409, (error as Error).message); });
-      if (!remote.open || remote.draft || !matchesPull(context.review, remote)) {
+      if (!remote.open || remote.draft || !matchesPull(review, remote)) {
         throw new RequestError(409, "검토 가능한 PR의 최신 커밋과 기준 브랜치를 다시 판정해 주세요.");
       }
       if (route === "/api/task-pr-review") {
-        const approved = context.review.status === "pass" &&
-          (await preparation.view(await tasks.preparation(key, id))).status === "ready";
-        json(response, 200, { ...context, approved });
+        const planVersion = prepared.planVersion;
+        const approved = review.status === "pass" && (await preparation.view(prepared)).status === "ready";
+        const latest = await readContext();
+        if (!latest || latest.prepared.planVersion !== planVersion || JSON.stringify(latest.review) !== JSON.stringify(review)) {
+          throw stale();
+        }
+        json(response, 200, { review, planVersion, approved });
         return;
       }
-      const review = context.review;
       const requestedHead = url.searchParams.get("head");
       if (review.status === "pass" || !review.source || review.head !== requestedHead) {
         throw new RequestError(409, "검토한 코드 위치가 바뀌었습니다. 최신 PR 검토를 확인해 주세요.");
