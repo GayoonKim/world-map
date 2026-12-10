@@ -12,6 +12,7 @@ interface SyntaxNode {
   readonly startPosition: Point;
   readonly endPosition: Point;
   readonly hasError: boolean;
+  readonly children: readonly (SyntaxNode | null)[];
   readonly namedChildren: readonly (SyntaxNode | null)[];
   childForFieldName(name: string): SyntaxNode | null;
 }
@@ -65,6 +66,7 @@ type FoundationShadow = { name: string; fileOnly: boolean };
 type SwiftHttpFact = HttpFact & { requiredNames: string[] };
 type SwiftHttpPath = { path: string; requiredNames: string[] };
 const foundationNames = new Set(["URL", "URLRequest", "URLSession", "Foundation"]);
+const scopedImportKinds = new Set(["typealias", "struct", "class", "enum", "protocol", "let", "var", "func"]);
 
 export interface SwiftFileFacts extends Graph {
   path: string;
@@ -274,16 +276,22 @@ function boundNames(pattern: SyntaxNode): string[] {
     node.type === "simple_identifier" ? [node.text] : []);
 }
 
+function unescapeIdentifier(name: string): string {
+  return name.replace(/^`([^`]+)`$/, "$1");
+}
+
 function fileOnlyDeclaration(node: SyntaxNode): boolean {
-  return /\b(?:private|fileprivate)\b/.test(children(node, "modifiers")[0]?.text ?? "");
+  const modifiers = children(node, "modifiers")[0];
+  return Boolean(modifiers && children(modifiers, "visibility_modifier").some(modifier =>
+    modifier.text === "private" || modifier.text === "fileprivate"));
 }
 
 function extensionOverloads(body: SyntaxNode, fileOnly: boolean): FoundationShadow[] {
   const overloads: FoundationShadow[] = [];
   for (const member of children(body)) {
-    const name = member.childForFieldName("name")?.text;
+    const name = unescapeIdentifier(member.childForFieldName("name")?.text ?? "");
     const parameters = children(member, "parameter").map(parameter =>
-      (parameter.childForFieldName("external_name") ?? parameter.childForFieldName("name"))?.text);
+      unescapeIdentifier((parameter.childForFieldName("external_name") ?? parameter.childForFieldName("name"))?.text ?? ""));
     // 타입 별칭이나 모듈을 해석하지 못하므로 같은 호출 형태를 제공하는 확장은 보수적으로 처리한다.
     const [first, second] = parameters;
     let key: string | undefined;
@@ -301,11 +309,20 @@ function extensionOverloads(body: SyntaxNode, fileOnly: boolean): FoundationShad
 
 function declarationShadows(members: SyntaxNode[], fileOnly = false): FoundationShadow[] {
   return members.flatMap(member => {
+    if (member.type === "import_declaration") {
+      if (!member.children.some(node => node && scopedImportKinds.has(node.type))) return [];
+      const identifier = children(member, "identifier")[0];
+      const names = identifier ? children(identifier, "simple_identifier").map(node => unescapeIdentifier(node.text)) : [];
+      const imported = names.at(-1);
+      return names.length > 1 && names[0] !== "Foundation" && imported && foundationNames.has(imported)
+        ? [{ name: imported, fileOnly: true }] : [];
+    }
     const extension = member.childForFieldName("declaration_kind")?.type === "extension";
     const privateMember = fileOnly || fileOnlyDeclaration(member);
     const names = member.type === "property_declaration" ? children(member, "pattern").flatMap(boundNames) :
       extension ? [] : [member.childForFieldName("name")?.text ?? ""];
-    const shadows = names.filter(name => foundationNames.has(name)).map(name => ({ name, fileOnly: privateMember }));
+    const shadows = names.map(unescapeIdentifier).filter(name => foundationNames.has(name))
+      .map(name => ({ name, fileOnly: privateMember }));
     if (member.type === "class_declaration" || member.type === "protocol_declaration") {
       const body = member.childForFieldName("body");
       if (body) {
@@ -388,8 +405,9 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
         if (methodBody.hasError) continue;
         const { shadowed, expressions } = callSiteEvidence(method, methodBody, type, body);
         if (httpEnabled && methodBody.text.includes("URLSession")) {
+          const shadowedFoundationNames = new Set([...shadowed].map(unescapeIdentifier));
           http.push(...swiftHttpFacts(methodBody, declaration).filter(fact =>
-            !fact.requiredNames.some(name => shadowed.has(name))));
+            !fact.requiredNames.some(name => shadowedFoundationNames.has(name))));
         }
         for (const expression of expressions) {
           const call = parseCall(expression, declaration, shadowed);

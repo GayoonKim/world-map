@@ -205,6 +205,8 @@ test("Swift URLSession은 확인한 메서드와 경로를 소속 함수에 연�
     "    return try await URLSession.shared.data(from: endpoint).0", "  }",
     "  func shadowed(_ URLSession: FakeSession) async throws -> Data {",
     '    return try await URLSession.shared.data(from: URL(string: "https://photos.example.invalid/status")!).0', "  }",
+    "  func escapedShadow(_ `URLSession`: FakeSession) async throws -> Data {",
+    '    return try await URLSession.shared.data(from: URL(string: "https://photos.example.invalid/status")!).0', "  }",
     "  func inoutRequest() async throws -> Data {",
     '    var request = URLRequest(url: URL(string: "https://photos.example.invalid/images")!)',
     "    rewrite(&request)", "    return try await URLSession.shared.data(for: request).0", "  }",
@@ -235,14 +237,15 @@ test("Swift URLSession은 확인한 메서드와 경로를 소속 함수에 연�
 test("Swift HTTP 연결은 같은 모듈의 이름 가림을 증분 분석과 캐시 복원에서 반영한다", async () => {
   const main = "PhotoSender.swift";
   const shadow = "MockSession.swift";
-  const sources = new Map([[main, [
+  const sender = [
     "import Foundation", "struct PhotoSender {",
     "  func localOrNetwork() async throws -> Data {",
     '    return try await URLSession.shared.data(from: URL(string: "https://photos.example.invalid/status")!).0',
     "  }", "  func explicitNetwork() async throws -> Data {",
     '    return try await Foundation.URLSession.shared.data(from: Foundation.URL(string: "https://photos.example.invalid/details")!).0',
     "  }", "}",
-  ].join("\n")]]);
+  ].join("\n");
+  const sources = new Map([[main, sender]]);
   const inputs = () => ({
     files: new Map([...sources.keys()].map(name => [name, name])),
     rulePaths: [],
@@ -263,6 +266,8 @@ test("Swift HTTP 연결은 같은 모듈의 이름 가림을 증분 분석과 �
     "typealias URLSession = StubSession",
     "extension PhotoSender { typealias URLSession = StubSession }",
     "class SessionOwner { typealias URLSession = StubSession }",
+    "private(set) var URLSession = StubSession()",
+    "typealias `URLSession` = StubSession",
   ]) {
     sources.set(shadow, fixture + "\n" + declaration);
     const updated = await collectSwiftFacts("", inputs(), { previous: upgraded.snapshot, changedPaths: [shadow] });
@@ -288,6 +293,14 @@ test("Swift HTTP 연결은 같은 모듈의 이름 가림을 증분 분석과 �
   const overloaded = await collectSwiftFacts("", inputs(), { previous: filePrivate.snapshot, changedPaths: [shadow] });
   assert.equal(overloaded.parsedFiles, 1);
   assert.deepEqual(paths(overloaded.snapshot), []);
+
+  const scopedImport = "import struct TestDoubles.URLSession\n";
+  sources.set(shadow, scopedImport);
+  const importElsewhere = await collectSwiftFacts("", inputs(), { previous: initial.snapshot, changedPaths: [shadow] });
+  assert.deepEqual(paths(importElsewhere.snapshot), ["/status", "/details"]);
+  sources.set(main, scopedImport + sender);
+  const importHere = await collectSwiftFacts("", inputs(), { previous: importElsewhere.snapshot, changedPaths: [main] });
+  assert.deepEqual(paths(importHere.snapshot), ["/details"]);
 });
 
 test("제품 실행 명령이 현재 Git 저장소의 첫 그래프와 브라우저 주소를 준비한다", { timeout: 20_000 }, async (t) => {
