@@ -409,6 +409,9 @@ button:disabled { opacity: .65; cursor: default; }
 }
 [data-task-view] .sidebar-tree-item::before { margin: 3px 0 0; }
 .task-row-title { min-width: 0; overflow-wrap: anywhere; }
+#task-list .task-folder > summary { white-space: normal; overflow-wrap: anywhere; }
+#task-list .task-folder > summary .task-row-status { margin-inline-start: 6px; }
+#task-phase-summary { white-space: pre-wrap; }
 .task-row-status { grid-column: 2; }
 [data-task-view] .chat .panel-heading { padding: 13px 13px 12px; }
 [data-task-view] #chat-title { color: #eef1f1; font-size: 15px; font-weight: 650; }

@@ -51,8 +51,12 @@ export async function handleChatRequest(chats: ChatService, taskTarget: TaskCata
         if (input.completion !== undefined && (!target || !validCompletionRequest(input.completion))) {
           throw new RequestError(400, "작업과 완료 요청을 확인해 주세요.");
         }
+        const phaseId = input.phaseId;
+        if (phaseId !== undefined && (!target || typeof phaseId !== "string" || !phaseId.trim())) {
+          throw new RequestError(400, "진행 중 작업의 세부 계획을 다시 선택해 주세요.");
+        }
         const reviewedPlan = typeof input.reviewedPlan === "string" ? input.reviewedPlan : undefined;
-        await chats.send(target, input.text.trim(), input.completion, { taskRoot, reviewedPlan });
+        await chats.send(target, input.text.trim(), input.completion, { taskRoot, reviewedPlan, phaseId });
       } else if (input.action === "answer" && typeof input.request === "string" &&
           typeof input.choice === "number" && Number.isSafeInteger(input.choice)) {
         chats.answer(target, input.request, input.choice);

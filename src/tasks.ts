@@ -5,7 +5,7 @@ import { join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { watch } from "chokidar";
 import { commonPlanName, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
-import type { PhasePlan, PullRequestReference, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
+import type { PhasePlan, PhasePreview, PullRequestReference, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
 import { commonPolicyDigest, currentPull, holdView, parseReviewFile, pullKey, pullReviewFile, reviewView } from "./pr-review.js";
 import type { CurrentPull, ReviewAssessment, ReviewFile, ReviewView } from "./pr-review.js";
 import { isProtected, readSource } from "./sources.js";
@@ -372,12 +372,16 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       if (!entry) return { error: "해당 작업을 찾을 수 없습니다." };
       if (entry.item.error || !entry.plan) return { error: entry.item.error };
       if (error) return { error };
+      const plan = entry.plan;
       try {
-        for (const phase of entry.plan.phases) phaseSequence(entry.plan, entry.phases, phase.id);
+        const phases: PhasePreview[] = plan.phases.map(({ id, title }) => {
+          const phase = phaseSequence(plan, entry.phases, id).at(-1)!;
+          return { id, title, summary: phase.summary, changes: phase.changes.map(({ id, reason }) => ({ id, reason })) };
+        });
+        return { review: plan.review, phases, pullReviews: entry.pullReviews, planVersion: entry.planVersion };
       } catch (error) {
         return { error: (error as Error).message };
       }
-      return { review: entry.plan.review, pullReviews: entry.pullReviews, planVersion: entry.planVersion };
     },
     async preparation(key, id) {
       return (await preparation(key, id)).prepared;

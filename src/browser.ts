@@ -8,7 +8,7 @@ import { showWorldMap } from "./world-map-browser.js";
 
 const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-function showPanels(): void {
+function showPanels(events: EventTarget): void {
   const workspace = get("workspace");
   const task = get("task-map");
   const wide = matchMedia("(min-width: 901px)");
@@ -66,6 +66,13 @@ function showPanels(): void {
       if (!expanded) panel.toggle.focus({ preventScroll: true });
     };
     panel.toggle.addEventListener("click", () => setExpanded(!isExpanded(panel)));
+    if (panel.name === "chat" && panel.enabled) {
+      events.addEventListener("task-selected", () => {
+        if (isExpanded(panel)) return;
+        setExpanded(true);
+        if (!wide.matches) panel.toggle.focus({ preventScroll: true });
+      });
+    }
     const resize = (width: number, max: number) => {
       const chosen = Math.round(Math.min(max, Math.max(minWidth(panel), width)));
       if (wide.matches) panel.width = chosen;
@@ -635,7 +642,7 @@ function connectGraph(events: EventTarget): void {
 }
 
 const events = new EventTarget();
-showPanels();
+showPanels(events);
 showSidebarTabs();
 const updateTaskRepositories = showTaskPreviews(events, showChat(events, graphFetch), graphFetch, openRelatedCode);
 events.addEventListener("task-selected", () => closeNodeSource(false));

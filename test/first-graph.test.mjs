@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, statfs, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -40,6 +40,19 @@ function addRepository(url, path) {
 
 async function showTasks(page) {
   await page.getByRole("tab", { name: "진행 중 작업" }).click();
+}
+
+function taskFolders(page, title) {
+  return page.locator("#task-list .task-folder").filter({ has: page.getByText(title, { exact: true }) });
+}
+
+async function openTask(page, title) {
+  const folder = taskFolders(page, title).first();
+  const label = folder.locator(":scope > summary");
+  await label.waitFor();
+  if (await folder.getAttribute("open") === null) await label.click();
+  await folder.locator(":scope > ul").getByRole("button").first().click();
+  await page.getByRole("tab", { name: "작업 계획", exact: true }).click();
 }
 
 async function approveTaskPlan(page, route, origin, planVersion) {
@@ -550,7 +563,7 @@ test("세 권한 모드는 Codex가 확인한 같은 대화의 다음 요청에 
   await composer.press("Enter");
   await page.getByText("요청에 적용한 권한 :workspace on-request auto_review", { exact: true }).waitFor();
   await showTasks(page);
-  await page.getByRole("button", { name: "권한 검사 작업", exact: true }).click();
+  await openTask(page, "권한 검사 작업");
   await permission.click();
   await workspace.waitFor();
   assert.equal(await workspace.isChecked(), true);
@@ -647,14 +660,13 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
   await send("검색 입력 개선 계획을 작성해 줘.");
   await page.getByText("검색 입력 개선 계획을 작성했습니다.", { exact: true }).waitFor();
   await showTasks(page);
-  const taskButton = page.getByRole("button", { name: "검색 입력 개선", exact: true });
   const review = page.getByRole("tabpanel", { name: "작업 계획", exact: true });
   let holdReview = true;
   await page.route("**/api/task?*", async route => {
     if (holdReview) await route.abort();
     else await route.continue();
   });
-  await taskButton.click();
+  await openTask(page, "검색 입력 개선");
   await page.getByRole("heading", { name: "검색 입력 개선", level: 1 }).waitFor();
   await page.locator("#chat-main-thread").waitFor();
   await send("검토 전 구현 승인 확인");
@@ -830,7 +842,7 @@ test("작업 대화의 구현 요청에서 검토한 계획으로 전용 작업 
   page.setDefaultTimeout(8_000);
   await page.goto(server.url);
   await showTasks(page);
-  await page.getByRole("button", { name: task.title, exact: true }).click();
+  await openTask(page, task.title);
   const input = page.locator("#chat-input");
   const worktree = join(folder, task.workspaces[0].path);
   await page.locator("#chat-main-thread").waitFor();
@@ -885,7 +897,7 @@ test("PR 연결을 갱신해도 이미 준비한 작업 공간을 유지한다",
   page.setDefaultTimeout(8_000);
   await page.goto(server.url);
   await showTasks(page);
-  await page.getByRole("button", { name: task.title, exact: true }).click();
+  await openTask(page, task.title);
   const worktree = join(folder, task.workspaces[0].path);
   const route = `/api/task-preparation?${new URLSearchParams({ task: "photo", id: task.id })}`;
   const { planVersion } = await (await page.request.get(route)).json();
@@ -949,10 +961,10 @@ test("정리한 작업의 요약을 요청한 탭의 전체 지도에서만 표�
       phases: [{ id: "check", title: "크기 검사", file: "worldmap-plan-check.json" }],
     }));
   }
-  const taskButton = (tab, index) => tab.getByRole("button", { name: titles[index], exact: true });
+  const taskFolder = (tab, index) => taskFolders(tab, titles[index]);
   for (const tab of [page, other]) {
     await showTasks(tab);
-    await taskButton(tab, 0).click();
+    await openTask(tab, titles[0]);
     await tab.locator("#chat-main-thread").waitFor();
   }
   const summary = page.locator("#task-completion-summary");
@@ -980,7 +992,7 @@ test("정리한 작업의 요약을 요청한 탭의 전체 지도에서만 표�
 
   const accepted = await send("검증 병합과 정리");
   assert.deepEqual(await (await status(accepted)).json(), { status: "pending" });
-  await taskButton(page, 1).click();
+  await openTask(page, titles[1]);
   await writeFile(join(root, "finish-task"), "");
   await other.locator("#base-map").waitFor();
   assert.equal(await other.locator("#task-completion-summary").isVisible(), false);
@@ -988,8 +1000,8 @@ test("정리한 작업의 요약을 요청한 탭의 전체 지도에서만 표�
   await page.getByRole("button", { name: "전체 코드 지도", exact: true }).click();
   await summary.getByRole("heading", { name: "완료한 작업: " + titles[0] }).waitFor();
   await summary.getByText(change, { exact: true }).waitFor();
-  await taskButton(page, 0).waitFor({ state: "hidden" });
-  await taskButton(page, 1).waitFor();
+  await taskFolder(page, 0).waitFor({ state: "hidden" });
+  await taskFolder(page, 1).waitFor();
   await assert.rejects(stat(folder), { code: "ENOENT" });
   assert.equal((await stat(join(remaining, "worldmap-task.json"))).isFile(), true);
 
@@ -1053,11 +1065,113 @@ test("정리한 작업의 요약을 요청한 탭의 전체 지도에서만 표�
   assert.equal(await source.isVisible(), true);
   await source.getByRole("button", { name: "코드 창 닫기" }).click();
   await showTasks(page);
-  await taskButton(page, 1).click();
+  await openTask(page, titles[1]);
   await rename(join(remaining, "worldmap-task.json"), join(root, "manually-moved.json"));
   await page.locator("#base-map").waitFor();
   assert.equal(await summary.isVisible(), false);
   assert.equal(await summary.locator("h2").textContent(), "");
+});
+
+test("하위 계획을 선택해 작업 대화를 열고 같은 대화에서 단계 문맥을 바꾼다", { timeout: 40_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const tasks = join(root, "tasks");
+  const taskPath = join(tasks, "phase-demo");
+  const { task, phase } = photoPlan();
+  task.workspaces = [];
+  const second = { id: "display", title: "검사 결과 표시", file: "worldmap-plan-display.json", dependsOn: [phase.id] };
+  task.phases.push(second);
+  await mkdir(taskPath, { recursive: true });
+  await writeFile(join(taskPath, "worldmap-task.json"), JSON.stringify(task));
+  await writeFile(join(taskPath, task.phases[0].file), JSON.stringify(phase));
+  const secondPath = join(taskPath, second.file);
+  await writeFile(secondPath, JSON.stringify({
+    id: second.id, summary: "검사 뒤 결과 안내를 표시합니다.", changes: [{ id: "notice", reason: "실패 원인을 알려 줍니다." }],
+  }));
+
+  const { environment, protocol } = await setupCodexFixture(root, after);
+  const server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const compact = await browser.newPage({ baseURL: server.url, viewport: { width: 800, height: 850 } });
+  await compact.goto("/");
+  await compact.getByRole("button", { name: "탐색", exact: true }).click();
+  await showTasks(compact);
+  const compactFolder = taskFolders(compact, task.title);
+  await compactFolder.locator("summary").click();
+  const compactChatToggle = compact.getByRole("button", { name: "대화", exact: true });
+  assert.equal(await compactChatToggle.getAttribute("aria-expanded"), "false");
+  await compactFolder.getByRole("button", { name: task.phases[0].title, exact: true }).click();
+  assert.equal(await compactChatToggle.getAttribute("aria-expanded"), "true");
+  await compact.getByRole("heading", { name: "작업 대화", exact: true }).waitFor();
+  await compactChatToggle.click();
+  await compact.getByRole("tabpanel", { name: "세부 계획", exact: true }).getByText(phase.summary, { exact: true }).waitFor();
+  await compact.close();
+
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1280, height: 850 } });
+  page.setDefaultTimeout(8_000);
+  await page.goto("/");
+  await showTasks(page);
+
+  const chatToggle = page.getByRole("button", { name: "대화", exact: true });
+  await chatToggle.click();
+  const folder = taskFolders(page, task.title);
+  await folder.locator("summary").press("Enter");
+  await page.locator("#base-map").waitFor();
+  assert.equal(await chatToggle.getAttribute("aria-expanded"), "false");
+  const first = folder.getByRole("button", { name: task.phases[0].title, exact: true });
+  const next = folder.getByRole("button", { name: second.title, exact: true });
+  await first.click();
+  await page.getByRole("heading", { name: "작업 대화", exact: true }).waitFor();
+  const phasePanel = page.getByRole("tabpanel", { name: "세부 계획", exact: true });
+  await phasePanel.getByText(phase.summary, { exact: true }).waitFor();
+  await phasePanel.getByText(phase.changes[0].reason, { exact: true }).waitFor();
+  await page.locator("#chat-main-thread").waitFor();
+  const composer = page.getByRole("textbox", { name: "메시지", exact: true });
+  const messages = page.locator("#chat-messages");
+  const firstQuestion = "선택 단계 검증 limit";
+  const secondQuestion = "선택 단계 검증 display";
+  await composer.fill(firstQuestion);
+  await composer.press("Enter");
+  await messages.getByText("검증한 단계 limit", { exact: true }).waitFor();
+
+  await composer.fill(secondQuestion);
+  await next.click();
+  await phasePanel.getByText("검사 뒤 결과 안내를 표시합니다.", { exact: true }).waitFor();
+  assert.equal(await composer.inputValue(), secondQuestion);
+  assert.equal(await messages.getByText(firstQuestion, { exact: true }).count(), 1);
+  await folder.locator("summary").click();
+  assert.ok(await page.getByRole("heading", { name: "작업 대화", exact: true }).isVisible());
+  await folder.locator("summary").click();
+  await composer.press("Enter");
+  await messages.getByText("검증한 단계 display", { exact: true }).waitFor();
+
+  const turns = (await protocol()).filter(({ method, text }) => method === "turn/start" && text.startsWith("선택 단계 검증 "));
+  assert.deepEqual(turns.map(({ text }) => text), [firstQuestion, secondQuestion]);
+  assert.ok(turns[0].threadId);
+  assert.equal(turns[0].threadId, turns[1].threadId);
+  assert.deepEqual((await protocol()).filter(({ method }) => method === "phase-context")
+    .map(({ threadId, phaseId }) => [threadId, phaseId]), [[turns[0].threadId, phase.id], [turns[0].threadId, second.id]]);
+  const preview = await page.request.get("/api/tasks").then(response => response.json());
+  const detail = await page.request.get("/api/task?" + new URLSearchParams({ task: "phase-demo", revision: preview.revision }));
+  assert.equal(detail.status(), 200);
+  assert.deepEqual((await detail.json()).phases.map(({ id, title, summary }) => ({ id, title, summary })), [
+    { id: phase.id, title: task.phases[0].title, summary: phase.summary },
+    { id: second.id, title: second.title, summary: "검사 뒤 결과 안내를 표시합니다." },
+  ]);
+
+  const endpoint = await chatEndpoint(server, page);
+  const route = `${endpoint.base}/api/chat?task=phase-demo&id=${task.id}`;
+  await unlink(secondPath);
+  const rejected = await page.request.post(route, { headers: { Origin: endpoint.origin },
+    data: { action: "send", text: secondQuestion, phaseId: second.id } });
+  assert.equal(rejected.status(), 409);
+  assert.match((await rejected.json()).error, /현재 세부 계획/);
+  assert.equal((await protocol()).filter(({ method, text }) => method === "turn/start" && text === secondQuestion).length, 1);
+
+  task.phases.pop();
+  await atomicSave(join(taskPath, "worldmap-task.json"), JSON.stringify(task));
+  await page.locator("#base-map").waitFor();
 });
 
 test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex 대화를 열고 이력을 다시 읽는다", { timeout: 45_000 }, async (t) => {
@@ -1261,7 +1375,7 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   assert.match(await filePaths.textContent(), /photo\/worldmap-task\.json/u);
   const chat = () => chatRequest(page);
   const firstApproval = (await chat()).approvals[0].id;
-  assert.equal(await page.getByRole("button", { name: "사진 크기 검사" }).count(), 0);
+  assert.equal(await taskFolders(page, "사진 크기 검사").count(), 0);
   await page.getByRole("button", { name: "허용", exact: true }).click();
   await page.getByText("사진 크기 검사 계획을 저장했습니다.", { exact: true }).waitFor();
   await approval.waitFor({ state: "hidden" });
@@ -1281,7 +1395,7 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   }
   await another.goto(independent ? server.url : proxy.url);
   await Promise.all([page, another].map(showTasks));
-  await Promise.all([page, another].map((tab) => tab.getByRole("button", { name: "사진 크기 검사", exact: true }).click()));
+  await Promise.all([page, another].map(tab => openTask(tab, "사진 크기 검사")));
   await page.locator("#chat").getByRole("heading", { name: "작업 대화" }).waitFor();
   await page.getByRole("button", { name: "GPT-6-Luna medium", exact: true }).waitFor();
   await page.getByText("Main [default]", { exact: true }).waitFor();
@@ -1341,7 +1455,7 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   const beforeReload = await taskHistoryReads();
   await another.reload();
   await showTasks(another);
-  await another.getByRole("button", { name: "사진 크기 검사", exact: true }).click();
+  await openTask(another, "사진 크기 검사");
   await another.getByText(taskResponse, { exact: true }).waitFor();
   await another.locator(".chat-detail summary").getByText("사진 크기 검사 계획 확인", { exact: true }).waitFor();
   assert.ok(await taskHistoryReads() > beforeReload, "새로 열린 브라우저에서 같은 작업의 저장 이력을 조회해야 한다");
@@ -1467,7 +1581,7 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   await writeFile(join(root, "history-once"), "");
   await showTasks(reopened);
   const historyNotices = await recordChatNotices(reopened);
-  await reopened.getByRole("button", { name: "사진 크기 검사", exact: true }).click();
+  await openTask(reopened, "사진 크기 검사");
   const restoredResponses = reopened.getByText(taskResponse, { exact: true });
   await restoredResponses.nth(1).waitFor();
   assert.equal(await restoredResponses.count(), 2);
@@ -1508,7 +1622,7 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   await reopened.goto(server.url);
   await showTasks(reopened);
   const failedResumeNotices = await recordChatNotices(reopened);
-  await reopened.getByRole("button", { name: "사진 크기 검사", exact: true }).click();
+  await openTask(reopened, "사진 크기 검사");
   const resumeFailure = "저장된 Codex 대화를 재개할 수 없습니다.";
   await reopened.locator("#chat-scroll").getByText(resumeFailure, { exact: true }).waitFor();
   assert.deepEqual(await failedResumeNotices(), [...retryNotices, resumeFailure]);
@@ -1579,7 +1693,7 @@ struct PhotoUpload {
   const page = await browser.newPage({ baseURL: server.url });
   await page.goto(server.url);
   await showTasks(page);
-  await page.getByRole("button", { name: task.title, exact: true }).first().click();
+  await openTask(page, task.title);
   const route = "/api/task-preparation?" + new URLSearchParams({ task: "photo", id: task.id });
   const previous = await (await page.request.get(route)).json();
   assert.deepEqual(previous.workspaces, [{ repository: basename(app), path: task.workspaces[0].path, baseCommit: base }]);
@@ -2085,14 +2199,17 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   const fileFolderStyle = await rowStyle(page.locator("#directory-list summary").filter({ hasText: "미디어 서버" }));
   const fileRowStyle = await rowStyle(page.locator("#directory-list").getByText("server.ts", { exact: true }));
   await showTasks(page);
-  const taskRows = page.getByRole("button", { name: task.title, exact: true });
-  await taskRows.nth(1).waitFor();
-  assert.deepEqual(await rowStyle(page.locator("#task-list summary").filter({ hasText: "미디어 서버" })), fileFolderStyle);
-  assert.deepEqual(await rowStyle(taskRows.nth(1)), fileRowStyle);
-  assert.deepEqual(await page.locator("#task-list summary").allTextContents(), ["사진 웹", "미디어 서버"]);
-  await taskRows.nth(1).click();
-  assert.deepEqual(await taskRows.evaluateAll(rows => rows.map(row => row.getAttribute("aria-pressed"))), ["true", "true"]);
-  assert.notEqual((await rowStyle(taskRows.nth(1))).backgroundColor, fileRowStyle.backgroundColor);
+  const phaseFolders = taskFolders(page, task.title);
+  await phaseFolders.nth(1).waitFor();
+  assert.deepEqual(await rowStyle(page.locator("#task-list > li > details > summary").filter({ hasText: "미디어 서버" })), fileFolderStyle);
+  assert.deepEqual(await page.locator("#task-list > li > details > summary").allTextContents(), ["사진 웹", "미디어 서버"]);
+  await phaseFolders.first().locator("summary").click();
+  await phaseFolders.nth(1).locator("summary").click();
+  const phaseRows = phaseFolders.getByRole("button", { name: "크기 검사 추가", exact: true });
+  assert.deepEqual(await rowStyle(phaseRows.nth(1)), fileRowStyle);
+  await phaseRows.nth(1).click();
+  assert.deepEqual(await phaseRows.evaluateAll(rows => rows.map(row => row.getAttribute("aria-pressed"))), ["true", "true"]);
+  assert.notEqual((await rowStyle(phaseRows.nth(1))).backgroundColor, fileRowStyle.backgroundColor);
   await page.getByRole("button", { name: "전체 코드 지도" }).click();
   assert.equal(await map.getByRole("heading", { name: "미디어 서버", exact: true }).isVisible(), true);
   await server.stop();
@@ -3085,8 +3202,8 @@ for (const restart of [false, true]) {
     };
     await page.goto(server.url);
     await showTasks(page);
-    const button = id => page.getByRole("button", { name: "원격 마무리 " + id, exact: true });
-    await button("B").click();
+    const folder = id => taskFolders(page, "원격 마무리 " + id);
+    await openTask(page, "원격 마무리 B");
     await page.locator("#chat-main-thread").waitFor();
     await page.locator("#chat-input").fill("B의 계획을 설명해 줘");
     await page.locator("#chat-input").press("Enter");
@@ -3123,7 +3240,7 @@ for (const restart of [false, true]) {
     }))));
     await states(0);
 
-    await button("A").click();
+    await openTask(page, "원격 마무리 A");
     await page.locator("#chat-main-thread").waitFor();
     const sent = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/api/chat") &&
       response.request().method() === "POST" && response.request().postDataJSON()?.text === "커밋하고 푸시해서 PR 열어 줘");
@@ -3139,15 +3256,15 @@ for (const restart of [false, true]) {
     gitAt(worktree("A"), "push", "--quiet", bare, first + ":refs/heads/main");
     await states(1);
     await merged(1);
-    assert.equal(await button("A").isVisible(), true);
-    assert.equal(await button("B").isVisible(), true);
+    assert.equal(await folder("A").isVisible(), true);
+    assert.equal(await folder("B").isVisible(), true);
     assert.equal(await page.locator("#task-completion-summary").isVisible(), false);
     await access(worktree("A"));
 
     async function resume() {
       const selected = page.waitForResponse(response => new URL(response.url()).pathname === "/api/task-completion" &&
         response.request().method() === "POST" && response.request().postDataJSON()?.action === "resume");
-      await button("A").click();
+      await openTask(page, "원격 마무리 A");
       const response = await selected;
       assert.ok((await response.json()).request);
       check = new URL(response.url()).pathname + new URL(response.url()).search;
@@ -3162,12 +3279,12 @@ for (const restart of [false, true]) {
       server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
       await page.goto(server.url);
       await showTasks(page);
-      await button("A").waitFor();
+      await folder("A").waitFor();
       assert.equal(await readFile(join(root, "pull-reads.jsonl"), "utf8"), reads);
       await resume();
       await waitForState(check, state => state.error?.includes("검증용 완료 기록 저장 실패"));
       await access(join(tasks, "A", "worldmap-task.json"));
-      assert.equal(await button("A").isVisible(), true);
+      assert.equal(await folder("A").isVisible(), true);
       await page.close();
       await server.stop();
       await rm(receiptGate);
@@ -3179,11 +3296,11 @@ for (const restart of [false, true]) {
     } else {
       await page.reload();
       await showTasks(page);
-      await button("A").click();
+      await openTask(page, "원격 마무리 A");
       gitAt(worktree("A"), "push", "--quiet", bare, second + ":refs/heads/main");
       await states(2, true);
       await waitForState(check, state => state.error?.includes("리뷰 승인"));
-      assert.equal(await button("A").isVisible(), true);
+      assert.equal(await folder("A").isVisible(), true);
       assert.equal(await page.locator("#task-completion-summary").isVisible(), false);
 
       await page.locator("#chat-main-thread").waitFor();
@@ -3209,7 +3326,7 @@ for (const restart of [false, true]) {
       await page.getByText("A 계획을 검토했습니다.", { exact: true }).waitFor();
       await waitForState(check, state => state.error?.includes("Git에서 제외한 파일"));
       assert.equal(await readFile(join(worktree("A"), ignored), "utf8"), "보존할 A 메모\n");
-      assert.equal(await button("A").isVisible(), true);
+      assert.equal(await folder("A").isVisible(), true);
       await rm(join(worktree("A"), ignored));
     }
     const completeState = await waitForState(check, state => state.status === "completed");
@@ -3219,8 +3336,8 @@ for (const restart of [false, true]) {
     }));
     const summary = page.locator("#task-completion-summary");
     await summary.getByRole("heading", { name: "완료한 작업: 원격 마무리 A" }).waitFor({ timeout: 23_000 });
-    await button("A").waitFor({ state: "hidden" });
-    await button("B").waitFor();
+    await folder("A").waitFor({ state: "hidden" });
+    await folder("B").waitFor();
     await assert.rejects(access(worktree("A")), { code: "ENOENT" });
     assert.equal(await readFile(preserved, "utf8"), "B에만 남은 미커밋 변경\n");
     assert.deepEqual(await readFile(join(tasks, "B", "worldmap-task.json")), bPlan);
@@ -3259,7 +3376,7 @@ for (const restart of [false, true]) {
       assert.equal(await readFile(join(repository, collision), "utf8"), "보존할 지도 폴더 파일\n");
       await rm(join(repository, collision));
       await waitForState(query, state => state.matches.some(({ path }) => path === unrelated));
-      assert.equal(await button("A").count(), 0);
+      assert.equal(await folder("A").count(), 0);
       assert.equal(await readFile(preserved, "utf8"), "B에만 남은 미커밋 변경\n");
     }
   });
@@ -3452,7 +3569,7 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   page.setDefaultTimeout(8000);
   await page.goto("/");
   await showTasks(page);
-  await page.getByRole("button", { name: "사진 크기 검사" }).click();
+  await openTask(page, "사진 크기 검사");
   const taskDetail = page.getByRole("tablist", { name: "작업 상세" });
   const planTab = taskDetail.getByRole("tab", { name: "작업 계획" });
   const testTab = taskDetail.getByRole("tab", { name: "테스트 계획" });
@@ -3528,7 +3645,7 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   await sourceButton.click();
   await page.locator(".node-source-review-line").waitFor();
   assert.equal(await page.locator(".node-source-review-line").textContent(), String(callerLine));
-  await page.getByRole("button", { name: /사진 크기 검사/ }).click();
+  await openTask(page, "사진 크기 검사");
   await prTab.click();
   await save([{ ...waiting, reason: "다음 검토에서 확인할 동작이 바뀌었습니다." }]);
   await panel.getByText("다음 검토에서 확인할 동작이 바뀌었습니다.").waitFor();
