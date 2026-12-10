@@ -870,6 +870,127 @@ test("작업 대화의 구현 요청에서 검토한 계획으로 전용 작업 
   assert.equal(git("status", "--porcelain"), "");
 });
 
+test("대화 위치와 구현 요청 범위를 구분하고 같은 작업 공간에 순서대로 반영한다", { timeout: 45_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t);
+  const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trimEnd();
+  git("add", ".");
+  git("-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "범위 검증 기준");
+  const { environment, protocol } = await setupCodexFixture(root, after);
+  const tasks = join(root, "tasks");
+  const folder = join(tasks, "photo");
+  await mkdir(folder, { recursive: true });
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "photo-repo", path: repository }));
+  const { task, phase } = photoPlan();
+  task.workspaces[0].repositoryId = "photo-repo";
+  task.implementation = [{ workspace: task.workspaces[0].id, baseCommit: git("rev-parse", "HEAD") }];
+  const result = { id: "result", title: "결과 안내", file: "worldmap-plan-result.json", dependsOn: [] };
+  const resultPlan = { id: result.id, summary: "전송 결과를 표시합니다.", changes: [{ id: "notice", reason: "결과를 확인합니다." }] };
+  task.phases.push(result);
+  await writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task));
+  await writeFile(join(folder, task.phases[0].file), JSON.stringify(phase));
+  const resultPath = join(folder, result.file);
+  await writeFile(resultPath, JSON.stringify(resultPlan));
+
+  const server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1280, height: 850 } });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  await showTasks(page);
+  const parent = taskFolders(page, task.title).locator("summary");
+  const first = page.getByRole("button", { name: task.phases[0].title, exact: true });
+  const second = page.getByRole("button", { name: result.title, exact: true });
+  const input = page.locator("#chat-input");
+  const messages = page.locator("#chat-messages");
+  const worktree = join(folder, task.workspaces[0].path);
+  const phaseEndpoint = id => "/api/task-preparation?" + new URLSearchParams(id === undefined ?
+    { task: "photo", id: task.id } : { task: "photo", id: task.id, phase: id });
+  const view = async id => {
+    const response = await page.request.get(phaseEndpoint(id));
+    assert.equal(response.status(), 200);
+    return response.json();
+  };
+  const send = async text => {
+    await page.locator("#chat-main-thread").waitFor();
+    const accepted = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/api/chat") &&
+      response.request().method() === "POST" && response.request().postDataJSON()?.text === text);
+    await input.fill(text);
+    await input.press("Enter");
+    const response = await accepted;
+    assert.ok(response.ok(), await response.text());
+    return response.request().postDataJSON().completion;
+  };
+  const released = async request => {
+    const route = "/api/task-completion?" + new URLSearchParams({ task: "photo", id: task.id, request });
+    const deadline = Date.now() + 5_000;
+    while ((await page.request.get(route)).status() !== 404) {
+      assert.ok(Date.now() < deadline, "대화 요청의 실행권이 해제됩니다.");
+      await wait(25);
+    }
+  };
+  const waitAnswer = async (text, request) => {
+    await messages.getByText(text, { exact: true }).waitFor();
+    await released(request);
+  };
+
+  const initial = await Promise.all([view(), view(phase.id), view(result.id)]);
+  assert.equal(new Set(initial.map(item => item.planVersion)).size, 3);
+  await parent.click();
+  await first.click();
+  const firstRequest = await send("범위 구현 검증 limit");
+  await messages.getByText("첫 단계 실행 중", { exact: true }).waitFor();
+  assert.equal(await readFile(join(worktree, "verified-limit"), "utf8"), phase.summary);
+  await assert.rejects(access(join(worktree, "verified-result")), { code: "ENOENT" });
+  assert.equal((await view(phase.id)).status, "ready");
+  assert.equal((await view()).status, "review");
+
+  await parent.click();
+  const conflicting = await send("범위 구현 검증 전체");
+  await waitAnswer("같은 작업 공간에서 구현 요청을 처리하고 있습니다. 먼저 시작한 실행이 끝난 뒤 다시 요청해 주세요.", conflicting);
+  await assert.rejects(access(join(worktree, "verified-result")), { code: "ENOENT" });
+  await writeFile(join(root, "release-implementation"), "");
+  await released(firstRequest);
+
+  resultPlan.summary = "단계 대화에서 합의한 최신 결과 문구입니다.";
+  await atomicSave(resultPath, JSON.stringify(resultPlan));
+  const latest = await Promise.all([view(), view(phase.id), view(result.id)]);
+  assert.notEqual(latest[0].planVersion, initial[0].planVersion);
+  assert.equal(latest[1].planVersion, initial[1].planVersion);
+  assert.notEqual(latest[2].planVersion, initial[2].planVersion);
+  const wrongScope = await page.request.post(phaseEndpoint(), {
+    headers: { Origin: server.url }, data: { planVersion: latest[1].planVersion },
+  });
+  assert.equal(wrongScope.status(), 409);
+  const noRequest = await page.request.post(phaseEndpoint(phase.id), {
+    headers: { Origin: server.url }, data: { planVersion: latest[1].planVersion },
+  });
+  assert.equal(noRequest.status(), 409);
+  const beforeRefresh = await page.request.get("/api/tasks").then(response => response.json());
+  await page.reload();
+  await showTasks(page);
+  await parent.click();
+  await second.click();
+  await page.getByText(resultPlan.summary, { exact: true }).waitFor();
+  assert.ok(beforeRefresh.tasks.some(item => item.id === task.id));
+  await parent.click();
+  await waitAnswer("result 구현 확인", await send("범위 구현 검증 result"));
+  assert.equal(await readFile(join(worktree, "verified-result"), "utf8"), resultPlan.summary);
+  assert.equal(await readFile(join(worktree, "verified-limit"), "utf8"), phase.summary);
+  assert.equal((await view()).status, "review");
+
+  await parent.click();
+  await second.click();
+  await waitAnswer("전체 구현 확인", await send("범위 구현 검증 전체"));
+  assert.equal((await view()).status, "ready");
+  assert.deepEqual((await protocol()).filter(event => event.method === "implementation-prepared")
+    .map(({ conversationPhase, executedPhase }) => [conversationPhase, executedPhase]),
+    [[phase.id, phase.id], [undefined, result.id], [result.id, null]]);
+  assert.equal(git("worktree", "list", "--porcelain").split("\n").filter(line => line.startsWith("worktree ")).length, 2);
+});
+
 test("PR 연결을 갱신해도 이미 준비한 작업 공간을 유지한다", { timeout: 35_000 }, async t => {
   const { root, project, repository, after } = await makeFixture(t);
   const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trimEnd();

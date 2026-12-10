@@ -698,7 +698,12 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     const key = url.searchParams.get("task");
     const id = url.searchParams.get("id");
     if (!tasks || !key || !id) throw new RequestError(400, "진행 중 작업을 다시 선택해 주세요.");
-    const getPlan = () => tasks!.preparation(key, id);
+    const phaseId = url.searchParams.get("phase") ?? undefined;
+    const requestId = url.searchParams.get("request") ?? undefined;
+    if (requestId !== undefined && !validCompletionRequest(requestId)) {
+      throw new RequestError(400, "구현을 요청한 작업 대화를 확인해 주세요.");
+    }
+    const getPlan = () => tasks!.preparation(key, id, phaseId);
     const plan = await getPlan().catch(error => { throw new RequestError(409, (error as Error).message); });
     if (request.method === "GET") json(response, 200, await preparation.view(plan));
     else {
@@ -706,6 +711,10 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       if (typeof planVersion !== "string" || !/^[a-f0-9]{64}$/.test(planVersion)) {
         throw new RequestError(400, "최신 계획을 확인한 뒤 승인해 주세요.");
       }
+      if (planVersion !== plan.planVersion) {
+        throw new RequestError(409, "검토한 뒤 계획이 바뀌었습니다. 최신 계획을 확인하고 다시 승인해 주세요.");
+      }
+      completion.claimImplementation(plan, phaseId, requestId);
       json(response, 202, await preparation.approve(plan, planVersion, getPlan));
     }
     return;

@@ -16,6 +16,7 @@ interface TaskEntry {
   plan?: TaskPlan;
   phases: Map<string, PhasePlan | string>;
   planVersion?: string;
+  phaseVersions?: ReadonlyMap<string, string>;
   legacyPlanVersion?: string;
   reviewFile?: ReviewFile | string;
   pullReviews?: ReviewView[];
@@ -49,13 +50,14 @@ export interface TaskChatTarget {
   folder: string;
   phaseId?: string;
   planVersion?: string;
+  phaseVersions?: ReadonlyMap<string, string>;
 }
 
 export interface TaskCatalog {
   readonly root: string;
   list(): TaskList;
   preview(task: string, listRevision: number): TaskPreview;
-  preparation(key: string, id: string): Promise<PreparationPlan>;
+  preparation(key: string, id: string, phaseId?: string): Promise<PreparationPlan>;
   refreshPullReviews(): Promise<void>;
   review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; prepared: PreparationPlan } | undefined>;
   completion(key: string, id: string): Promise<CompletionPlan>;
@@ -125,15 +127,23 @@ function references(entry: TaskEntry): PullRequestReference[] {
   return [...new Map(linked.map(ref => [pullKey(ref), { ...ref, repository: ref.repository.toLowerCase() }])).values()];
 }
 
+function planSource(value: unknown): string {
+  return JSON.stringify(value, (_key, value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
+}
+
 async function readTask(root: string, key: string, before?: TaskEntry): Promise<TaskEntry | undefined> {
   const fallback = before?.item ?? { key, title: key, phases: [] };
   const folder = join(root, key);
   const digest = createHash("sha256");
   const legacyDigest = createHash("sha256");
   let plan: TaskPlan;
+  let identity: string;
   try {
     const { dev, ino } = await lstat(folder);
-    const identity = JSON.stringify([folder, dev, ino]);
+    identity = JSON.stringify([folder, dev, ino]);
     digest.update(identity);
     legacyDigest.update(identity);
     plan = parseTaskPlan(await readJson(root, join(folder, commonPlanName), source => {
@@ -146,6 +156,7 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
     return { item: { ...fallback, error: `${commonPlanName}의 ${(error as Error).message}` }, phases: new Map() };
   }
   const phases = new Map<string, PhasePlan | string>();
+  const phaseSources = new Map<string, string>();
   for (const { id, file } of plan.phases) {
     try {
       const value = await readJson(root, join(folder, file), source => {
@@ -154,10 +165,9 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
       phases.set(id, parsePhasePlan(value, id));
       const phase = value as { changes: Record<string, unknown>[] };
       const implementation = { ...phase, changes: phase.changes.map(({ pullRequests, ...change }) => change) };
-      digest.update(JSON.stringify([file, implementation], (_key, value) => {
-        if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-        return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
-      }));
+      const source = planSource([file, implementation]);
+      phaseSources.set(id, source);
+      digest.update(source);
     } catch (error) {
       phases.set(id, (error as NodeJS.ErrnoException).code === "ENOENT"
         ? `${file}을 찾을 수 없습니다. 파일을 복원하거나 공통 계획의 참조를 수정해 주세요.`
@@ -167,13 +177,26 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   const completionVersion = legacyDigest.copy().digest("hex");
   const hasImplementation = Boolean(plan.implementation?.length);
   const planVersion = hasImplementation ? digest.digest("hex") : undefined;
+  const phaseVersions = new Map<string, string>();
+  if (hasImplementation) {
+    const common = planSource([identity, plan.id, plan.workspaces, plan.implementation]);
+    for (const { id } of plan.phases) {
+      try {
+        const scope = phaseOrder(plan, id);
+        if (scope.every(phase => phaseSources.has(phase.id))) {
+          const source = planSource(["phase", id, common, scope.map(phase => [phase, phaseSources.get(phase.id)])]);
+          phaseVersions.set(id, createHash("sha256").update(source).digest("hex"));
+        }
+      } catch {}
+    }
+  }
   let reviewFile: ReviewFile | string | undefined;
   try {
     reviewFile = parseReviewFile(await readJson(root, join(folder, pullReviewFile)));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") reviewFile = (error as Error).message;
   }
-  const entry = { plan, phases, completionVersion, planVersion, reviewFile,
+  const entry = { plan, phases, completionVersion, planVersion, phaseVersions, reviewFile,
     legacyPlanVersion: hasImplementation ? legacyDigest.digest("hex") : undefined, item: {
     key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
@@ -186,15 +209,19 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   return entry;
 }
 
-function taskPreparation(entry: TaskEntry, folder: string, id: string): PreparationPlan {
-  const { plan, planVersion, legacyPlanVersion, item } = entry;
-  if (plan?.id !== id || !planVersion || !plan.implementation?.length) {
+function taskPreparation(entry: TaskEntry, folder: string, id: string, phaseId?: string): PreparationPlan {
+  const { plan, item } = entry;
+  if (plan?.id !== id || !plan.implementation?.length) {
     throw new Error("공통 계획에 수정 대상과 기준 커밋을 지정한 뒤 다시 시도해 주세요.");
   }
-  for (const phase of plan.phases) phaseSequence(plan, entry.phases, phase.id);
-  return { key: item.key, id, folder, planVersion, legacyPlanVersion, targets: plan.implementation.map(target => ({
-    ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
-  })) };
+  const selected = phaseId === undefined ? plan.phases.map(phase => phase.id) : [phaseId];
+  for (const id of selected) phaseSequence(plan, entry.phases, id);
+  const planVersion = phaseId === undefined ? entry.planVersion : entry.phaseVersions?.get(phaseId);
+  if (!planVersion) throw new Error("최신 구현 계획을 확인해 주세요.");
+  return { key: item.key, id, folder, planVersion, legacyPlanVersion: phaseId === undefined ? entry.legacyPlanVersion : undefined,
+    targets: plan.implementation.map(target => ({
+      ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
+    })) };
 }
 
 type PlanApproval = (plan: PreparationPlan) => Promise<boolean>;
@@ -352,7 +379,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     throw error;
   }
 
-  async function preparation(key: string, id: string) {
+  async function preparation(key: string, id: string, phaseId?: string) {
     if (error || entries.get(key)?.plan?.id !== id || entries.get(key)?.item.error) {
       throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
     }
@@ -360,7 +387,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
     const entry = await readTask(root, key);
     if (!entry) throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
-    return { entry, prepared: taskPreparation(entry, folder, id) };
+    return { entry, prepared: taskPreparation(entry, folder, id, phaseId) };
   }
 
   return {
@@ -371,7 +398,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const entry = entries.get(key);
       if (error || entry?.plan?.id !== id || entry.item.error) return;
       if (phaseId !== undefined && !entry.plan.phases.some(phase => phase.id === phaseId)) return;
-      return { key, id, folder: join(root, key), phaseId, planVersion: entry.planVersion };
+      return { key, id, folder: join(root, key), phaseId, planVersion: entry.planVersion, phaseVersions: entry.phaseVersions };
     },
     preview(key, listRevision) {
       if (listRevision !== publishedRevision) return { stale: true };
@@ -390,8 +417,8 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
         return { error: (error as Error).message };
       }
     },
-    async preparation(key, id) {
-      return (await preparation(key, id)).prepared;
+    async preparation(key, id, phaseId) {
+      return (await preparation(key, id, phaseId)).prepared;
     },
     async review(key, id, ref) {
       const { entry, prepared } = await preparation(key, id);

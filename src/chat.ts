@@ -170,15 +170,31 @@ function reviewPlanInstructions(project: string, taskRoot?: string, task?: Targe
   ].join("\n");
 }
 
-function implementationInstructions(project: string, task: Target, planVersion: string | undefined): string {
-  const route = "/api/task-preparation?" + new URLSearchParams({ task: task.key, id: task.id }).toString();
+function implementationInstructions(project: string, task: Target, planVersion: string | undefined, request?: string): string {
+  const routeFor = (phase?: string) => {
+    const params = new URLSearchParams({ task: task.key, id: task.id });
+    if (phase !== undefined) params.set("phase", phase);
+    if (request !== undefined) params.set("request", request);
+    return "/api/task-preparation?" + params;
+  };
+  const route = routeFor(task.phaseId);
+  const defaultVersion = task.phaseId === undefined ? planVersion : task.phaseVersions?.get(task.phaseId);
+  const scopes = planVersion && request ? [
+    { phase: null, route: routeFor(), planVersion },
+    ...[...(task.phaseVersions ?? [])].map(([phase, version]) => ({
+      phase, route: routeFor(phase), planVersion: version,
+    })),
+  ] : [];
   return [
     "이 안내는 같은 작업 대화에서 예전에 구현 승인 버튼을 안내한 내용을 대체합니다.",
     "현재 사용자 메시지와 맥락에서 이 작업의 실제 코드 구현을 맡겼는지 판단합니다. 사용자의 의도가 명확한 구현 요청이 승인입니다. 계획 수정, 검토, 동작 설명만 요청받으면 계획과 설명 범위에서 답하고 작업 준비나 코드 수정을 시작하지 않습니다. 구현 여부가 모호하면 의도부터 확인합니다.",
-    planVersion
-      ? `명확한 구현 요청에 응답할 때만 ${JSON.stringify(join(project, ".worldmap", "browser-port"))}의 포트로 127.0.0.1에 접속해 GET ${route}를 조회합니다. 받은 planVersion과 이번 대화 요청의 계획 버전 ${planVersion}을 대조하세요. 일치하고 상태가 review 또는 failed이면 같은 경로에 Origin을 해당 로컬 서버 주소, Content-Type을 application/json으로 지정해 POST {"planVersion":"${planVersion}"}를 보냅니다. 준비가 시작됐으면 GET으로 상태를 확인합니다.`
+    "사용자가 명시한 구현 범위를 우선합니다. 대상이 문맥으로 명확하면 상위 대화의 기본 범위는 전체 계획, 하위 대화의 기본 범위는 선택한 단계입니다. 전체나 다른 단계를 명시한 요청은 현재 대화의 위치와 관계없이 그 범위로 처리합니다. 범위가 모호하면 코드 수정 전에 확인하세요.",
+    "전체를 요청받으면 공통 계획에 나열된 최신 세부 계획을 모두 읽고 한 번에 구현과 검증을 진행하세요. 한 단계만 요청받으면 그 단계의 계획으로 구현하고, 필요한 선행 조건은 확인한 뒤 추가 구현이 필요하면 사용자와 범위를 맞추세요.",
+    scopes.length ? "이번 요청에서 검토한 범위입니다. phase가 null이면 전체 계획입니다. " + JSON.stringify(scopes) : "",
+    planVersion && request && defaultVersion
+      ? `명확한 구현 요청에 응답할 때만 ${JSON.stringify(join(project, ".worldmap", "browser-port"))}의 포트로 127.0.0.1에 접속하세요. 기본 범위는 GET ${route}를 조회합니다. 받은 planVersion과 이번 대화 요청의 계획 버전 ${defaultVersion}을 대조하세요. 기본 범위와 다른 요청은 위 목록에서 해당 경로와 버전을 사용하세요. 버전이 일치하면 상태가 ready인 경우에도 같은 경로에 Origin을 해당 로컬 서버 주소, Content-Type을 application/json으로 지정해 POST {"planVersion":"${defaultVersion}"}를 보냅니다. 다른 범위라면 그 범위의 검토 버전을 본문에 사용하세요. 응답이 성공한 뒤 GET으로 ready를 확인합니다.`
       : "이번 요청에 구현할 계획 버전이 없습니다. 실제 구현을 요청받았다면 필요한 수정 대상과 기준 커밋을 확인하고, 사용자가 가운데 화면에서 최신 계획을 검토한 뒤 구현을 요청하도록 안내하세요.",
-    "같은 버전에서 ready를 확인하면 준비된 해당 작업의 workspaces 경로에서 구현과 검증을 시작합니다. 버전이 달라졌거나 준비에 실패했거나 서버에 연결할 수 없으면 작업 대화에 확인한 원인과 다시 요청하기 전에 할 일을 설명하고 코드 수정을 보류합니다. 권한 설정과 승인 정책을 따르세요. 구현, 원격 푸시, PR 열기와 병합은 각각 사용자가 요청한 범위에 따릅니다.",
+    "이번 요청의 준비 POST가 성공하고 같은 버전의 ready를 확인하면 해당 작업의 workspaces 경로에서 구현과 검증을 시작합니다. 공유 작업 공간에 이미 반영된 변경을 확인하고 그 위에서 이어서 작업하세요. 작업 공간을 다른 구현 요청이 사용 중이거나 버전이 변경됐거나 준비에 실패하면 이유와 다시 요청할 조건을 알리고 코드 수정을 보류합니다. 권한 설정과 승인 정책을 따르세요. 구현, 원격 푸시, PR 열기와 병합은 각각 사용자가 요청한 범위에 따릅니다.",
   ].join("\n");
 }
 
@@ -360,8 +376,8 @@ export class ChatService {
           if (state.connection !== pipe) continue;
           state.connection = undefined;
           state.instructions = undefined;
+          const wasRunning = state.running;
           state.running = false;
-          state.turn = undefined;
           state.startedAt = undefined;
           state.error = connectionLost;
           state.approvals.clear();
@@ -369,7 +385,7 @@ export class ChatService {
           state.permissionSettings = undefined;
           state.permissionUpdate?.observe?.();
           state.permissionNext = undefined;
-          this.changed(state.target, false, this.finishCompletion(state, false));
+          this.changed(state.target, false, wasRunning ? false : this.finishCompletion(state, false));
         }
         this.changed(undefined, true);
       });
@@ -590,7 +606,7 @@ export class ChatService {
       await state.opening;
       if (mode !== "current" || state.connection) return;
     }
-    if (state.running && fresh) throw new Error("현재 요청이 끝난 뒤 새 대화를 열어 주세요.");
+    if (fresh && (state.running || state.completion)) throw new Error("현재 요청이 끝난 뒤 새 대화를 열어 주세요.");
     if (state.permissionUpdate && fresh) throw new Error("권한 변경을 확인한 뒤 새 대화를 열어 주세요.");
     if (!fresh && state.connection && !state.connection.closed) {
       if (!state.historyError && !state.running) state.error = undefined;
@@ -699,8 +715,15 @@ export class ChatService {
         state.running = true;
         state.turn = latest.id;
         state.startedAt = timestamp(latest.startedAt);
-      } else if (latest.id) {
+      } else if (!state.running || latest.id) {
         state.running = false;
+        if (state.completion && validId(latest.id) && latest.id === state.turn && latest.status === "completed") {
+          const items = asArray(latest.items).map(asObject);
+          state.completion.reported = items.some(item => reportedCompletion(item, completionMarker));
+          state.completion.remote = items.some(item => reportedCompletion(item, remoteMarker));
+          this.finishCompletion(state, true);
+        } else this.finishCompletion(state, false);
+        state.turn = undefined;
       }
     }
     for (const raw of turns) {
@@ -868,9 +891,10 @@ export class ChatService {
       const phase = task?.phase;
       const phaseInstructions = phase
         ? `현재 선택한 세부 계획은 ${JSON.stringify(phase.title)} (${JSON.stringify(phase.id)})입니다. 이번 질문을 해석할 때 작업 폴더의 ${JSON.stringify(phase.file)}을 참고하세요. 이 단계에 관한 변경을 합의하면 같은 세부 계획 파일에 저장하세요.`
-        : "현재 선택한 세부 계획이 없습니다. 공통 계획을 기준으로 답하세요.";
+        : "상위 작업 대화입니다. 공통 계획의 phases에 연결된 세부 계획 파일에서 각 단계 대화가 저장한 합의 내용을 읽고 필요한 범위를 조율하세요.";
       const instructions = [answerInstructions, planInstructions,
-        ...(target ? [phaseInstructions, implementationInstructions(this.project, target, planVersion), completionInstructions] : [])].join("\n\n");
+        ...(target ? [phaseInstructions, implementationInstructions(this.project, target, planVersion, completionRequest),
+          completionInstructions] : [])].join("\n\n");
       if (state.instructions?.threadId !== threadId || state.instructions.text !== instructions) {
         await connection.request("thread/inject_items", {
           threadId,
@@ -928,6 +952,7 @@ export class ChatService {
     this.closed = true;
     this.shutdown.abort();
     this.pipe?.close();
+    for (const state of this.sessions.values()) this.finishCompletion(state, false);
     for (const request of this.completions.keys()) this.forgetCompletion(request);
   }
 }

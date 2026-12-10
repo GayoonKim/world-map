@@ -7,11 +7,12 @@ import { RequestError } from "./local-http.js";
 import { commonPlanName, isPhaseFile, type CompletedTask } from "./plan.js";
 import { mergedPull, type MergedPull, type RemoteBranch } from "./remote-sync.js";
 import { readSource } from "./sources.js";
-import { taskThreadFileName, type CompletionPlan, type TaskCatalog } from "./tasks.js";
+import { taskThreadFileName, type CompletionPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
 import type { CleanupTarget } from "./workspace-preparation.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
-type Ticket = { key: string; id: string; planVersion: string; expires?: number };
+type Ticket = { key: string; id: string; planVersion: string; phaseVersions?: ReadonlyMap<string, string>;
+  expires?: number; implementation?: string };
 type Published = { tip: string; publication: string };
 type Removal = { targets: CleanupTarget[]; files: { name: string; digest: string; phaseId?: string }[];
   groups: { id: string; merges: string[] }[];
@@ -267,11 +268,34 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       if (["cleaning", "files"].includes(active.get(slot(key, id))?.record.state ?? "")) {
         throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
       }
-      tickets.set(request, { key, id, planVersion: target.planVersion, expires: Date.now() + 30 * 60_000 });
+      const existing = tickets.get(request);
+      if (existing) {
+        if (existing.key === key && existing.id === id) return;
+        throw new RequestError(409, "이 대화 요청은 이미 등록됐습니다.");
+      }
+      tickets.set(request, { key, id, planVersion: target.planVersion, phaseVersions: target.phaseVersions,
+        expires: Date.now() + 30 * 60_000 });
+    },
+    claimImplementation(plan: PreparationPlan, phaseId: string | undefined, request?: string) {
+      const { key, id, planVersion } = plan;
+      if ([...tickets].some(([token, ticket]) =>
+        token !== request && ticket.key === key && ticket.id === id && ticket.implementation)) {
+        throw new RequestError(409, "같은 작업 공간에서 구현 요청을 처리하고 있습니다. 먼저 시작한 실행이 끝난 뒤 다시 요청해 주세요.");
+      }
+      if (request === undefined && phaseId === undefined) return;
+      const ticket = request === undefined ? undefined : tickets.get(request);
+      const reviewed = phaseId === undefined ? ticket?.planVersion : ticket?.phaseVersions?.get(phaseId);
+      if (!ticket || ticket.key !== key || ticket.id !== id || ticket.expires !== undefined || reviewed !== planVersion) {
+        throw new RequestError(409, "현재 대화에서 검토한 구현 범위와 최신 계획을 확인해 주세요.");
+      }
+      if (ticket.implementation && ticket.implementation !== planVersion) {
+        throw new RequestError(409, "이 요청의 구현 범위를 바꾸려면 새 메시지로 구현을 요청해 주세요.");
+      }
+      ticket.implementation = planVersion;
     },
     cancel(key: string, id: string, request: string) {
       const ticket = tickets.get(request);
-      if (ticket?.key === key && ticket.id === id) {
+      if (ticket?.key === key && ticket.id === id && ticket.expires !== undefined) {
         tickets.delete(request);
         dependencies.changed(key, id);
       }
