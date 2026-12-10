@@ -16,6 +16,7 @@ interface TaskEntry {
   plan?: TaskPlan;
   phases: Map<string, PhasePlan | string>;
   planVersion?: string;
+  phaseVersions?: ReadonlyMap<string, string>;
   legacyPlanVersion?: string;
   reviewFile?: ReviewFile | string;
   pullReviews?: ReviewView[];
@@ -27,10 +28,13 @@ export interface PreparationPlan {
   folder: string;
   planVersion: string;
   legacyPlanVersion?: string;
-  targets: { id: string; repositoryId: string; path: string; baseCommit: string }[];
+  coveredVersions?: string[];
+  otherLayoutPaths?: string[];
+  targets: { id: string; repositoryId: string; path: string; baseCommit: string; phaseId?: string }[];
 }
 
 export interface CompletionPlan extends PreparationPlan {
+  phaseId?: string;
   completionVersion: string;
   summary: TaskItem["summary"];
   references: { repository: string; number: number }[];
@@ -48,17 +52,19 @@ export interface TaskChatTarget {
   id: string;
   folder: string;
   phaseId?: string;
+  delivery?: TaskPlan["delivery"];
   planVersion?: string;
+  phaseVersions?: ReadonlyMap<string, string>;
 }
 
 export interface TaskCatalog {
   readonly root: string;
   list(): TaskList;
   preview(task: string, listRevision: number): TaskPreview;
-  preparation(key: string, id: string): Promise<PreparationPlan>;
+  preparation(key: string, id: string, phaseId?: string): Promise<PreparationPlan>;
   refreshPullReviews(): Promise<void>;
-  review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; prepared: PreparationPlan } | undefined>;
-  completion(key: string, id: string): Promise<CompletionPlan>;
+  review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; prepared: PreparationPlan; planVersion: string } | undefined>;
+  completion(key: string, id: string, phaseId?: string): Promise<CompletionPlan>;
   chatTarget(key: string, id: string, phaseId?: string): TaskChatTarget | undefined;
   close(): Promise<void>;
 }
@@ -119,10 +125,18 @@ function phaseSequence(plan: TaskPlan, phases: TaskEntry["phases"], chosen: stri
   });
 }
 
-function references(entry: TaskEntry): PullRequestReference[] {
-  const linked = [...entry.phases.values()].flatMap(phase =>
-    typeof phase === "string" ? [] : phase.changes.flatMap(change => change.pullRequests ?? []));
+function references(entry: TaskEntry, phaseId?: string): PullRequestReference[] {
+  const phases = phaseId === undefined ? [...entry.phases.values()] : [entry.phases.get(phaseId)];
+  const linked = phases.flatMap(phase =>
+    !phase || typeof phase === "string" ? [] : phase.changes.flatMap(change => change.pullRequests ?? []));
   return [...new Map(linked.map(ref => [pullKey(ref), { ...ref, repository: ref.repository.toLowerCase() }])).values()];
+}
+
+function planSource(value: unknown): string {
+  return JSON.stringify(value, (_key, value) => {
+    if (!value || typeof value !== "object" || Array.isArray(value)) return value;
+    return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
+  });
 }
 
 async function readTask(root: string, key: string, before?: TaskEntry): Promise<TaskEntry | undefined> {
@@ -131,9 +145,10 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   const digest = createHash("sha256");
   const legacyDigest = createHash("sha256");
   let plan: TaskPlan;
+  let identity: string;
   try {
     const { dev, ino } = await lstat(folder);
-    const identity = JSON.stringify([folder, dev, ino]);
+    identity = JSON.stringify([folder, dev, ino]);
     digest.update(identity);
     legacyDigest.update(identity);
     plan = parseTaskPlan(await readJson(root, join(folder, commonPlanName), source => {
@@ -146,6 +161,7 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
     return { item: { ...fallback, error: `${commonPlanName}의 ${(error as Error).message}` }, phases: new Map() };
   }
   const phases = new Map<string, PhasePlan | string>();
+  const phaseSources = new Map<string, string>();
   for (const { id, file } of plan.phases) {
     try {
       const value = await readJson(root, join(folder, file), source => {
@@ -154,10 +170,9 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
       phases.set(id, parsePhasePlan(value, id));
       const phase = value as { changes: Record<string, unknown>[] };
       const implementation = { ...phase, changes: phase.changes.map(({ pullRequests, ...change }) => change) };
-      digest.update(JSON.stringify([file, implementation], (_key, value) => {
-        if (!value || typeof value !== "object" || Array.isArray(value)) return value;
-        return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
-      }));
+      const source = planSource([file, implementation]);
+      phaseSources.set(id, source);
+      digest.update(source);
     } catch (error) {
       phases.set(id, (error as NodeJS.ErrnoException).code === "ENOENT"
         ? `${file}을 찾을 수 없습니다. 파일을 복원하거나 공통 계획의 참조를 수정해 주세요.`
@@ -167,13 +182,26 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   const completionVersion = legacyDigest.copy().digest("hex");
   const hasImplementation = Boolean(plan.implementation?.length);
   const planVersion = hasImplementation ? digest.digest("hex") : undefined;
+  const phaseVersions = new Map<string, string>();
+  if (hasImplementation) {
+    const common = planSource([identity, plan.id, plan.workspaces, plan.implementation, ...(plan.delivery ? [plan.delivery] : [])]);
+    for (const { id } of plan.phases) {
+      try {
+        const scope = phaseOrder(plan, id);
+        if (scope.every(phase => phaseSources.has(phase.id))) {
+          const source = planSource(["phase", id, common, scope.map(phase => [phase, phaseSources.get(phase.id)])]);
+          phaseVersions.set(id, createHash("sha256").update(source).digest("hex"));
+        }
+      } catch {}
+    }
+  }
   let reviewFile: ReviewFile | string | undefined;
   try {
     reviewFile = parseReviewFile(await readJson(root, join(folder, pullReviewFile)));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") reviewFile = (error as Error).message;
   }
-  const entry = { plan, phases, completionVersion, planVersion, reviewFile,
+  const entry = { plan, phases, completionVersion, planVersion, phaseVersions, reviewFile,
     legacyPlanVersion: hasImplementation ? legacyDigest.digest("hex") : undefined, item: {
     key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
@@ -186,15 +214,48 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   return entry;
 }
 
-function taskPreparation(entry: TaskEntry, folder: string, id: string): PreparationPlan {
-  const { plan, planVersion, legacyPlanVersion, item } = entry;
-  if (plan?.id !== id || !planVersion || !plan.implementation?.length) {
+function taskPreparation(entry: TaskEntry, folder: string, id: string, phaseId?: string): PreparationPlan {
+  const { plan, item } = entry;
+  if (plan?.id !== id || !plan.implementation?.length) {
     throw new Error("공통 계획에 수정 대상과 기준 커밋을 지정한 뒤 다시 시도해 주세요.");
   }
-  for (const phase of plan.phases) phaseSequence(plan, entry.phases, phase.id);
-  return { key: item.key, id, folder, planVersion, legacyPlanVersion, targets: plan.implementation.map(target => ({
+  const selected = phaseId === undefined ? plan.phases.map(phase => phase.id) : [phaseId];
+  const phases = selected.map(id => phaseSequence(plan, entry.phases, id).at(-1)!);
+  const planVersion = phaseId === undefined ? entry.planVersion : entry.phaseVersions?.get(phaseId);
+  if (!planVersion) throw new Error("최신 구현 계획을 확인해 주세요.");
+  const shared = plan.implementation.map(target => ({
     ...plan.workspaces.find(space => space.id === target.workspace)!, baseCommit: target.baseCommit,
-  })) };
+  }));
+  const separate = (id: string) => shared.map(target => ({
+    ...target, phaseId: id, path: "worldmap-phase-" + createHash("sha256").update(id).digest("hex") + "/" + target.path,
+  }));
+  const split = plan.delivery === "separate";
+  const targets = split ? phases.flatMap(({ id, workspaces }) => {
+    const available = separate(id);
+    if (workspaces === undefined && available.length === 1) return available;
+    if (workspaces === undefined) throw new Error(`세부 계획 ${id}에 수정할 작업 공간을 지정해 주세요.`);
+    const scoped = available.filter(target => workspaces.includes(target.id));
+    if (scoped.length !== workspaces.length) {
+      throw new Error(`세부 계획 ${id}의 작업 공간을 공통 계획의 수정 대상과 대조해 주세요.`);
+    }
+    return scoped;
+  }) : shared;
+  const otherLayoutPaths = (split ? shared : plan.phases.flatMap(phase => separate(phase.id))).map(target => target.path);
+  if (split && shared.some(space => targets.some(target =>
+      target.path === space.path || target.path.startsWith(space.path + "/") || space.path.startsWith(target.path + "/")))) {
+    throw new Error("공유 작업 공간과 단계별 작업 공간의 경로를 구분해 주세요.");
+  }
+  const coveredVersions = split && phaseId === undefined
+    ? selected.flatMap(id => entry.phaseVersions?.get(id) ?? []) : undefined;
+  return { key: item.key, id, folder, planVersion, legacyPlanVersion: phaseId === undefined ? entry.legacyPlanVersion : undefined,
+    targets, otherLayoutPaths, coveredVersions };
+}
+
+function reviewPhase(entry: TaskEntry, ref: PullRequestReference): string | undefined {
+  if (entry.plan?.delivery !== "separate") return;
+  const matching = entry.plan.phases.filter(phase => references(entry, phase.id).some(linked => pullKey(linked) === pullKey(ref)));
+  if (matching.length !== 1) throw new Error("단계별 PR은 한 단계에만 연결해 주세요.");
+  return matching[0].id;
 }
 
 type PlanApproval = (plan: PreparationPlan) => Promise<boolean>;
@@ -256,7 +317,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
           if (view) next.push(view);
           else if (remote?.open && !remote.draft && policy === undefined && assessment.status === "pass" && approved) {
             const confirmed = await Promise.resolve().then(() =>
-              approved(taskPreparation(entry, join(root, key), entry.plan!.id))).catch(() => false);
+              approved(taskPreparation(entry, join(root, key), entry.plan!.id, reviewPhase(entry, ref)))).catch(() => false);
             if (!confirmed) {
               next.push({ ...holdView(ref, "현재 계획의 승인 기록을 확인하지 못했습니다."), title: remote.title });
             }
@@ -352,15 +413,20 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     throw error;
   }
 
-  async function preparation(key: string, id: string) {
+  async function currentTask(key: string, id: string) {
     if (error || entries.get(key)?.plan?.id !== id || entries.get(key)?.item.error) {
       throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
     }
     const folder = join(root, key);
     if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
     const entry = await readTask(root, key);
-    if (!entry) throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
-    return { entry, prepared: taskPreparation(entry, folder, id) };
+    if (entry?.plan?.id !== id) throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
+    return { entry, folder };
+  }
+
+  async function preparation(key: string, id: string, phaseId?: string) {
+    const { entry, folder } = await currentTask(key, id);
+    return { entry, prepared: taskPreparation(entry, folder, id, phaseId) };
   }
 
   return {
@@ -371,7 +437,8 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const entry = entries.get(key);
       if (error || entry?.plan?.id !== id || entry.item.error) return;
       if (phaseId !== undefined && !entry.plan.phases.some(phase => phase.id === phaseId)) return;
-      return { key, id, folder: join(root, key), phaseId, planVersion: entry.planVersion };
+      return { key, id, folder: join(root, key), phaseId, delivery: entry.plan.delivery,
+        planVersion: entry.planVersion, phaseVersions: entry.phaseVersions };
     },
     preview(key, listRevision) {
       if (listRevision !== publishedRevision) return { stale: true };
@@ -390,28 +457,36 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
         return { error: (error as Error).message };
       }
     },
-    async preparation(key, id) {
-      return (await preparation(key, id)).prepared;
+    async preparation(key, id, phaseId) {
+      return (await preparation(key, id, phaseId)).prepared;
     },
     async review(key, id, ref) {
-      const { entry, prepared } = await preparation(key, id);
+      const { entry, folder } = await currentTask(key, id);
       const file = entry.reviewFile;
-      if (!file || typeof file === "string" || file.planVersion !== prepared.planVersion ||
+      if (!file || typeof file === "string" || file.planVersion !== entry.planVersion ||
           !references(entry).some(linked => pullKey(linked) === pullKey(ref))) return;
       const review = file.reviews.find(candidate => pullKey(candidate) === pullKey(ref));
-      return review ? { review, prepared } : undefined;
+      if (!review) return;
+      const prepared = taskPreparation(entry, folder, id, reviewPhase(entry, ref));
+      return { review, prepared, planVersion: file.planVersion };
     },
-    async completion(key, id) {
-      const { entry, prepared } = await preparation(key, id);
-      const phases = [...entry.phases.values()].filter((phase): phase is PhasePlan => typeof phase !== "string");
-      const changes = phases.flatMap(phase => phase.changes);
+    async completion(key, id, phaseId) {
+      const { entry, prepared } = await preparation(key, id, phaseId);
+      const split = entry.plan!.delivery === "separate";
+      if (split !== (phaseId !== undefined)) throw new Error("완료할 PR의 제출 단위를 확인해 주세요.");
+      const phases = phaseId === undefined ? [...entry.phases.values()] : [entry.phases.get(phaseId)];
+      const changes = phases.flatMap(phase => !phase || typeof phase === "string" ? [] : phase.changes);
       if (!changes.length || changes.some(change => !change.pullRequests?.length)) {
         throw new Error("완료할 세부 계획의 변경에 필요한 PR을 모두 연결해 주세요.");
       }
-      const references = [...new Map(changes.flatMap(change => change.pullRequests!).map(({ repository, number }) =>
-        [repository.toLowerCase() + "/" + number, { repository: repository.toLowerCase(), number }] as const)).values()];
-      return { ...prepared, completionVersion: entry.completionVersion!, references, summary: entry.item.summary,
-        phases: entry.plan!.phases.map(({ id, file }) => ({ id, file })) };
+      const linked = references(entry, phaseId).map(({ repository, number }) => ({ repository: repository.toLowerCase(), number }));
+      if (split) for (const ref of linked) reviewPhase(entry, ref);
+      const planPhases = entry.plan!.phases.filter(phase => phaseId === undefined || phase.id === phaseId);
+      return { ...prepared, phaseId, completionVersion: split
+        ? createHash("sha256").update(planSource([prepared.planVersion, linked])).digest("hex")
+        : entry.completionVersion!,
+        references: linked, summary: split ? { changes: [planPhases[0].title], locations: [] } : entry.item.summary,
+        phases: planPhases.map(({ id, file }) => ({ id, file })) };
     },
     async close() {
       closed = true;

@@ -21,7 +21,8 @@ export type ModelChoice = { model: string; name: string; efforts: string[]; defa
 type ModelSelection = { model: string; name?: string; effort?: string };
 type RateWindow = { minutes: number; used: number; resetsAt?: number };
 type Answer = { view: Approval; id: RequestId; responses: object[] };
-type Completion = { request: string; folder: string; dev: number; ino: number; reported: boolean; remote: boolean; expires?: NodeJS.Timeout };
+type Completion = { request: string; folder: string; dev: number; ino: number; reported: boolean; remote: boolean;
+  implementation?: { paths: string[]; version: string }; expires?: NodeJS.Timeout };
 export interface ChatView {
   messages: Item[];
   running: boolean;
@@ -164,21 +165,42 @@ function reviewPlanInstructions(project: string, taskRoot?: string, task?: Targe
     "review.tests에는 구현 전에 검토할 테스트를 적습니다. 각 항목에는 name(검증할 동작), steps(초기 상태, 입력과 실행 순서), expected(관찰할 합격 기준), 선택 사항 basis(REVIEW.md 규칙 ID 또는 운영 근거 위치)를 적으세요. 직접 실행한 결과는 테스트 계획과 구분합니다.",
     "작업 설명에서 기술 이름, 코드 식별자와 중요한 수치는 `Combine`, `debounce`, `500ms`처럼 백틱 한 쌍으로 감싸 강조할 수 있습니다.",
     "phases의 각 항목에는 id, title, file, dependsOn을 적습니다. file은 같은 폴더의 worldmap-plan-이름.json입니다. 세부 파일은 일치하는 id, 변경 범위와 충돌 및 진행 조건을 설명하는 summary, 변경을 추적할 changes 목록을 가집니다. changes 항목은 id와 reason을 사용합니다. 간단한 작업은 세부 파일 하나로 작성할 수 있습니다.",
+    "공통 계획의 delivery가 separate이면 각 세부 계획의 workspaces에 해당 단계에서 실제 수정할 작업 공간 ID를 적습니다. ID는 공통 계획의 implementation에 등록된 공간을 사용합니다. 공통 수정 대상이 한 곳이면 workspaces를 생략할 수 있습니다.",
     "연결된 PR 검토를 요청받으면 대상 저장소와 팀의 PR 검토 규칙을 확인하고, 승인된 계획과 실제 diff 및 최신 검토 결과를 대조하세요. 작업 폴더의 worldmap-pr-review.json에 계획 버전, PR 커밋과 기준 브랜치 커밋, 통과 또는 조치가 필요한 이유와 다음 조치를 기록하세요. 입력 계약은 World Map의 PR 검토 안내를 따릅니다. PR 생성, 검증 결과 게시와 병합은 요청받은 범위에서 팀이 사용하는 절차와 도구를 따르세요.",
     '자체 검사를 통과했더라도 선행 PR 때문에 병합을 기다리면, 영향받는 작업의 worldmap-pr-review.json에서 해당 PR을 status: "hold"로 기록하세요. reason에는 어떤 선행 PR을 기다리는지와 그 이유를, nextAction에는 선행 PR 처리 후 다시 확인할 항목을 적으세요.',
     "수치나 결정이 바뀌면 작업 의도, 구현 방식, 아키텍처 영향, 선택 이유와 대안, 예시와 완료 기준 중 영향을 받는 내용을 함께 맞춘 뒤 공통 JSON을 한 번에 교체합니다. 계획을 작성하거나 갱신하는 요청에서는 계획 파일을 편집합니다.",
   ].join("\n");
 }
 
-function implementationInstructions(project: string, task: Target, planVersion: string | undefined): string {
-  const route = "/api/task-preparation?" + new URLSearchParams({ task: task.key, id: task.id }).toString();
+function implementationInstructions(project: string, task: Target, planVersion: string | undefined, request?: string): string {
+  const routeFor = (phase?: string) => {
+    const params = new URLSearchParams({ task: task.key, id: task.id });
+    if (phase !== undefined) params.set("phase", phase);
+    if (request !== undefined) params.set("request", request);
+    return "/api/task-preparation?" + params;
+  };
+  const route = routeFor(task.phaseId);
+  const defaultVersion = task.phaseId === undefined ? planVersion : task.phaseVersions?.get(task.phaseId);
+  const scopes = planVersion && request ? [
+    { phase: null, route: routeFor(), planVersion },
+    ...[...(task.phaseVersions ?? [])].map(([phase, version]) => ({
+      phase, route: routeFor(phase), planVersion: version,
+    })),
+  ] : [];
   return [
     "이 안내는 같은 작업 대화에서 예전에 구현 승인 버튼을 안내한 내용을 대체합니다.",
     "현재 사용자 메시지와 맥락에서 이 작업의 실제 코드 구현을 맡겼는지 판단합니다. 사용자의 의도가 명확한 구현 요청이 승인입니다. 계획 수정, 검토, 동작 설명만 요청받으면 계획과 설명 범위에서 답하고 작업 준비나 코드 수정을 시작하지 않습니다. 구현 여부가 모호하면 의도부터 확인합니다.",
-    planVersion
-      ? `명확한 구현 요청에 응답할 때만 ${JSON.stringify(join(project, ".worldmap", "browser-port"))}의 포트로 127.0.0.1에 접속해 GET ${route}를 조회합니다. 받은 planVersion과 이번 대화 요청의 계획 버전 ${planVersion}을 대조하세요. 일치하고 상태가 review 또는 failed이면 같은 경로에 Origin을 해당 로컬 서버 주소, Content-Type을 application/json으로 지정해 POST {"planVersion":"${planVersion}"}를 보냅니다. 준비가 시작됐으면 GET으로 상태를 확인합니다.`
+    "사용자가 명시한 구현 범위를 우선합니다. 대상이 문맥으로 명확하면 상위 대화의 기본 범위는 전체 계획, 하위 대화의 기본 범위는 선택한 단계입니다. 전체나 다른 단계를 명시한 요청은 현재 대화의 위치와 관계없이 그 범위로 처리합니다. 범위가 모호하면 코드 수정 전에 확인하세요.",
+    "전체를 요청받으면 공통 계획에 나열된 최신 세부 계획을 모두 읽고 한 번에 구현과 검증을 진행하세요. 한 단계만 요청받으면 그 단계의 계획으로 구현하고, 필요한 선행 조건은 확인한 뒤 추가 구현이 필요하면 사용자와 범위를 맞추세요.",
+    "공통 계획의 delivery가 shared이거나 생략되면 같은 저장소의 단계를 한 PR로 제출할 때 쓰는 작업 공간을 공유합니다. 단계마다 별도 PR을 제출해 달라는 의사가 명확하면 공통 계획의 delivery를 separate로 설정하고 최신 계획을 검토하도록 안내하세요. PR 제출 방식이 바뀌면 새 계획 버전으로 다시 구현을 요청받은 뒤 시작합니다.",
+    task.delivery === "separate"
+      ? "현재 계획은 단계별 PR 방식입니다. 준비 결과의 workspaces에서 phaseId로 해당 단계의 경로를 확인하세요. 전체 구현에서는 각 단계의 전용 작업 공간에 해당 변경만 반영합니다. PR을 만들 때도 각 단계의 변경과 전용 브랜치를 함께 확인합니다."
+      : "현재 계획은 공유 작업 공간 방식입니다. 단계가 달라도 같은 저장소에서는 준비된 현재 브랜치와 기존 변경을 이어서 사용합니다.",
+    scopes.length ? "이번 요청에서 검토한 범위입니다. phase가 null이면 전체 계획입니다. " + JSON.stringify(scopes) : "",
+    planVersion && request && defaultVersion
+      ? `명확한 구현 요청에 응답할 때만 ${JSON.stringify(join(project, ".worldmap", "browser-port"))}의 포트로 127.0.0.1에 접속하세요. 기본 범위는 GET ${route}를 조회합니다. 받은 planVersion과 이번 대화 요청의 계획 버전 ${defaultVersion}을 대조하세요. 기본 범위와 다른 요청은 위 목록에서 해당 경로와 버전을 사용하세요. 버전이 일치하면 상태가 ready인 경우에도 같은 경로에 Origin을 해당 로컬 서버 주소, Content-Type을 application/json으로 지정해 POST {"planVersion":"${defaultVersion}"}를 보냅니다. 다른 범위라면 그 범위의 검토 버전을 본문에 사용하세요. 응답이 성공한 뒤 GET으로 ready를 확인합니다.`
       : "이번 요청에 구현할 계획 버전이 없습니다. 실제 구현을 요청받았다면 필요한 수정 대상과 기준 커밋을 확인하고, 사용자가 가운데 화면에서 최신 계획을 검토한 뒤 구현을 요청하도록 안내하세요.",
-    "같은 버전에서 ready를 확인하면 준비된 해당 작업의 workspaces 경로에서 구현과 검증을 시작합니다. 버전이 달라졌거나 준비에 실패했거나 서버에 연결할 수 없으면 작업 대화에 확인한 원인과 다시 요청하기 전에 할 일을 설명하고 코드 수정을 보류합니다. 권한 설정과 승인 정책을 따르세요. 구현, 원격 푸시, PR 열기와 병합은 각각 사용자가 요청한 범위에 따릅니다.",
+    "이번 요청의 준비 POST가 성공하고 같은 버전의 ready를 확인하면 해당 작업의 workspaces 경로에서 구현과 검증을 시작합니다. 공유 작업 공간에 이미 반영된 변경을 확인하고 그 위에서 이어서 작업하세요. 작업 공간을 다른 구현 요청이 사용 중이거나 버전이 변경됐거나 준비에 실패하면 이유와 다시 요청할 조건을 알리고 코드 수정을 보류합니다. 권한 설정과 승인 정책을 따르세요. 구현, 원격 푸시, PR 열기와 병합은 각각 사용자가 요청한 범위에 따릅니다.",
   ].join("\n");
 }
 
@@ -360,8 +382,8 @@ export class ChatService {
           if (state.connection !== pipe) continue;
           state.connection = undefined;
           state.instructions = undefined;
+          const wasRunning = state.running;
           state.running = false;
-          state.turn = undefined;
           state.startedAt = undefined;
           state.error = connectionLost;
           state.approvals.clear();
@@ -369,7 +391,7 @@ export class ChatService {
           state.permissionSettings = undefined;
           state.permissionUpdate?.observe?.();
           state.permissionNext = undefined;
-          this.changed(state.target, false, this.finishCompletion(state, false));
+          this.changed(state.target, false, wasRunning ? false : this.finishCompletion(state, false));
         }
         this.changed(undefined, true);
       });
@@ -499,6 +521,7 @@ export class ChatService {
     const record = state.completion;
     state.completion = undefined;
     if (!record || this.completions.get(record.request) !== record) return false;
+    record.implementation = undefined;
     if (state.target) void this.notifyCompletion(record.request, state.target, { action: "finish", remote: completed && record.remote }).catch(() => {
       if (completed && record.remote) {
         state.error = "PR은 열었지만 자동 마무리를 등록하지 못했습니다. PR 연결과 World Map 실행 상태를 확인해 주세요.";
@@ -549,6 +572,24 @@ export class ChatService {
     this.completions.delete(request);
   }
 
+  implementationBusy(paths: readonly string[], request?: string): boolean {
+    return [...this.completions.values()].some(record =>
+      record.request !== request && record.implementation?.paths.some(path => paths.includes(path)));
+  }
+
+  claimImplementation(request: string, paths: string[], version: string): "busy" | "missing" | "claimed" {
+    const record = this.completions.get(request);
+    if (!record || record.expires || !paths.every(path => path.startsWith(record.folder + "/") || path.startsWith(record.folder + "\\"))) {
+      return "missing";
+    }
+    if (record.implementation && (record.implementation.version !== version ||
+        paths.length !== record.implementation.paths.length ||
+        paths.some(path => !record.implementation!.paths.includes(path)))) return "missing";
+    if (this.implementationBusy(paths, request)) return "busy";
+    record.implementation = { paths, version };
+    return "claimed";
+  }
+
   completionStatus(request: string): "pending" | "completed" | undefined {
     const record = this.completions.get(request);
     return record && (record.expires ? "completed" : "pending");
@@ -590,7 +631,7 @@ export class ChatService {
       await state.opening;
       if (mode !== "current" || state.connection) return;
     }
-    if (state.running && fresh) throw new Error("현재 요청이 끝난 뒤 새 대화를 열어 주세요.");
+    if (fresh && (state.running || state.completion)) throw new Error("현재 요청이 끝난 뒤 새 대화를 열어 주세요.");
     if (state.permissionUpdate && fresh) throw new Error("권한 변경을 확인한 뒤 새 대화를 열어 주세요.");
     if (!fresh && state.connection && !state.connection.closed) {
       if (!state.historyError && !state.running) state.error = undefined;
@@ -699,8 +740,15 @@ export class ChatService {
         state.running = true;
         state.turn = latest.id;
         state.startedAt = timestamp(latest.startedAt);
-      } else if (latest.id) {
+      } else if (!state.running || latest.id) {
         state.running = false;
+        if (state.completion && validId(latest.id) && latest.id === state.turn && latest.status === "completed") {
+          const items = asArray(latest.items).map(asObject);
+          state.completion.reported = items.some(item => reportedCompletion(item, completionMarker));
+          state.completion.remote = items.some(item => reportedCompletion(item, remoteMarker));
+          this.finishCompletion(state, true);
+        } else this.finishCompletion(state, false);
+        state.turn = undefined;
       }
     }
     for (const raw of turns) {
@@ -868,9 +916,10 @@ export class ChatService {
       const phase = task?.phase;
       const phaseInstructions = phase
         ? `현재 선택한 세부 계획은 ${JSON.stringify(phase.title)} (${JSON.stringify(phase.id)})입니다. 이번 질문을 해석할 때 작업 폴더의 ${JSON.stringify(phase.file)}을 참고하세요. 이 단계에 관한 변경을 합의하면 같은 세부 계획 파일에 저장하세요.`
-        : "현재 선택한 세부 계획이 없습니다. 공통 계획을 기준으로 답하세요.";
+        : "상위 작업 대화입니다. 공통 계획의 phases에 연결된 세부 계획 파일에서 각 단계 대화가 저장한 합의 내용을 읽고 필요한 범위를 조율하세요.";
       const instructions = [answerInstructions, planInstructions,
-        ...(target ? [phaseInstructions, implementationInstructions(this.project, target, planVersion), completionInstructions] : [])].join("\n\n");
+        ...(target ? [phaseInstructions, implementationInstructions(this.project, target, planVersion, completionRequest),
+          completionInstructions] : [])].join("\n\n");
       if (state.instructions?.threadId !== threadId || state.instructions.text !== instructions) {
         await connection.request("thread/inject_items", {
           threadId,
@@ -928,6 +977,7 @@ export class ChatService {
     this.closed = true;
     this.shutdown.abort();
     this.pipe?.close();
+    for (const state of this.sessions.values()) this.finishCompletion(state, false);
     for (const request of this.completions.keys()) this.forgetCompletion(request);
   }
 }

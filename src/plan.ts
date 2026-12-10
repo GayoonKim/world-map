@@ -11,6 +11,7 @@ export interface TaskPlan {
   title: string;
   workspaces: Workspace[];
   implementation?: ImplementationTarget[];
+  delivery?: "shared" | "separate";
   phases: PhaseRef[];
   review: TaskReview;
 }
@@ -51,6 +52,7 @@ export interface TaskReviewAlternative {
 export interface PhasePlan {
   id: string;
   summary: string;
+  workspaces?: string[];
   changes: Change[];
 }
 
@@ -88,7 +90,7 @@ export interface TaskPreview {
 export interface WorkspacePreparationView {
   planVersion: string;
   status: "review" | "preparing" | "ready" | "failed";
-  workspaces: { repository: string; path: string; baseCommit: string }[];
+  workspaces: { repository: string; path: string; baseCommit: string; phaseId?: string }[];
   error?: string;
 }
 
@@ -229,8 +231,12 @@ export function parseTaskPlan(value: unknown): TaskPlan {
   if (!phases.length) throw new Error("공통 계획에 세부 계획을 하나 이상 지정해 주세요.");
   unique(new Map(), phases);
   if (new Set(phases.map(({ file }) => file)).size !== phases.length) throw new Error("세부 계획 파일이 중복됩니다.");
+  const delivery = data.delivery;
+  if (delivery !== undefined && delivery !== "shared" && delivery !== "separate") {
+    throw new Error("PR 제출 단위를 shared 또는 separate로 지정해 주세요.");
+  }
   return { id: text(data.id, "작업 ID"), title: text(data.title, "작업 이름"),
-    workspaces, implementation, phases, review: parseReview(data.review) };
+    workspaces, implementation, delivery, phases, review: parseReview(data.review) };
 }
 
 export function parsePhasePlan(value: unknown, id: string): PhasePlan {
@@ -249,7 +255,11 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
     return { id: text(item.id, `${at}.id`), reason: text(item.reason, `${at}.reason`),
       ...(pullRequests === undefined ? {} : { pullRequests }) };
   });
-  return { id, summary: text(data.summary, "세부 계획 설명"), changes };
+  const workspaces = data.workspaces === undefined ? undefined : list(data.workspaces, "세부 계획의 작업 공간", text);
+  if (workspaces && (!workspaces.length || new Set(workspaces).size !== workspaces.length)) {
+    throw new Error("세부 계획의 작업 공간을 하나 이상 지정하고 중복을 제거해 주세요.");
+  }
+  return { id, summary: text(data.summary, "세부 계획 설명"), workspaces, changes };
 }
 
 export function phaseOrder(task: TaskPlan, id: string): PhaseRef[] {

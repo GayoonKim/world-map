@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { watch } from "chokidar";
 import { ChatService, validCompletionRequest } from "./chat.js";
 import { handleChatRequest } from "./chat-http.js";
-import { connectChatServer, independentCodexSupported } from "./codex-transport.js";
+import { connectChatServer, implementationStatus, independentCodexSupported } from "./codex-transport.js";
 import { json, readJsonInput, RequestError } from "./local-http.js";
 import { readCodeSearch, readGraph } from "./database.js";
 import type { AnalysisRequest, AnalysisResult, GroupView, HttpConnection, HttpFact, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
@@ -19,7 +19,7 @@ import { searchTerms } from "./search.js";
 import { isAnalyzedSource, isProtected } from "./sources.js";
 import { currentPull, matchesPull } from "./pr-review.js";
 import { openTaskCatalog } from "./tasks.js";
-import type { TaskCatalog } from "./tasks.js";
+import type { PreparationPlan, TaskCatalog } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
 import { remoteCompletion } from "./remote-completion.js";
 import { cleanBranch, git, githubRepository, includesCommit, syncRemote, validBranch, validRepository, type RemoteBranch } from "./remote-sync.js";
@@ -239,7 +239,18 @@ const preparation = workspacePreparation(config, id => repositories.get(id)?.sta
   emitEvent("task-preparation", { task });
   void tasks?.refreshPullReviews();
 });
+async function implementationActivity(plan: PreparationPlan, request?: string) {
+  const paths = plan.targets.map(target => join(plan.folder, target.path));
+  try {
+    if (independentChat) return await implementationStatus(project, paths, request, plan.planVersion);
+    if (request !== undefined) return chats?.claimImplementation(request, paths, plan.planVersion) ?? "missing";
+    return chats?.implementationBusy(paths) ? "busy" : "idle";
+  } catch (error) {
+    throw new RequestError(409, (error as Error).message);
+  }
+}
 const completion = remoteCompletion(config, () => tasks, {
+  busy: async plan => await implementationActivity(plan) === "busy",
   remote: id => repositories.get(id)?.remote,
   sync: refreshForCompletion,
   current: async (id, published) => {
@@ -698,7 +709,12 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     const key = url.searchParams.get("task");
     const id = url.searchParams.get("id");
     if (!tasks || !key || !id) throw new RequestError(400, "진행 중 작업을 다시 선택해 주세요.");
-    const getPlan = () => tasks!.preparation(key, id);
+    const phaseId = url.searchParams.get("phase") ?? undefined;
+    const requestId = url.searchParams.get("request") ?? undefined;
+    if (requestId !== undefined && !validCompletionRequest(requestId)) {
+      throw new RequestError(400, "구현을 요청한 작업 대화를 확인해 주세요.");
+    }
+    const getPlan = () => tasks!.preparation(key, id, phaseId);
     const plan = await getPlan().catch(error => { throw new RequestError(409, (error as Error).message); });
     if (request.method === "GET") json(response, 200, await preparation.view(plan));
     else {
@@ -706,6 +722,16 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       if (typeof planVersion !== "string" || !/^[a-f0-9]{64}$/.test(planVersion)) {
         throw new RequestError(400, "최신 계획을 확인한 뒤 승인해 주세요.");
       }
+      if (planVersion !== plan.planVersion) {
+        throw new RequestError(409, "검토한 뒤 계획이 바뀌었습니다. 최신 계획을 확인하고 다시 승인해 주세요.");
+      }
+      completion.checkImplementation(plan, phaseId, requestId);
+      const activity = await implementationActivity(plan, requestId);
+      if (activity === "busy") {
+        throw new RequestError(409, "같은 작업 공간에서 구현 요청을 처리하고 있습니다. 먼저 시작한 실행이 끝난 뒤 다시 요청해 주세요.");
+      }
+      if (activity === "missing") throw new RequestError(409, "진행 중인 대화 요청과 구현 범위를 확인해 주세요.");
+      completion.checkImplementation(plan, phaseId, requestId);
       json(response, 202, await preparation.approve(plan, planVersion, getPlan));
     }
     return;
@@ -778,10 +804,11 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
         throw new RequestError(409, "검토 가능한 PR의 최신 커밋과 기준 브랜치를 다시 판정해 주세요.");
       }
       if (route === "/api/task-pr-review") {
-        const planVersion = prepared.planVersion;
+        const { planVersion } = context;
         const approved = review.status === "pass" && (await preparation.view(prepared)).status === "ready";
         const latest = await readContext();
-        if (!latest || latest.prepared.planVersion !== planVersion || JSON.stringify(latest.review) !== JSON.stringify(review)) {
+        if (!latest || latest.planVersion !== planVersion || latest.prepared.planVersion !== prepared.planVersion ||
+            JSON.stringify(latest.review) !== JSON.stringify(review)) {
           throw stale();
         }
         json(response, 200, { review, planVersion, approved });

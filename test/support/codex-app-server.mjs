@@ -222,6 +222,9 @@ async function handle(line, client) {
       thread.canTrackRemote = text.includes("[[worldmap-remote-finish-ready]]");
       const preparation = /GET (\/api\/task-preparation\?\S+)를 조회합니다[^\n]*계획 버전 ([a-f0-9]{64})을 대조/.exec(text);
       thread.preparation = preparation && { route: preparation[1], planVersion: preparation[2] };
+      const scopeInstructions = text.split("\n").find(line => line.startsWith("이번 요청에서 검토한 범위입니다."));
+      thread.scopes = scopeInstructions ? JSON.parse(scopeInstructions.slice(scopeInstructions.indexOf("["))) : [];
+      if (taskPlan && !phaseContext) assert.match(text, /phases에 연결된 세부 계획 파일에서 각 단계 대화가 저장한 합의/);
       if (thread.cwd !== project) {
         assert.match(text, /changes 항목에 pullRequests 배열/);
         assert.match(text, / phases에 나열된 모든 세부 계획/);
@@ -366,9 +369,12 @@ async function handle(line, client) {
         await complete(thread, turn, "가운데에서 최신 계획을 검토해 주세요.");
         return;
       }
-      if (text === "이 변경을 이제 코드에 반영해 줘.") {
-        assert.ok(thread.preparation);
-        const { route, planVersion } = thread.preparation;
+      if (text === "이 변경을 이제 코드에 반영해 줘." || text === "전체 범위 준비 검증" || text.startsWith("범위 구현 검증 ")) {
+        const requested = text.startsWith("범위 구현 검증 ") ? text.slice("범위 구현 검증 ".length) : undefined;
+        const phase = requested === "전체" ? null : requested;
+        const scope = requested === undefined ? thread.preparation : thread.scopes.find(scope => scope.phase === phase);
+        assert.ok(scope);
+        const { route, planVersion } = scope;
         const port = (await readFile(join(project, ".worldmap", "browser-port"), "utf8")).trim();
         const origin = `http://127.0.0.1:${port}`;
         const url = origin + route;
@@ -379,24 +385,57 @@ async function handle(line, client) {
         };
         let current = await view();
         assert.equal(current.planVersion, planVersion);
-        if (current.status !== "ready") {
-          const response = await fetch(url, { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
-            body: JSON.stringify({ planVersion }) });
-          assert.equal(response.status, 202);
-          const deadline = Date.now() + 5_000;
+        const response = await fetch(url, { method: "POST", headers: { Origin: origin, "Content-Type": "application/json" },
+          body: JSON.stringify({ planVersion }) });
+        if (response.status === 409 && requested !== undefined) {
+          const { error } = await response.json();
+          await complete(thread, turn, error);
+          return;
+        }
+        assert.equal(response.status, 202);
+        const deadline = Date.now() + 5_000;
+        current = await view();
+        while (current.status === "preparing" && Date.now() < deadline) {
+          await wait(40);
           current = await view();
-          while (current.status === "preparing" && Date.now() < deadline) {
-            await wait(40);
-            current = await view();
-          }
         }
         if (current.status === "failed") {
           await complete(thread, turn, current.error);
           return;
         }
         assert.equal(current.status, "ready");
-        await record({ method: "implementation-prepared", threadId: thread.id, planVersion });
+        await record({ method: "implementation-prepared", threadId: thread.id, planVersion,
+          executedPhase: phase, conversationPhase: thread.phaseId });
+        if (requested !== undefined) {
+          const task = JSON.parse(await readFile(join(thread.cwd, "worldmap-task.json"), "utf8"));
+          const selected = phase === null ? task.phases : task.phases.filter(entry => entry.id === phase);
+          const workspace = join(thread.cwd, current.workspaces[0].path);
+          for (const entry of selected) {
+            const plan = JSON.parse(await readFile(join(thread.cwd, entry.file), "utf8"));
+            await writeFile(join(workspace, "verified-" + entry.id), plan.summary);
+          }
+          if (phase === "limit" && !await control("release-implementation")) {
+            const message = { id: turn.id + "-working", type: "agentMessage", phase: "commentary", text: "첫 단계 실행 중" };
+            turn.items.push(message);
+            notify("item/completed", { ...turnParams, item: message });
+            const release = async () => {
+              const deadline = Date.now() + 8_000;
+              while (!await control("release-implementation") && Date.now() < deadline) await wait(25);
+              assert.ok(await control("release-implementation"));
+              await complete(thread, turn, "첫 단계 구현 확인");
+            };
+            void release().catch(error => { process.stderr.write(String(error)); process.exit(1); });
+            return;
+          }
+          await complete(thread, turn, requested + " 구현 확인");
+          return;
+        }
         await complete(thread, turn, "이 작업의 전용 공간을 준비했습니다.");
+        return;
+      }
+      if (text === "단계별 PR 마무리 검증") {
+        assert.ok(thread.canTrackRemote && dirname(thread.cwd) === join(root, "tasks"));
+        await complete(thread, turn, "단계별 PR의 병합 확인을 요청했습니다.\n\n[[worldmap-remote-finish-ready]]");
         return;
       }
       if (text === "커밋하고 푸시해서 PR 열어 줘") {
