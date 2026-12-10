@@ -205,7 +205,7 @@ export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): R
     if (entry?.repository.id !== owner.repository) return [];
     return entry.graph?.http?.filter(fact =>
       fact.kind === kind && fact.file === location.path && fact.line === location.line &&
-      (!fact.anchor || fact.anchor.node === owner.node.id)) ?? [];
+      (owner.node.kind === "file" || fact.anchor?.node === owner.node.id)) ?? [];
   }
 
   function verifyRequest(part: Extract<FlowSegment, { kind: "request" }>, from: FlowNode, to: FlowNode):
@@ -251,7 +251,13 @@ export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): R
         boundaries.push({ ...boundary, reason: "call-unresolved" });
         continue;
       }
-      const route = localRoute(indexes.get(from.repository)!, from.node.id, to.node.id);
+      const indexed = indexes.get(from.repository)!;
+      if (from.node.id === to.node.id) {
+        if (indexed.outgoing.get(from.node.id)?.has(to.node.id)) connect(from, to, "call", part.label);
+        else boundaries.push({ ...boundary, reason: "call-unresolved" });
+        continue;
+      }
+      const route = localRoute(indexed, from.node.id, to.node.id);
       appendCalls(from, route, part.label);
       if (route.reason) boundaries.push({ ...boundary, reason: route.reason });
     } else if (part.kind === "request") {

@@ -41,6 +41,19 @@ test("부분 그래프는 정상 및 실패 분기와 명시한 재시도 순환
   assert.deepEqual(retryOnly.nodes.map(({ node }) => node.id), ["fail", "retry", "send"]);
 });
 
+test("직접 재귀 호출이 확인될 때만 같은 함수로 돌아오는 재시도를 연결한다", () => {
+  const send = code("send", 1);
+  const from = at("app", send);
+  const result = { start: from, segments: [{ kind: "call", from, to: from, label: "재전송" }] };
+  const recursive = run([repository("app", [send], [call(send.id, send.id)])], result);
+  assert.deepEqual(pairs(recursive), [["send", "send", "call"]]);
+  assert.deepEqual(recursive.connections[0].labels, ["재전송"]);
+  assert.deepEqual(recursive.boundaries, []);
+  const missing = run([repository("app", [send])], result);
+  assert.deepEqual(pairs(missing), []);
+  assert.equal(missing.boundaries[0].reason, "call-unresolved");
+});
+
 test("공유 함수에 이르는 경로가 여러 개면 공통 호출만 유지하고 확인된 중간점으로 좁힌다", () => {
   const [start, choice, direct, helper, end] = ["start", "choice", "direct", "helper", "end"].map((id, i) => code(id, i + 1));
   const app = repository("app", [start, choice, direct, helper, end], [
@@ -82,8 +95,9 @@ function transport() {
   ];
   const http = { method: "POST", path: "/images" };
   const app = repository("app", [start, request, response], [call("start", "network"), call("network", "response")],
-    [{ kind: "request", ...http, file: request.path, line: 10 }]);
-  const backend = repository("backend", [handler], [], [{ kind: "route", ...http, file: handler.path, line: 6 }]);
+    [{ kind: "request", ...http, file: request.path, line: 10, anchor: { node: request.id, operation: "fetch" } }]);
+  const backend = repository("backend", [handler], [],
+    [{ kind: "route", ...http, file: handler.path, line: 6, anchor: { node: handler.id, operation: "app.post" } }]);
   return { app, backend, handler, segments: [
     { kind: "call", from: at("app", start), to: at("app", request) },
     { kind: "request", from: at("app", request), to: at("backend", handler),
@@ -125,6 +139,17 @@ test("같은 라우트의 서버 충돌과 미등록 서버에서는 확인된 �
   assert.equal(invalid.boundaries[0].reason, "http-unresolved");
 });
 
+test("HTTP 근거의 소속 함수가 확인되지 않으면 같은 파일의 함수에 연결하지 않는다", () => {
+  for (const missing of ["request", "route"]) {
+    const { app, backend, start, segments } = transport();
+    const entry = missing === "request" ? app : backend;
+    delete entry.graph.http[0].anchor;
+    const result = run([app, backend], { start, segments });
+    assert.deepEqual(pairs(result), [["start", "network", "call"]]);
+    assert.equal(result.boundaries[0].reason, "http-unresolved");
+  }
+});
+
 test("공개본이 바뀌면 현재 코드 위치와 호출 관계를 함께 확인한다", () => {
   const first = code("first", 1);
   const second = code("second", 4);
@@ -152,8 +177,6 @@ test("호출 탐색 한도를 넘으면 이미 확인한 구간까지만 유지�
 
 test("실제 HTTP 호출 줄과 라우트 줄을 현재 그래프의 호출 함수 및 등록 핸들러에 대응한다", () => {
   const { app, backend, start, segments } = transport();
-  app.graph.http[0].anchor = { node: "network", operation: "fetch" };
-  backend.graph.http[0].anchor = { node: "network", operation: "app.post" };
   const request = { ...segments[1].request, symbol: "fetch" };
   const route = { ...segments[1].route, symbol: "app.post" };
   const result = run([app, backend], { start, segments: [
