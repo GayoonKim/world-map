@@ -283,7 +283,11 @@ export function showChat(
 
   function route(history = false): string {
     const params = new URLSearchParams();
-    if (selected && selected.id) { params.set("task", selected.key); params.set("id", selected.id); }
+    if (selected && selected.id) {
+      params.set("task", selected.key);
+      params.set("id", selected.id);
+      if (selectedPhase !== undefined) params.set("phase", selectedPhase);
+    }
     if (history) params.set("history", "1");
     return `${base}/api/chat?${params}`;
   }
@@ -451,8 +455,8 @@ export function showChat(
   }
 
   async function post(body: object, accepted?: (result: Result) => void, rejected?: (message: string) => void,
-    prepare?: () => Promise<void>): Promise<void> {
-    if (!connected || posting || (selected && (!selected.id || selected.error))) return;
+    prepare?: () => Promise<void>): Promise<boolean> {
+    if (!connected || posting || (selected && (!selected.id || selected.error))) return false;
     const version = epoch;
     const path = route();
     posting = true;
@@ -464,18 +468,20 @@ export function showChat(
       const result = await response.json();
       if (version !== epoch) {
         if (response.ok && !rejected) accepted?.(result);
-        return;
+        return response.ok;
       }
       if (!response.ok) {
         if (Array.isArray(result.messages)) state = result;
         throw new Error(result.error ?? "Codex 요청을 다시 확인해 주세요.");
       }
       accepted?.(result);
+      return true;
     } catch (error) {
       if (version === epoch) {
         if (rejected) rejected((error as Error).message);
         else fault = (error as Error).message;
       }
+      return false;
     } finally {
       if (version === epoch) {
         posting = false;
@@ -581,22 +587,22 @@ export function showChat(
       const { id, key, title, summary } = selected;
       completions.set(completion, { task: { key, title, summary }, id, sending: true });
     }
-    void post({ action: "send", text, completion, reviewedPlan, phaseId: selectedPhase }, () => {
-      if (origin === scope && input.value === text) input.value = "";
-      else if (drafts.get(origin) === text) drafts.delete(origin);
-    }, message => {
-      fault = message;
-      if (completion && target) {
-        remoteRequests.delete(completion);
-        saveRemoteRequests();
-        void remoteAction(target, completion, "cancel").catch(() => {});
-      }
-    }, completion && target ? async () => {
+    void post({ action: "send", text, completion, reviewedPlan }, undefined, undefined, completion && target ? async () => {
       const response = await remoteAction(target, completion, "prepare");
       if (!response.ok) throw new Error((await response.json()).error ?? "현재 작업의 마무리 상태를 확인해 주세요.");
       remoteRequests.set(completion, target);
       saveRemoteRequests();
-    } : undefined).then(() => {
+    } : undefined).then(sent => {
+      if (sent) {
+        if (origin === scope && input.value === text) {
+          input.value = "";
+          draw();
+        } else if (origin !== scope && drafts.get(origin) === text) drafts.delete(origin);
+      } else if (completion && target) {
+        remoteRequests.delete(completion);
+        saveRemoteRequests();
+        void remoteAction(target, completion, "cancel").catch(() => {});
+      }
       if (!completion) return;
       const entry = completions.get(completion);
       if (entry) entry.sending = false;
@@ -754,9 +760,12 @@ export function showChat(
     });
     events.addEventListener("chat", (event) => {
       const data = JSON.parse((event as MessageEvent<string>).data);
-      if (data.all || data.taskId === (selected?.id ?? null)) void refresh();
+      if (data.all || (data.taskId === (selected?.id ?? null) &&
+          data.taskKey === (selected?.key ?? null) && data.phaseId === (selectedPhase ?? null))) void refresh();
       if (data.completion) {
-        for (const [request, entry] of completions) if (entry.id === data.taskId) void checkCompletion(request);
+        for (const [request, entry] of completions) {
+          if (entry.id === data.taskId && entry.task.key === data.taskKey) void checkCompletion(request);
+        }
       }
     });
     events.addEventListener("error", () => {
@@ -796,11 +805,12 @@ export function showChat(
   return (task, planVersion, phaseId) => {
     reviewedPlan = planVersion;
     selectedPhase = phaseId;
-    const next = task ? JSON.stringify([task.key, task.id, Boolean(task.error)]) : "";
+    const next = task ? JSON.stringify([task.key, task.id, phaseId ?? null, Boolean(task.error)]) : "";
     selected = task;
     showRemoteFailure();
     title.textContent = task ? "작업 대화" : "프로젝트 대화";
-    title.title = task?.title ?? title.textContent;
+    const phaseTitle = task?.phases.find(({ id }) => id === phaseId)?.title;
+    title.title = task && phaseTitle ? `${task.title} / ${phaseTitle}` : task?.title ?? title.textContent;
     input.placeholder = task ? "메시지" : "";
     if (scope === next) return;
     drafts.set(scope, input.value);

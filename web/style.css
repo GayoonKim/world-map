@@ -399,6 +399,7 @@ button:disabled { opacity: .65; cursor: default; }
 [data-task-view] #show-base-map:hover { color: var(--accent); }
 [data-task-view] #tasks-panel { padding-block-end: 14px; }
 [data-task-view] #task-list summary { list-style: none; color: #eef1f1; font-weight: 650; }
+[data-task-view] #task-list summary[aria-current="true"] { color: var(--accent); }
 [data-task-view] #task-list summary::-webkit-details-marker { display: none; }
 [data-task-view] #task-list details:not([open]) summary::before { color: var(--muted); }
 [data-task-view] #task-list ul { margin-inline-start: 7px; padding-inline-start: 7px; }

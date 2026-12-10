@@ -50,9 +50,7 @@ async function openTask(page, title) {
   const folder = taskFolders(page, title).first();
   const label = folder.locator(":scope > summary");
   await label.waitFor();
-  if (await folder.getAttribute("open") === null) await label.click();
-  await folder.locator(":scope > ul").getByRole("button").first().click();
-  await page.getByRole("tab", { name: "작업 계획", exact: true }).click();
+  await label.click();
 }
 
 async function approveTaskPlan(page, route, origin, planVersion) {
@@ -342,7 +340,7 @@ test("긴 대화에서 이전 내용을 읽는 위치와 펼친 상세를 보존
   await composer.fill("");
   assert.equal((await metrics()).height, initial.height);
   const update = () => page.evaluate(() => window.fixtureEvents.dispatchEvent(
-    new MessageEvent("chat", { data: JSON.stringify({ taskId: null }) }),
+    new MessageEvent("chat", { data: JSON.stringify({ taskId: null, taskKey: null, phaseId: null }) }),
   ));
   activity.text += "\n후속 세부 내용";
   messages.push({ id: "later", role: "agent", text: "새 답변 하나" });
@@ -1072,13 +1070,14 @@ test("정리한 작업의 요약을 요청한 탭의 전체 지도에서만 표�
   assert.equal(await summary.locator("h2").textContent(), "");
 });
 
-test("하위 계획을 선택해 작업 대화를 열고 같은 대화에서 단계 문맥을 바꾼다", { timeout: 40_000 }, async t => {
+test("상위와 각 하위 계획의 본문, Codex 대화 및 초안을 선택한 범위에 맞게 복원한다", { timeout: 45_000 }, async t => {
   const { root, project, after } = await makeWorkspace(t);
   const tasks = join(root, "tasks");
   const taskPath = join(tasks, "phase-demo");
   const { task, phase } = photoPlan();
   task.workspaces = [];
-  const second = { id: "display", title: "검사 결과 표시", file: "worldmap-plan-display.json", dependsOn: [phase.id] };
+  task.review.change = "사진 용량과 결과 안내를 개선합니다.";
+  const second = { id: "display", title: "검사 결과 표시", file: "worldmap-plan-display.json", dependsOn: [] };
   task.phases.push(second);
   await mkdir(taskPath, { recursive: true });
   await writeFile(join(taskPath, "worldmap-task.json"), JSON.stringify(task));
@@ -1088,90 +1087,145 @@ test("하위 계획을 선택해 작업 대화를 열고 같은 대화에서 단
     id: second.id, summary: "검사 뒤 결과 안내를 표시합니다.", changes: [{ id: "notice", reason: "실패 원인을 알려 줍니다." }],
   }));
 
+
   const { environment, protocol } = await setupCodexFixture(root, after);
-  const server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+  const flags = ["--codex-chat", "--tasks-dir", tasks];
+  let server = await startServer(project, environment, flags);
   after.push(() => server.stop());
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   after.unshift(() => browser.close());
-  const compact = await browser.newPage({ baseURL: server.url, viewport: { width: 800, height: 850 } });
-  await compact.goto("/");
-  await compact.getByRole("button", { name: "탐색", exact: true }).click();
+  const compact = await browser.newPage({ viewport: { width: 800, height: 850 } });
+  await compact.goto(server.url);
+  const navigationToggle = compact.getByRole("button", { name: "탐색", exact: true });
+  const compactChatToggle = compact.getByRole("button", { name: "대화", exact: true });
+  const compactPlan = compact.getByRole("tabpanel", { name: "작업 계획", exact: true });
+  await navigationToggle.click();
   await showTasks(compact);
   const compactFolder = taskFolders(compact, task.title);
   await compactFolder.locator("summary").click();
-  const compactChatToggle = compact.getByRole("button", { name: "대화", exact: true });
-  assert.equal(await compactChatToggle.getAttribute("aria-expanded"), "false");
+  assert.equal(await compactChatToggle.getAttribute("aria-expanded"), "true");
+  await compactChatToggle.click();
+  await compactPlan.getByText(task.review.change, { exact: true }).waitFor();
+  await navigationToggle.click();
   await compactFolder.getByRole("button", { name: task.phases[0].title, exact: true }).click();
   assert.equal(await compactChatToggle.getAttribute("aria-expanded"), "true");
-  await compact.getByRole("heading", { name: "작업 대화", exact: true }).waitFor();
   await compactChatToggle.click();
-  await compact.getByRole("tabpanel", { name: "세부 계획", exact: true }).getByText(phase.summary, { exact: true }).waitFor();
+  await compactPlan.getByText(phase.summary, { exact: true }).waitFor();
   await compact.close();
 
-  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1280, height: 850 } });
+  const page = await browser.newPage({ viewport: { width: 1280, height: 850 } });
   page.setDefaultTimeout(8_000);
-  await page.goto("/");
+  await page.goto(server.url);
   await showTasks(page);
-
-  const chatToggle = page.getByRole("button", { name: "대화", exact: true });
-  await chatToggle.click();
   const folder = taskFolders(page, task.title);
-  await folder.locator("summary").press("Enter");
-  await page.locator("#base-map").waitFor();
-  assert.equal(await chatToggle.getAttribute("aria-expanded"), "false");
+  const parent = folder.locator("summary");
   const first = folder.getByRole("button", { name: task.phases[0].title, exact: true });
   const next = folder.getByRole("button", { name: second.title, exact: true });
-  await first.click();
-  await page.getByRole("heading", { name: "작업 대화", exact: true }).waitFor();
-  const phasePanel = page.getByRole("tabpanel", { name: "세부 계획", exact: true });
-  await phasePanel.getByText(phase.summary, { exact: true }).waitFor();
-  await phasePanel.getByText(phase.changes[0].reason, { exact: true }).waitFor();
-  await page.locator("#chat-main-thread").waitFor();
+  const plan = page.getByRole("tabpanel", { name: "작업 계획", exact: true });
   const composer = page.getByRole("textbox", { name: "메시지", exact: true });
   const messages = page.locator("#chat-messages");
-  const firstQuestion = "선택 단계 검증 limit";
-  const secondQuestion = "선택 단계 검증 display";
-  await composer.fill(firstQuestion);
-  await composer.press("Enter");
-  await messages.getByText("검증한 단계 limit", { exact: true }).waitFor();
+  const rooms = [
+    { question: "상위 대화 검증", response: "상위 계획 문맥", draft: "상위 미전송 초안" },
+    { question: "선택 단계 검증 limit", response: "검증한 단계 limit", draft: "첫 단계 미전송 초안" },
+    { question: "선택 단계 검증 display", response: "검증한 단계 display", draft: "둘째 단계 미전송 초안" },
+  ];
+  const hasOnly = async room => {
+    await messages.getByText(room.response, { exact: true }).waitFor();
+    for (const other of rooms) {
+      assert.equal(await messages.getByText(other.question, { exact: true }).count(), Number(other === room));
+    }
+  };
+  const send = async room => {
+    await page.locator("#chat-main-thread").waitFor();
+    assert.equal(await composer.inputValue(), "");
+    await composer.fill(room.question);
+    await composer.press("Enter");
+    await hasOnly(room);
+    await composer.fill(room.draft);
+  };
 
-  await composer.fill(secondQuestion);
+  await parent.press("Enter");
+  assert.equal(await parent.getAttribute("aria-current"), "true");
+  assert.equal(await page.getByRole("tab", { name: "세부 계획", exact: true }).count(), 0);
+  await plan.getByText(task.review.change, { exact: true }).waitFor();
+  await send(rooms[0]);
+
+  await first.click();
+  await plan.getByText(phase.summary, { exact: true }).waitFor();
+  await plan.getByText(phase.changes[0].reason, { exact: true }).waitFor();
+  assert.equal(await plan.getByText(task.review.change, { exact: true }).isVisible(), false);
+  await page.locator("#chat-main-thread").waitFor();
+  assert.equal(await composer.inputValue(), "");
+  await composer.fill(rooms[1].question);
+  await composer.press("Enter");
+  await page.locator("#chat-working").waitFor();
+  await parent.click();
+  await hasOnly(rooms[0]);
+  await writeFile(join(root, "release-phase-reply"), "");
+  const deadline = Date.now() + 5_000;
+  while (!(await protocol()).some(event => event.method === "phase-reply" && event.phaseId === phase.id)) {
+    assert.ok(Date.now() < deadline, "첫 단계의 지연 응답이 완료됩니다.");
+    await wait(30);
+  }
+  await hasOnly(rooms[0]);
+  assert.equal(await messages.getByText(rooms[1].response, { exact: true }).count(), 0);
+  await parent.click();
+  await first.click();
+  await hasOnly(rooms[1]);
+  assert.equal(await composer.inputValue(), "");
+  await composer.fill(rooms[1].draft);
+
   await next.click();
-  await phasePanel.getByText("검사 뒤 결과 안내를 표시합니다.", { exact: true }).waitFor();
-  assert.equal(await composer.inputValue(), secondQuestion);
-  assert.equal(await messages.getByText(firstQuestion, { exact: true }).count(), 1);
-  await folder.locator("summary").click();
-  assert.ok(await page.getByRole("heading", { name: "작업 대화", exact: true }).isVisible());
-  await folder.locator("summary").click();
-  await composer.press("Enter");
-  await messages.getByText("검증한 단계 display", { exact: true }).waitFor();
+  await plan.getByText("검사 뒤 결과 안내를 표시합니다.", { exact: true }).waitFor();
+  await send(rooms[2]);
+  await parent.click();
+  assert.equal(await folder.getAttribute("open"), null);
+  await hasOnly(rooms[0]);
+  assert.equal(await composer.inputValue(), rooms[0].draft);
+  await parent.click();
+  await hasOnly(rooms[0]);
+  await first.click();
+  await hasOnly(rooms[1]);
+  assert.equal(await composer.inputValue(), rooms[1].draft);
+  await next.click();
+  await hasOnly(rooms[2]);
+  assert.equal(await composer.inputValue(), rooms[2].draft);
 
-  const turns = (await protocol()).filter(({ method, text }) => method === "turn/start" && text.startsWith("선택 단계 검증 "));
-  assert.deepEqual(turns.map(({ text }) => text), [firstQuestion, secondQuestion]);
-  assert.ok(turns[0].threadId);
-  assert.equal(turns[0].threadId, turns[1].threadId);
-  assert.deepEqual((await protocol()).filter(({ method }) => method === "phase-context")
-    .map(({ threadId, phaseId }) => [threadId, phaseId]), [[turns[0].threadId, phase.id], [turns[0].threadId, second.id]]);
-  const preview = await page.request.get("/api/tasks").then(response => response.json());
-  const detail = await page.request.get("/api/task?" + new URLSearchParams({ task: "phase-demo", revision: preview.revision }));
-  assert.equal(detail.status(), 200);
-  assert.deepEqual((await detail.json()).phases.map(({ id, title, summary }) => ({ id, title, summary })), [
-    { id: phase.id, title: task.phases[0].title, summary: phase.summary },
-    { id: second.id, title: second.title, summary: "검사 뒤 결과 안내를 표시합니다." },
-  ]);
+  const records = await protocol();
+  const turns = records.filter(({ method, text }) => method === "turn/start" && rooms.some(room => room.question === text));
+  assert.deepEqual(turns.map(({ text }) => text), rooms.map(({ question }) => question));
+  const ids = turns.map(({ threadId }) => threadId);
+  assert.equal(new Set(ids).size, rooms.length);
+  assert.deepEqual(records.filter(({ method }) => method === "phase-context")
+    .map(({ threadId, phaseId }) => [threadId, phaseId]), [[ids[1], phase.id], [ids[2], second.id]]);
+
+  await server.stop();
+  server = await startServer(project, environment, flags);
+  await page.goto(server.url);
+  await showTasks(page);
+  await parent.click();
+  await hasOnly(rooms[0]);
+  await first.click();
+  await hasOnly(rooms[1]);
+  await next.click();
+  await hasOnly(rooms[2]);
 
   const endpoint = await chatEndpoint(server, page);
-  const route = `${endpoint.base}/api/chat?task=phase-demo&id=${task.id}`;
+  const route = endpoint.base + "/api/chat?" + new URLSearchParams({ task: "phase-demo", id: task.id });
+  const options = { headers: { Origin: endpoint.origin }, data: { action: "send", text: rooms[2].question } };
+  assert.equal((await page.request.get(route + "&phase=unknown", { headers: options.headers })).status(), 404);
+  const crossScope = await page.request.post(route, { ...options, data: { ...options.data, phaseId: second.id } });
+  assert.equal(crossScope.status(), 400);
   await unlink(secondPath);
-  const rejected = await page.request.post(route, { headers: { Origin: endpoint.origin },
-    data: { action: "send", text: secondQuestion, phaseId: second.id } });
+  const rejected = await page.request.post(route + "&phase=" + second.id, options);
   assert.equal(rejected.status(), 409);
   assert.match((await rejected.json()).error, /현재 세부 계획/);
-  assert.equal((await protocol()).filter(({ method, text }) => method === "turn/start" && text === secondQuestion).length, 1);
+  assert.equal((await protocol()).filter(({ method, text }) => method === "turn/start" && text === rooms[2].question).length, 1);
 
   task.phases.pop();
   await atomicSave(join(taskPath, "worldmap-task.json"), JSON.stringify(task));
-  await page.locator("#base-map").waitFor();
+  await plan.getByText(task.review.change, { exact: true }).waitFor();
+  await hasOnly(rooms[0]);
 });
 
 test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex 대화를 열고 이력을 다시 읽는다", { timeout: 45_000 }, async (t) => {
@@ -2205,6 +2259,7 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   assert.deepEqual(await page.locator("#task-list > li > details > summary").allTextContents(), ["사진 웹", "미디어 서버"]);
   await phaseFolders.first().locator("summary").click();
   await phaseFolders.nth(1).locator("summary").click();
+  await page.getByRole("button", { name: "전체 코드 지도" }).click();
   const phaseRows = phaseFolders.getByRole("button", { name: "크기 검사 추가", exact: true });
   assert.deepEqual(await rowStyle(phaseRows.nth(1)), fileRowStyle);
   await phaseRows.nth(1).click();
@@ -3241,6 +3296,7 @@ for (const restart of [false, true]) {
     await states(0);
 
     await openTask(page, "원격 마무리 A");
+    await folder("A").getByRole("button", { name: "크기 검사 추가", exact: true }).click();
     await page.locator("#chat-main-thread").waitFor();
     const sent = page.waitForResponse(response => new URL(response.url()).pathname.endsWith("/api/chat") &&
       response.request().method() === "POST" && response.request().postDataJSON()?.text === "커밋하고 푸시해서 PR 열어 줘");
@@ -3338,7 +3394,7 @@ for (const restart of [false, true]) {
     await summary.getByRole("heading", { name: "완료한 작업: 원격 마무리 A" }).waitFor({ timeout: 23_000 });
     await folder("A").waitFor({ state: "hidden" });
     await folder("B").waitFor();
-    await assert.rejects(access(worktree("A")), { code: "ENOENT" });
+    await assert.rejects(access(join(tasks, "A")), { code: "ENOENT" });
     assert.equal(await readFile(preserved, "utf8"), "B에만 남은 미커밋 변경\n");
     assert.deepEqual(await readFile(join(tasks, "B", "worldmap-task.json")), bPlan);
     assert.deepEqual(await readFile(bThreadPath), bThread);

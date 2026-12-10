@@ -2,6 +2,7 @@ import { randomBytes } from "node:crypto";
 import { once } from "node:events";
 import { lstat, unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
+import { dirname } from "node:path";
 import { ChatService } from "./chat.js";
 import { handleChatRequest } from "./chat-http.js";
 import { controlSocket, openHostedTransport } from "./codex-transport.js";
@@ -16,13 +17,16 @@ interface Channel {
 export async function startChatServer(project: string, root: string) {
   const channels = new Map<string, Channel>();
   const catalogs = new Map<string, Promise<TaskCatalog>>();
-  const listeners = new Set<ServerResponse>();
+  const listeners = new Map<ServerResponse, Channel>();
   let pending = 0;
   let lastRequest = Date.now();
   let origin: string;
   const chats = new ChatService(project, (target, all, completion) => {
-    const message = `event: chat\ndata: ${JSON.stringify({ taskId: target?.id ?? null, all, completion })}\n\n`;
-    for (const listener of listeners) listener.write(message);
+    const data = { taskId: target?.id ?? null, taskKey: target?.key ?? null, phaseId: target?.phaseId ?? null, all, completion };
+    const message = `event: chat\ndata: ${JSON.stringify(data)}\n\n`;
+    for (const [listener, channel] of listeners) {
+      if (all || !target || channel.taskRoot === dirname(target.folder)) listener.write(message);
+    }
   }, signal => openHostedTransport(root, signal));
 
   function catalogFor(folder: string): Promise<TaskCatalog> {
@@ -68,7 +72,7 @@ export async function startChatServer(project: string, root: string) {
     }
     if (match[2] === "/api/events" && request.method === "GET") {
       response.writeHead(200, { "Content-Type": "text/event-stream" });
-      listeners.add(response);
+      listeners.set(response, channel);
       response.write(": connected\n\n");
       const heartbeat = setInterval(() => response.write(": heartbeat\n\n"), 15_000);
       response.once("close", () => { clearInterval(heartbeat); listeners.delete(response); });
@@ -99,7 +103,7 @@ export async function startChatServer(project: string, root: string) {
   });
 
   const close = async () => {
-    for (const listener of listeners) listener.end();
+    for (const listener of listeners.keys()) listener.end();
     chats.close();
     await Promise.all([control, http].map(server => new Promise<void>(resolve => {
       server.close(() => resolve());

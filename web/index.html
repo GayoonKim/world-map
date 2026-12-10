@@ -92,15 +92,14 @@
       <section id="task-map" aria-labelledby="task-title" hidden>
         <h1 id="task-title"></h1>
         <div class="task-tabs" role="tablist" aria-label="작업 상세">
-          <button id="task-phase-tab" type="button" role="tab" aria-selected="false" aria-controls="task-phase-panel" tabindex="-1">세부 계획</button>
           <button id="task-plan-tab" type="button" role="tab" aria-selected="true" aria-controls="task-planned-panel">작업 계획</button>
           <button id="task-tests-tab" type="button" role="tab" aria-selected="false" aria-controls="task-tests-panel" tabindex="-1">테스트 계획</button>
           <button id="task-pr-tab" type="button" role="tab" aria-selected="false" aria-controls="task-pr-panel" tabindex="-1" hidden>PR 검토</button>
         </div>
         <p id="task-preview-error" class="message task-error" role="status"></p>
         <span id="task-preview-spinner" class="task-spinner" aria-hidden="true" hidden></span>
-        <section id="task-phase-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-phase-tab" tabindex="0" hidden>
-          <article class="task-plan-copy">
+        <section id="task-planned-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-plan-tab" tabindex="0">
+          <article id="task-phase" class="task-plan-copy" hidden>
             <section class="task-plan-lead" aria-labelledby="task-phase-title">
               <h2 id="task-phase-title"></h2>
               <p id="task-phase-summary"></p>
@@ -110,8 +109,6 @@
               <ul id="task-phase-change-list"></ul>
             </section>
           </article>
-        </section>
-        <section id="task-planned-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-plan-tab" tabindex="0">
           <article id="task-review" class="task-plan-copy" hidden>
             <section class="task-plan-lead" aria-labelledby="task-review-change-heading">
               <h2 id="task-review-change-heading">변경 내용</h2>

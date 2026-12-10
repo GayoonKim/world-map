@@ -128,10 +128,9 @@ export function showTaskPreviews(
   let listRequest = 0;
   let previewRequest = 0;
   const cache = new Map<string, { revision: number; preview: TaskPreview }>();
-  const phaseTab = get<HTMLButtonElement>("task-phase-tab");
   const planTab = get<HTMLButtonElement>("task-plan-tab");
   const prTab = get<HTMLButtonElement>("task-pr-tab");
-  const tabs = [phaseTab, planTab, get<HTMLButtonElement>("task-tests-tab"), prTab];
+  const tabs = [planTab, get<HTMLButtonElement>("task-tests-tab"), prTab];
   let activeTab = planTab;
   let renderedPullReviews = "";
 
@@ -244,6 +243,7 @@ export function showTaskPreviews(
     if (!task) return;
     const preview = cache.get(taskViewKey(task))?.preview;
     const phase = preview?.phases?.find(({ id }) => id === selectedPhase);
+    get("task-phase").hidden = selectedPhase === undefined;
     get("task-phase-title").textContent = task.phases.find(({ id }) => id === selectedPhase)?.title ?? "";
     renderReviewText(get("task-phase-summary"), phase?.summary ?? "");
     get("task-phase-changes").hidden = !phase?.changes.length;
@@ -255,7 +255,7 @@ export function showTaskPreviews(
     showTests(preview?.review);
     showPullReviews(task, preview?.pullReviews ?? []);
     const review = preview?.review;
-    get("task-review").hidden = !review;
+    get("task-review").hidden = selectedPhase !== undefined || !review;
     if (!review) return;
     renderReviewText(get("task-review-change"), review.change);
     renderReviewText(get("task-review-technology"), review.approach.technology, true);
@@ -447,6 +447,13 @@ export function showTaskPreviews(
         taskHeading.dataset.navigationKey = JSON.stringify([repository, taskKey]);
         taskFolder.open = expanded.get(taskHeading.dataset.navigationKey) ?? false;
         taskHeading.title = task.title;
+        const sameTask = selected !== undefined && taskViewKey(selected) === taskKey;
+        if (sameTask && selectedPhase === undefined) taskHeading.setAttribute("aria-current", "true");
+        taskHeading.addEventListener("click", event => {
+          event.preventDefault();
+          taskFolder.open = !taskFolder.open;
+          selectConversation(task);
+        });
         const name = document.createElement("span");
         name.textContent = task.title;
         taskHeading.append(name);
@@ -467,12 +474,9 @@ export function showTaskPreviews(
         const phases = document.createElement("ul");
         for (const phase of task.phases) {
           const phaseItem = document.createElement("li");
-          const active = selected !== undefined && taskViewKey(selected) === taskKey && selectedPhase === phase.id;
-          const row = button(phase.title, JSON.stringify([repository, taskKey, phase.id]), active, () => {
-            const changedTask = !selected || taskViewKey(selected) !== taskKey;
-            open(task, phase.id, true);
-            if (changedTask) events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
-          });
+          const active = sameTask && selectedPhase === phase.id;
+          const row = button(phase.title, JSON.stringify([repository, taskKey, phase.id]), active,
+            () => selectConversation(task, phase.id));
           row.className = "sidebar-tree-item";
           row.title = phase.title;
           const label = document.createElement("span");
@@ -504,13 +508,20 @@ export function showTaskPreviews(
     showCompletion();
   }
 
-  function open(task: TaskItem, phaseId: string, phaseSelected = false): void {
+  function selectConversation(task: TaskItem, phaseId?: string): void {
+    const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
+    showTab(planTab);
+    open(task, phaseId);
+    if (changedTask) events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
+    events.dispatchEvent(new Event("task-conversation-selected"));
+  }
+
+  function open(task: TaskItem, phaseId?: string): void {
     selected = task;
     selectedPhase = phaseId;
     const key = taskViewKey(task);
     const cached = cache.get(key);
     const current = !task.error && cached?.revision === catalog.revision;
-    if (phaseSelected) showTab(phaseTab);
     selectChat(task, current ? cached.preview.planVersion : undefined, phaseId);
     const number = ++previewRequest;
     completionWindow.cancelDrag();
@@ -563,8 +574,10 @@ export function showTaskPreviews(
         const key = taskViewKey(selected);
         const phaseId = selectedPhase;
         const task = data.tasks.find(task => taskViewKey(task) === key);
-        if (task && phaseId && (task.error || task.phases.some(({ id }) => id === phaseId))) open(task, phaseId);
-        else close();
+        if (task) {
+          const keptPhase = task.error || task.phases.some(({ id }) => id === phaseId) ? phaseId : undefined;
+          open(task, keptPhase);
+        } else close();
       } else {
         listView();
         showCompletion();

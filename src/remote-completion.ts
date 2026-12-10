@@ -4,16 +4,16 @@ import { lstat, mkdir, open, realpath, rename, rm, rmdir, unlink, writeFile } fr
 import { basename, dirname, join } from "node:path";
 import { validCompletionRequest } from "./chat.js";
 import { RequestError } from "./local-http.js";
-import { commonPlanName, type CompletedTask } from "./plan.js";
+import { commonPlanName, isPhaseFile, type CompletedTask } from "./plan.js";
 import { mergedPull, type MergedPull, type RemoteBranch } from "./remote-sync.js";
 import { readSource } from "./sources.js";
-import type { CompletionPlan, TaskCatalog } from "./tasks.js";
+import { taskThreadFileName, type CompletionPlan, type TaskCatalog } from "./tasks.js";
 import type { CleanupTarget } from "./workspace-preparation.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 type Ticket = { key: string; id: string; planVersion: string; expires?: number };
 type Published = { tip: string; publication: string };
-type Removal = { targets: CleanupTarget[]; files: { name: string; digest: string }[];
+type Removal = { targets: CleanupTarget[]; files: { name: string; digest: string; phaseId?: string }[];
   groups: { id: string; merges: string[] }[];
 };
 type Record = {
@@ -23,7 +23,6 @@ type Record = {
 type Job = { record: Record; work?: Promise<void>; error?: string; merged?: number };
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
-const identityFile = (id: string) => "worldmap-codex-" + digest(id) + ".json";
 const pollingMilliseconds = 10_000;
 
 export function remoteCompletion(config: string, catalog: () => TaskCatalog | undefined, dependencies: {
@@ -117,11 +116,19 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   }
 
   async function filesToRemove(plan: CompletionPlan) {
-    const files = [];
-    for (const name of new Set([identityFile(plan.id), ...plan.files, commonPlanName])) {
+    const files: Removal["files"] = [];
+    const bindings = [
+      { name: taskThreadFileName(plan.id) },
+      ...plan.phases.map(({ id }) => ({ name: taskThreadFileName(plan.id, id), phaseId: id })),
+    ];
+    for (const binding of bindings) {
+      const value = await fileDigest(plan.folder, binding.name);
+      if (value) files.push({ ...binding, digest: value });
+    }
+    for (const name of new Set([...plan.phases.map(({ file }) => file), commonPlanName])) {
       const value = await fileDigest(plan.folder, name);
-      if (value) files.push({ name, digest: value });
-      else if (name !== identityFile(plan.id)) throw new Error("마무리할 계획 파일을 확인해 주세요.");
+      if (!value) throw new Error("마무리할 계획 파일을 확인해 주세요.");
+      files.push({ name, digest: value });
     }
     return files;
   }
@@ -129,8 +136,8 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   async function verifyFiles(record: Record) {
     await checkFolder(record);
     for (const item of record.removal!.files) {
-      if (item.name !== commonPlanName && item.name !== identityFile(record.id) &&
-          !/^worldmap-plan-[a-zA-Z0-9_-]+\.json$/.test(item.name)) throw new Error("정리할 계획 파일을 확인해 주세요.");
+      if (item.name !== commonPlanName && item.name !== taskThreadFileName(record.id, item.phaseId) &&
+          !isPhaseFile(item.name)) throw new Error("정리할 계획 파일을 확인해 주세요.");
       const now = await fileDigest(record.folder, item.name);
       if (now && now !== item.digest) throw new Error("정리 중 작업 기록이 바뀌었습니다. 현재 작업의 계획과 대화를 확인해 주세요.");
     }
