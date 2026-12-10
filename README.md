@@ -121,7 +121,9 @@ npx --yes --package ../gy4054-worldmap-0.1.0.tgz world-map
 
 ## 라이선스
 
-World Map 코드와 공개용 문서는 Apache-2.0을 적용합니다. [라이선스](https://github.com/GayoonKim/world-map/blob/main/LICENSE) [외부 의존성 고지](https://github.com/GayoonKim/world-map/blob/main/THIRD_PARTY_NOTICES.md)
+World Map의 자체 코드와 공개용 문서는 **PolyForm Noncommercial 1.0.0**으로 공개합니다. 비상업 목적의 사용과 수정을 허용하며, 재배포할 때는 라이선스의 고지 조건을 따릅니다. [프로젝트 라이선스](LICENSE) [공식 원문](https://polyformproject.org/licenses/noncommercial/1.0.0)
+
+Apache-2.0으로 이미 공개된 버전에는 당시 라이선스가 적용됩니다. [전환 전 라이선스](https://github.com/GayoonKim/world-map/blob/81136bd619f604d9f76cf210e82e3ca0c30413a4/LICENSE) [외부 의존성 고지](https://github.com/GayoonKim/world-map/blob/main/THIRD_PARTY_NOTICES.md)
 
 ## PR 검토 기록과 YWYP 게시
 
