@@ -1,4 +1,5 @@
 import type { ChatView, ModelChoice } from "./chat.js";
+import type { ChatFlowDelivery, ChatFlowResult } from "./chat-flow.js";
 import type { PermissionMode, PermissionProfiles } from "./chat-permissions.js";
 import type { CompletedTask, TaskItem } from "./plan.js";
 
@@ -9,6 +10,14 @@ type ChatRow = { items: Item[]; title?: string };
 type Approval = ChatView["approvals"][number];
 type Result = ChatView & { models?: ModelChoice[]; permissions?: PermissionProfiles };
 type ReadMode = "view" | "history" | "open";
+type FlowRequest = {
+  id: string;
+  publications: Record<string, string>;
+  sending: boolean;
+  checking?: boolean;
+  checkAgain?: boolean;
+  dismissed?: boolean;
+};
 const permissionModes: Record<PermissionMode, readonly [string, string]> = {
   ask: ["승인 요청", "외부 파일 수정이나 인터넷 사용에 승인이 필요하면 직접 확인합니다."],
   automatic: ["나 대신 승인", "승인이 필요한 작업을 Codex가 먼저 검토합니다."],
@@ -189,6 +198,7 @@ function approvalCard(approval: Approval, answer: (choice: number) => void): HTM
 
 export function showChat(
   graphEvents: EventTarget, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
+  currentPublications: () => Record<string, string>,
 ): (task?: TaskItem, reviewedPlan?: string, phaseId?: string) => void {
   const workspace = get("workspace");
   if (workspace.dataset.chatEnabled !== "true") return () => {};
@@ -253,6 +263,7 @@ export function showChat(
   const messageState = new WeakMap<Element, string>();
   let selected: TaskItem | undefined;
   let reviewedPlan: string | undefined;
+  let currentFlow: FlowRequest | undefined;
   let selectedPhase: string | undefined;
   let scope = "";
   let epoch = 0;
@@ -576,18 +587,56 @@ export function showChat(
     for (const request of remoteRequests.keys()) void checkRemote(request);
   });
 
+  async function checkFlow(): Promise<void> {
+    const entry = currentFlow;
+    if (!entry || entry.sending) return;
+    if (entry.checking) {
+      entry.checkAgain = true;
+      return;
+    }
+    entry.checking = true;
+    const path = `${base}/api/chat?` + new URLSearchParams({ flow: entry.id });
+    try {
+      const response = await fetchChat(path);
+      if (currentFlow !== entry) return;
+      if (response.status === 404) currentFlow = undefined;
+      if (response.status !== 200) return;
+      const result = await response.json() as ChatFlowResult;
+      if (currentFlow !== entry || result.requestId !== entry.id) return;
+      currentFlow = undefined;
+      if (!entry.dismissed) graphEvents.dispatchEvent(new CustomEvent<ChatFlowDelivery>("chat-flow-result", {
+        detail: { result, publications: entry.publications },
+      }));
+      void fetchChat(path, { method: "POST" }).catch(() => {});
+    } catch {
+      // 같은 탭에서 다시 연결하면 아직 보관 중인 결과를 확인합니다.
+    } finally {
+      entry.checking = false;
+      if (currentFlow === entry && entry.checkAgain) {
+        entry.checkAgain = false;
+        void checkFlow();
+      }
+    }
+  }
+
+  graphEvents.addEventListener("chat-flow-dismissed", () => {
+    if (currentFlow) currentFlow.dismissed = true;
+  });
+
   form.addEventListener("submit", (event) => {
     event.preventDefault();
     const text = input.value;
     const origin = scope;
     if (!text.trim() || state.running || posting || !chatConnected() || (selected && (!selected.id || selected.error))) return;
+    const flow = selected ? undefined : { id: crypto.randomUUID(), publications: currentPublications(), sending: true };
+    if (flow) currentFlow = flow;
     const completion = selected?.id ? crypto.randomUUID() : undefined;
     const target = selected?.id ? { key: selected.key, id: selected.id } : undefined;
     if (completion && selected?.id) {
       const { id, key, title, summary } = selected;
       completions.set(completion, { task: { key, title, summary }, id, sending: true });
     }
-    void post({ action: "send", text, completion, reviewedPlan }, undefined, undefined, completion && target ? async () => {
+    void post({ action: "send", text, completion, reviewedPlan, flowRequest: flow?.id }, undefined, undefined, completion && target ? async () => {
       const response = await remoteAction(target, completion, "prepare");
       if (!response.ok) throw new Error((await response.json()).error ?? "현재 작업의 마무리 상태를 확인해 주세요.");
       remoteRequests.set(completion, target);
@@ -602,6 +651,12 @@ export function showChat(
         remoteRequests.delete(completion);
         saveRemoteRequests();
         void remoteAction(target, completion, "cancel").catch(() => {});
+      }
+      if (flow && currentFlow === flow) {
+        if (sent) {
+          flow.sending = false;
+          void checkFlow();
+        } else currentFlow = undefined;
       }
       if (!completion) return;
       const entry = completions.get(completion);
@@ -747,7 +802,12 @@ export function showChat(
       });
     }, message => { permissionError.textContent = message; });
   });
-  fresh.addEventListener("click", () => void post({ action: "new" }));
+  fresh.addEventListener("click", () => {
+    const home = !selected;
+    void post({ action: "new" }, () => {
+      if (home) currentFlow = undefined;
+    });
+  });
   function observe(events: EventTarget): void {
     events.addEventListener("open", () => {
       if (streamAttempt > retryLimit) return;
@@ -757,11 +817,13 @@ export function showChat(
       if (wasDisconnected) resetRecovery();
       void refresh(wasDisconnected && selected && !state.mainThread ? "open" : "history");
       for (const request of completions.keys()) void checkCompletion(request);
+      void checkFlow();
     });
     events.addEventListener("chat", (event) => {
       const data = JSON.parse((event as MessageEvent<string>).data);
       if (data.all || (data.taskId === (selected?.id ?? null) &&
           data.taskKey === (selected?.key ?? null) && data.phaseId === (selectedPhase ?? null))) void refresh();
+      if (data.flow) void checkFlow();
       if (data.completion) {
         for (const [request, entry] of completions) {
           if (entry.id === data.taskId && entry.task.key === data.taskKey) void checkCompletion(request);

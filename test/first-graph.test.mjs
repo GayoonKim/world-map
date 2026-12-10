@@ -632,6 +632,274 @@ async function setupCodexFixture(root, after) {
   return { environment, protocol };
 }
 
+test("Chrome에서 성공한 홈 질문의 흐름 JSON만 한 번 전달한다", { timeout: 45_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t);
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "repo", path: repository }));
+  const { environment, protocol } = await setupCodexFixture(root, after);
+  const server = await startServer(project, environment, ["--codex-chat"]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const context = await browser.newContext({ baseURL: server.url, viewport: { width: 1280, height: 850 } });
+  await context.addInitScript(() => {
+    window.flowDeliveries = [];
+    window.flowGraphs = [];
+    const dispatch = EventTarget.prototype.dispatchEvent;
+    EventTarget.prototype.dispatchEvent = function (event) {
+      if (event.type === "chat-flow-result") window.flowDeliveries.push(event.detail);
+      if (event.type === "chat-flow-graph") window.flowGraphs.push(event.detail);
+      return dispatch.call(this, event);
+    };
+  });
+  const page = await context.newPage();
+  page.setDefaultTimeout(8_000);
+  const map = page.waitForResponse(async response => {
+    if (!response.url().endsWith("/api/group") || !response.ok()) return false;
+    const group = await response.json();
+    return group.repositories.some(entry => entry.publication);
+  });
+  await page.goto(server.url);
+  const group = await (await map).json();
+  const observer = await context.newPage();
+  await observer.goto(server.url);
+  const endpoint = await chatEndpoint(server, page);
+  const publications = Object.fromEntries(group.repositories.flatMap(entry =>
+    entry.publication ? [[entry.repository.id, entry.publication]] : []));
+  assert.equal(Object.keys(publications).length, 1);
+  const deliveries = tab => tab.evaluate(() => window.flowDeliveries);
+  const input = page.locator("#chat-input");
+  const message = page.locator("#chat-messages");
+  const waitForRecord = async (method, scenario) => {
+    const deadline = Date.now() + 7_000;
+    while (!(await protocol()).some(entry => entry.method === method && entry.scenario === scenario)) {
+      assert.ok(Date.now() < deadline, scenario + "의 " + method + " 신호");
+      await wait(25);
+    }
+  };
+  const send = async scenario => {
+    const text = "흐름 결과 검증 " + scenario;
+    const accepted = page.waitForResponse(response => response.request().method() === "POST" &&
+      response.request().postDataJSON()?.text === text);
+    await input.fill(text);
+    await input.press("Enter");
+    const response = await accepted;
+    assert.ok(response.ok(), await response.text());
+    const { flowRequest } = response.request().postDataJSON();
+    assert.match(flowRequest, /^[\da-f-]{36}$/);
+    return flowRequest;
+  };
+  async function readFlow(id) {
+    return page.request.get(endpoint.base + "/api/chat?" + new URLSearchParams({ flow: id }), {
+      headers: { Origin: endpoint.origin },
+    });
+  }
+  const waitForDeliveries = n => page.waitForFunction(count => window.flowDeliveries.length === count, n);
+  for (const [index, scenario] of ["result-first", "completion-first"].entries()) {
+    const id = await send(scenario);
+    await waitForRecord("flow-half", scenario);
+    await message.getByText("사진 첨부 요청을 확인했습니다.", { exact: true }).last().waitFor();
+    assert.equal((await readFlow(id)).status(), 202);
+    assert.equal((await deliveries(page)).length, index);
+    assert.doesNotMatch(await message.innerText(), /worldmap-flow|\[\[worldmap-f|"repository"/);
+    const acknowledged = page.waitForResponse(response => response.request().method() === "POST" &&
+      new URL(response.url()).searchParams.get("flow") === id && response.ok());
+    await writeFile(join(root, "release-" + scenario), "");
+    await acknowledged;
+    await waitForDeliveries(index + 1);
+    await waitForRecord("flow-released", scenario);
+    assert.equal((await readFlow(id)).status(), 404);
+    const from = { repository: "repo", path: callerPath, symbol: "prepare(bytes:)", line: 4 };
+    const to = { repository: "repo", path: targetPath, symbol: "acceptsFile(bytes:)", line: 4 };
+    assert.deepEqual((await deliveries(page)).at(-1), {
+      result: { requestId: id, title: "사진 첨부 흐름", start: from, segments: [{ kind: "call", from, to }] },
+      publications,
+    });
+    const graphs = await page.evaluate(() => window.flowGraphs);
+    assert.equal(graphs.length, index + 1);
+    const flow = graphs.at(-1);
+    assert.equal(flow.requestId, id);
+    assert.deepEqual(flow.nodes.map(item => [item.repository, item.publication, item.node.path]),
+      [["repo", publications.repo, callerPath], ["repo", publications.repo, targetPath]]);
+    assert.deepEqual(flow.connections, [{
+      kind: "call", from: { repository: "repo", node: flow.nodes[0].node.id },
+      to: { repository: "repo", node: flow.nodes[1].node.id },
+    }]);
+    assert.deepEqual(flow.boundaries, []);
+    await page.locator("#map-flow-caption").getByRole("heading", { name: "사진 첨부 흐름", exact: true }).waitFor();
+    assert.deepEqual((await page.locator("#map-nodes .map-point").allTextContents()).sort(),
+      [callerDeclaration, policyDeclaration].sort());
+    if (index) await page.getByRole("button", { name: "코드 창 닫기" }).click();
+    await page.locator("#map-nodes").getByRole("button", { name: policyDeclaration, exact: true }).click();
+    await page.waitForFunction(() => document.getElementById("node-source-code").textContent.includes("static func acceptsFile"));
+    assert.match(await page.locator("#node-source-location").innerText(), /PhotoSizePolicy\.swift:4/);
+    assert.equal((await deliveries(observer)).length, 0);
+    assert.doesNotMatch(await message.innerText(), /worldmap-flow|"repository"/);
+    await page.locator("#chat-working").waitFor({ state: "hidden" });
+  }
+
+  for (const scenario of ["cancelled", "invalid", "foreign"]) {
+    const id = await send(scenario);
+    await page.locator("#chat-working").waitFor({ state: "hidden" });
+    assert.notEqual((await readFlow(id)).status(), 200);
+    assert.equal((await deliveries(page)).length, 2);
+  }
+  const old = await send("superseded");
+  await waitForRecord("flow-half", "superseded");
+  await page.locator("#chat-working").waitFor({ state: "hidden" });
+  const explanation = await send("explanation");
+  await page.locator("#chat-working").waitFor({ state: "hidden" });
+  await writeFile(join(root, "release-superseded"), "");
+  await waitForRecord("flow-released", "superseded");
+  assert.equal((await readFlow(old)).status(), 200);
+  assert.notEqual((await readFlow(explanation)).status(), 200);
+  assert.equal((await deliveries(page)).length, 2);
+  assert.equal((await deliveries(observer)).length, 0);
+  assert.equal(await page.evaluate(() => window.flowGraphs.length), 2);
+  assert.equal(await page.locator("#world-map").getAttribute("data-flow"), "");
+  assert.equal(await page.locator("#node-source").isVisible(), true);
+  assert.equal(await observer.evaluate(() => window.flowGraphs.length), 0);
+
+  await page.reload();
+  await message.getByText("사진 첨부 요청을 확인했습니다.", { exact: true }).first().waitFor();
+  assert.doesNotMatch(await message.innerText(), /worldmap-flow|"repository"/);
+  assert.deepEqual(await deliveries(page), []);
+  assert.equal(await page.locator("#map-flow-caption").isVisible(), false);
+  const calls = (await protocol()).filter(entry => entry.method === "turn/start");
+  assert.equal(calls.length, 7, "각 질문은 기존 Codex 실행을 한 번만 시작합니다.");
+  assert.equal(new Set((await protocol()).filter(entry => entry.method === "flow-start").map(entry => entry.requestId)).size, 7);
+  t.diagnostic(`Chrome ${browser.version()}에서 완료와 JSON의 두 순서, 취소, 손상과 다른 요청, 늦게 도착한 이전 질문, 일반 답변을 확인했습니다.`);
+});
+
+test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 및 전체 지도 복귀를 확인한다",
+  { timeout: 45_000 }, async t => {
+    const { root, project, after } = await makeWorkspace(t);
+    const client = join(root, "photo-client"), backend = join(root, "photo-backend");
+    const config = join(project, ".worldmap");
+    const tasks = join(root, "tasks");
+    const taskFolder = join(tasks, "photo");
+    await Promise.all([config, taskFolder, join(client, "src"), join(backend, "src")]
+      .map(path => mkdir(path, { recursive: true })));
+    for (const path of [client, backend]) execFileSync("git", ["init", "--quiet", path], { env: gitEnvironment });
+    const clientSource = [
+      "export function attachPhoto(photo: string) {", "  return sendPhoto(photo);", "}",
+      "function sendPhoto(photo: string, failed = false) {", "  if (failed) return handleFailure(photo);",
+      '  return fetch("/images", { method: "POST", body: photo });', "}",
+      "function handleFailure(photo: string) {", "  return retryPhoto(photo);", "}",
+      "function retryPhoto(photo: string) {", "  return sendPhoto(photo);", "}", "export function unrelated() {}",
+    ].join("\n");
+    const backendSource = [
+      'import express from "express";', "const app = express();",
+      "function receivePhoto(req, res) { res.sendStatus(202); }", 'app.post("/images", receivePhoto);',
+    ].join("\n");
+    const { task, phase } = photoPlan();
+    task.workspaces[0].repositoryId = "photo-client";
+    const backendFile = join(backend, "src", "routes.ts");
+    await Promise.all([
+      writeFile(join(client, "src", "photo.ts"), clientSource),
+      writeFile(backendFile, backendSource),
+      writeFile(join(config, "repository.json"), JSON.stringify({ repositories: [
+        { id: "photo-client", path: client }, { id: "photo-backend", path: backend },
+      ] })),
+      writeFile(join(config, "tasks-folder.json"), JSON.stringify({ path: tasks })),
+      writeFile(join(taskFolder, "worldmap-task.json"), JSON.stringify(task)),
+      writeFile(join(taskFolder, "worldmap-plan-limit.json"), JSON.stringify(phase)),
+    ]);
+    const { environment, protocol } = await setupCodexFixture(root, after);
+    const server = await startServer(project, environment, ["--codex-chat"]);
+    after.push(() => server.stop());
+    const browser = await chromium.launch({ executablePath: chrome, headless: true });
+    after.unshift(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, reducedMotion: "reduce" });
+    page.setDefaultTimeout(8_000);
+    const map = page.waitForResponse(async response => response.url().endsWith("/api/group") && response.ok() &&
+      (await response.json()).repositories.filter(entry => entry.publication).length === 2);
+    await page.goto(server.url);
+    await map;
+    const endpoint = await chatEndpoint(server, page);
+    const input = page.locator("#chat-input");
+    const working = page.locator("#chat-working");
+    const caption = page.locator("#map-flow-caption");
+    const points = page.locator("#map-nodes .map-point");
+    const relations = page.locator("#map-relations li");
+    const source = page.locator("#node-source");
+    const title = name => caption.getByRole("heading", { name, exact: true });
+    async function send(scenario) {
+      const text = "흐름 결과 검증 " + scenario;
+      const reply = page.waitForResponse(response => response.request().method() === "POST" &&
+        response.request().postDataJSON()?.text === text);
+      await input.fill(text);
+      await input.press("Enter");
+      const response = await reply;
+      assert.ok(response.ok(), await response.text());
+      return response.request().postDataJSON().flowRequest;
+    }
+    const labels = async () => (await points.allTextContents()).sort();
+    const expectSource = async (name, path, text) => {
+      await page.locator("#map-nodes").getByRole("button", { name, exact: true }).click();
+      await page.waitForFunction(snippet => document.getElementById("node-source-code").textContent.includes(snippet), text);
+      assert.match(await page.locator("#node-source-location").innerText(), path);
+    };
+    await send("http-full");
+    await title("사진 전송과 재전송").waitFor();
+    assert.deepEqual(await labels(), ["attachPhoto", "handleFailure", "receivePhoto", "retryPhoto", "sendPhoto"]);
+    assert.deepEqual(await relations.allTextContents(), [
+      "photo-client / attachPhoto → photo-client / sendPhoto",
+      "photo-client / sendPhoto → photo-backend / receivePhoto (POST /images)",
+      "photo-backend / receivePhoto → photo-client / sendPhoto (202 Accepted)",
+      "photo-client / sendPhoto → photo-client / handleFailure (전송 실패)",
+      "photo-client / handleFailure → photo-client / retryPhoto (재전송)",
+      "photo-client / retryPhoto → photo-client / sendPhoto (기존 전송 재사용)",
+    ]);
+    await expectSource("sendPhoto", /photo-client \/ src\/photo\.ts:4/, 'fetch("/images"');
+    await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
+    await expectSource("receivePhoto", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
+    await working.waitFor({ state: "hidden" });
+    await send("explanation");
+    await working.waitFor({ state: "hidden" });
+    assert.equal(await title("사진 전송과 재전송").isVisible(), true);
+    assert.equal(await source.isVisible(), true);
+    await showTasks(page);
+    await openTask(page, task.title);
+    await caption.waitFor({ state: "hidden" });
+    await page.locator("#show-base-map").click();
+    await title("사진 전송과 재전송").waitFor();
+    await page.locator("#chat-messages").getByText("사진 첨부 요청을 확인했습니다.", { exact: true }).last().waitFor();
+    const selected = page.locator('#map-nodes [aria-pressed="true"]');
+    assert.equal(await selected.innerText(), "receivePhoto");
+    assert.equal(await source.isVisible(), false);
+
+    await send("http-success");
+    await title("사진 전송 성공").waitFor();
+    await working.waitFor({ state: "hidden" });
+    assert.deepEqual(await labels(), ["attachPhoto", "receivePhoto", "sendPhoto"]);
+    const late = await send("http-delayed");
+    const flowUrl = endpoint.base + "/api/chat?" + new URLSearchParams({ flow: late });
+    assert.equal((await page.request.get(flowUrl, { headers: { Origin: endpoint.origin } })).status(), 202);
+    const acknowledged = page.waitForResponse(response =>
+      response.url() === flowUrl && response.request().method() === "POST" && response.ok());
+    await page.getByRole("button", { name: "전체 지도 보기" }).click();
+    await caption.waitFor({ state: "hidden" });
+    assert.deepEqual(await labels(), ["photo.ts", "routes.ts"]);
+    await writeFile(join(root, "release-http-delayed"), "");
+    await acknowledged;
+    assert.equal((await page.request.get(flowUrl, { headers: { Origin: endpoint.origin } })).status(), 404);
+    assert.equal(await caption.isVisible(), false);
+    await working.waitFor({ state: "hidden" });
+    await send("http-full");
+    await title("사진 전송과 재전송").waitFor();
+    await expectSource("receivePhoto", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
+    await writeFile(backendFile, backendSource.replaceAll("receivePhoto", "receiveNew"));
+    await page.locator("#map-flow-boundary").waitFor();
+    assert.equal(await source.isVisible(), false);
+    assert.deepEqual(await labels(), ["attachPhoto", "handleFailure", "retryPhoto", "sendPhoto"]);
+    await page.reload();
+    await page.locator("#map-nodes").getByRole("button", { name: "routes.ts" }).waitFor();
+    assert.equal(await caption.isVisible(), false);
+    assert.equal((await protocol()).filter(entry => entry.method === "turn/start").length, 5);
+    t.diagnostic(`Chrome ${browser.version()}에서 앱 및 서버 원문, 실패와 재전송, 작업 화면 왕복, 늦은 결과 정리, 지도 공개본 변경을 확인했습니다.`);
+  });
+
 test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 계획만 승인한다", { timeout: 45_000 }, async t => {
   const { root, project, repository, after } = await makeFixture(t);
   const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trimEnd();
@@ -1938,6 +2206,15 @@ test("정적 HTTP 대응은 지원 구문과 저장소 경계를 확인하고 �
   assert.deepEqual(client.facts.map(({ method, path, line }) => [method, path, line]), [["POST", "/photos", 1], ["GET", "/photos", 2]]);
   assert.deepEqual(backend.facts.map(({ method, path, line }) => [method, path, line]), [["POST", "/photos", 3]]);
   assert.deepEqual(extractHttpFacts("broken.ts", 'fetch("/photos", {'), { facts: [], syntaxIssue: true });
+  const boundRequest = extractHttpFacts("upload.ts", 'function upload() { return fetch("/photos"); }');
+  assert.deepEqual(boundRequest.facts[0].anchor, { node: "typescript:upload.ts:upload", operation: "fetch" });
+  const boundRoute = extractHttpFacts("server.js", [
+    'import web from "express";',
+    'const app = web();',
+    'function receive(req, res) {}',
+    'app.post("/photos", receive);',
+  ].join("\n"));
+  assert.deepEqual(boundRoute.facts[0].anchor, { node: "javascript:server.js:receive", operation: "app.post" });
   assert.deepEqual(matchHttp([
     { id: "web", facts: [...client.facts, ...backend.facts] },
     { id: "api-a", facts: backend.facts },

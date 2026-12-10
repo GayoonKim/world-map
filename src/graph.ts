@@ -28,6 +28,7 @@ export interface HttpFact {
   path: string;
   file: string;
   line: number;
+  anchor?: { node: string; operation: string };
 }
 
 export interface HttpConnection {

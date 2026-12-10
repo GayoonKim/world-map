@@ -21,8 +21,8 @@ export async function startChatServer(project: string, root: string) {
   let pending = 0;
   let lastRequest = Date.now();
   let origin: string;
-  const chats = new ChatService(project, (target, all, completion) => {
-    const data = { taskId: target?.id ?? null, taskKey: target?.key ?? null, phaseId: target?.phaseId ?? null, all, completion };
+  const chats = new ChatService(project, (target, all, completion, flow) => {
+    const data = { taskId: target?.id ?? null, taskKey: target?.key ?? null, phaseId: target?.phaseId ?? null, all, completion, flow };
     const message = `event: chat\ndata: ${JSON.stringify(data)}\n\n`;
     for (const [listener, channel] of listeners) {
       if (all || !target || channel.taskRoot === dirname(target.folder)) listener.write(message);

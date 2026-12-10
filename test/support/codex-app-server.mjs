@@ -233,10 +233,12 @@ async function handle(line, client) {
       await record({ method, threadId: thread.id });
       respond({});
     } else if (method === "turn/start") {
-      const keys = Object.keys(params).sort();
-      assert.deepEqual(keys, params.model ? ["effort", "input", "model", "threadId"] : ["input", "threadId"]);
       const thread = threads[params.threadId];
       assert.ok(thread);
+      const keys = ["input", "threadId"];
+      if (params.model) keys.push("effort", "model");
+      if (thread.cwd === project && params.additionalContext) keys.push("additionalContext");
+      assert.deepEqual(Object.keys(params).sort(), keys.sort());
       const turn = { id: `${thread.id}-turn-${thread.turns.length + 1}`, status: "inProgress", items: [],
         startedAt: Math.floor(Date.now() / 1_000) - 2 };
       thread.turns.push(turn);
@@ -254,6 +256,79 @@ async function handle(line, client) {
       turn.items.push(user);
       notify("item/completed", { ...turnParams, item: user });
       notify("thread/tokenUsage/updated", { ...turnParams, tokenUsage: { modelContextWindow: 1_000, last: { totalTokens: 250 } } });
+      if (text.startsWith("흐름 결과 검증 ")) {
+        assert.equal(thread.cwd, project);
+        const scenario = text.slice("흐름 결과 검증 ".length);
+        const context = params.additionalContext["world-map-flow"];
+        assert.equal(context.kind, "application");
+        const marker = context.value.match(/\[\[worldmap-flow:([a-f0-9-]{36})\]\]$/);
+        assert.ok(marker);
+        await record({ method: "flow-start", scenario, requestId: marker[1] });
+        const answer = "사진 첨부 요청을 확인했습니다.";
+        const start = { repository: "repo", path: "PhotoSample/App/Upload/PhotoUpload.swift", symbol: "prepare(bytes:)", line: 4 };
+        const target = { repository: "repo", path: "PhotoSample/Domain/Policy/PhotoSizePolicy.swift", symbol: "acceptsFile(bytes:)", line: 4 };
+        let output = { title: "사진 첨부 흐름", start: scenario === "invalid" ? { ...start, path: "../outside.swift" } : start,
+          segments: [{ kind: "call", from: start, to: target }] };
+        if (scenario.startsWith("http-")) {
+          const client = (symbol, line) => ({ repository: "photo-client", path: "src/photo.ts", symbol, line });
+          const backend = (symbol, line) => ({ repository: "photo-backend", path: "src/routes.ts", symbol, line });
+          const attach = client("attachPhoto", 1), send = client("sendPhoto", 4);
+          const failure = client("handleFailure", 8), retry = client("retryPhoto", 11);
+          const receive = backend("receivePhoto", 3);
+          const segments = [
+            { kind: "call", from: attach, to: send },
+            { kind: "request", from: send, to: receive, request: client("fetch", 6), route: backend("app.post", 4) },
+            { kind: "response", from: receive, to: send, requestSegment: 1, label: "202 Accepted" },
+          ];
+          if (scenario === "http-full") segments.push(
+            { kind: "call", from: send, to: failure, label: "전송 실패" },
+            { kind: "call", from: failure, to: retry, label: "재전송" },
+            { kind: "call", from: retry, to: send, label: "기존 전송 재사용" },
+          );
+          output = { title: scenario === "http-full" ? "사진 전송과 재전송" : "사진 전송 성공", start: attach, segments };
+        }
+        const result = JSON.stringify(output);
+        const item = { id: turn.id + "-answer", type: "agentMessage", phase: "final_answer",
+          text: answer + "\n" + (scenario === "foreign" ? "[[worldmap-flow:00000000-0000-4000-8000-000000000000]]" : marker[0]) + "\n" + result };
+        if (scenario === "explanation") {
+          await complete(thread, turn, answer);
+          return;
+        }
+        const sendItem = () => notify("item/completed", { ...turnParams, item });
+        const finish = async () => {
+          turn.status = scenario === "cancelled" ? "interrupted" : "completed";
+          await writeFile(storage, JSON.stringify(threads));
+          notify("turn/completed", { threadId: thread.id, turn });
+        };
+        notify("item/agentMessage/delta", { ...turnParams, itemId: item.id, delta: answer });
+        if (scenario === "result-first") {
+          notify("item/agentMessage/delta", { ...turnParams, itemId: item.id, delta: "\n[[worldmap-f" });
+          notify("item/agentMessage/delta", { ...turnParams, itemId: item.id, delta: item.text.slice(answer.length + 13) });
+          sendItem();
+        } else if (scenario === "completion-first" || scenario === "superseded" || scenario === "http-delayed") {
+          await finish();
+        } else {
+          turn.items.push(item);
+          await finish();
+          return;
+        }
+        await record({ method: "flow-half", scenario });
+        const release = async () => {
+          const deadline = Date.now() + 8_000;
+          while (!await control("release-" + scenario) && Date.now() < deadline) await wait(25);
+          assert.ok(await control("release-" + scenario));
+          turn.items.push(item);
+          if (scenario === "result-first") await finish();
+          sendItem();
+          sendItem();
+          await record({ method: "flow-released", scenario });
+        };
+        void release().catch(error => {
+          process.stderr.write(String(error));
+          process.exit(1);
+        });
+        return;
+      }
       if (text === "상위 대화 검증") {
         assert.equal(thread.phaseId, undefined);
         await complete(thread, turn, "상위 계획 문맥");
