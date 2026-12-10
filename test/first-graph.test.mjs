@@ -15,7 +15,7 @@ import { chromium } from "playwright-core";
 import { matchHttp } from "../dist/group.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
-import { analyzeSwift } from "../dist/swift.js";
+import { analyzeSwift, collectSwiftFacts, resolveSwiftGraph } from "../dist/swift.js";
 import { startEventStreamProxy } from "./support/event-stream-proxy.mjs";
 
 const photoRegion = "PhotoSample";
@@ -180,6 +180,127 @@ test("원본 Swift 호출과 별도의 동일 이름 함수를 구별한다", { 
   const graph = await analyzeSwift(repository);
   assert.equal(graph.syntaxIssues, 0);
   inspectCall(graph);
+});
+
+test("Swift URLSession은 확인한 메서드와 경로를 소속 함수에 연결하고 구형 지도 근거를 보완한다", async () => {
+  const file = "PhotoSender.swift";
+  const text = [
+    "import Foundation", "struct PhotoSender {",
+    "  func send(_ bytes: Data) async throws -> Data {",
+    '    guard let url = URL(string: "https://photos.example.invalid/images") else { throw URLError(.badURL) }',
+    "    var request = URLRequest(url: url)", '    request.httpMethod = "POST"',
+    '    request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")',
+    "    return try await URLSession.shared.upload(for: request, from: bytes).0", "  }",
+    "  func status() async throws -> Data {",
+    '    let endpoint = URL(string: "https://photos.example.invalid/status?client=swift")!',
+    "    let (data, _) = try await Foundation.URLSession.shared.data(from: endpoint)", "    return data", "  }",
+    "  func unknownMethod(_ method: String) async throws -> Data {",
+    '    var request = URLRequest(url: URL(string: "https://photos.example.invalid/images")!)',
+    "    request.httpMethod = method", "    return try await URLSession.shared.data(for: request).0", "  }",
+    "  func rewritten(_ condition: Bool) async throws -> Data {",
+    '    var request = URLRequest(url: URL(string: "https://photos.example.invalid/images")!)',
+    '    if condition { request.httpMethod = "POST" }',
+    "    return try await URLSession.shared.data(for: request).0", "  }",
+    "  func dynamicURL(_ endpoint: URL) async throws -> Data {",
+    "    return try await URLSession.shared.data(from: endpoint).0", "  }",
+    "  func shadowed(_ URLSession: FakeSession) async throws -> Data {",
+    '    return try await URLSession.shared.data(from: URL(string: "https://photos.example.invalid/status")!).0', "  }",
+    "  func escapedShadow(_ `URLSession`: FakeSession) async throws -> Data {",
+    '    return try await URLSession.shared.data(from: URL(string: "https://photos.example.invalid/status")!).0', "  }",
+    "  func inoutRequest() async throws -> Data {",
+    '    var request = URLRequest(url: URL(string: "https://photos.example.invalid/images")!)',
+    "    rewrite(&request)", "    return try await URLSession.shared.data(for: request).0", "  }",
+    "  func escapedPath() async throws -> Data {",
+    '    return try await URLSession.shared.data(from: URL(string: "https://photos.example.invalid/a/../status")!).0',
+    "  }", "}",
+  ].join("\n");
+  let reads = 0;
+  const sources = { files: new Map([[file, file]]), rulePaths: [], read: async () => { reads++; return text; } };
+  const current = await collectSwiftFacts("", sources);
+  const facts = current.snapshot.files[0];
+  assert.equal(facts.syntaxIssues, 0);
+  assert.deepEqual(facts.http.map(({ kind, method, path, file, line, anchor }) => [
+    kind, method, path, file, line, facts.nodes.find(node => node.id === anchor.node)?.label, anchor.operation,
+  ]), [
+    ["request", "POST", "/images", file, 8, "send(_:)", "URLSession.shared.upload"],
+    ["request", "GET", "/status", file, 12, "status()", "URLSession.shared.data"],
+  ]);
+  const legacy = { ...current.snapshot, files: [{ ...facts, http: undefined }] };
+  const upgraded = await collectSwiftFacts("", sources, { previous: legacy, changedPaths: [] });
+  assert.equal(upgraded.parsedFiles, 1);
+  assert.deepEqual(upgraded.snapshot.files[0].http, facts.http);
+  const reused = await collectSwiftFacts("", sources, { previous: upgraded.snapshot, changedPaths: [] });
+  assert.equal(reused.parsedFiles, 0);
+  assert.equal(reads, 2);
+});
+
+test("Swift HTTP 연결은 같은 모듈의 이름 가림을 증분 분석과 캐시 복원에서 반영한다", async () => {
+  const main = "PhotoSender.swift";
+  const shadow = "MockSession.swift";
+  const sender = [
+    "import Foundation", "struct PhotoSender {",
+    "  func localOrNetwork() async throws -> Data {",
+    '    return try await URLSession.shared.data(from: URL(string: "https://photos.example.invalid/status")!).0',
+    "  }", "  func explicitNetwork() async throws -> Data {",
+    '    return try await Foundation.URLSession.shared.data(from: Foundation.URL(string: "https://photos.example.invalid/details")!).0',
+    "  }", "}",
+  ].join("\n");
+  const sources = new Map([[main, sender]]);
+  const inputs = () => ({
+    files: new Map([...sources.keys()].map(name => [name, name])),
+    rulePaths: [],
+    read: async name => sources.get(name),
+  });
+  const paths = snapshot => resolveSwiftGraph(snapshot).http.map(fact => fact.path);
+  const initial = await collectSwiftFacts("", inputs());
+  assert.deepEqual(paths(initial.snapshot), ["/status", "/details"]);
+  const legacy = { ...initial.snapshot, files: initial.snapshot.files.map(file => ({ ...file, foundationShadows: undefined,
+    http: file.http.map(({ requiredNames, ...fact }) => fact) })) };
+  assert.deepEqual(paths(legacy), []);
+  const upgraded = await collectSwiftFacts("", inputs(), { previous: legacy, changedPaths: [] });
+  assert.equal(upgraded.parsedFiles, 1);
+  assert.deepEqual(paths(upgraded.snapshot), ["/status", "/details"]);
+
+  const fixture = "struct StubSession { static let shared = StubSession() }";
+  for (const declaration of [
+    "typealias URLSession = StubSession",
+    "extension PhotoSender { typealias URLSession = StubSession }",
+    "class SessionOwner { typealias URLSession = StubSession }",
+    "private(set) var URLSession = StubSession()",
+    "typealias `URLSession` = StubSession",
+  ]) {
+    sources.set(shadow, fixture + "\n" + declaration);
+    const updated = await collectSwiftFacts("", inputs(), { previous: upgraded.snapshot, changedPaths: [shadow] });
+    assert.equal(updated.parsedFiles, 1);
+    assert.deepEqual(paths(updated.snapshot), ["/details"]);
+    const fresh = await collectSwiftFacts("", inputs());
+    assert.deepEqual(paths(fresh.snapshot), paths(updated.snapshot));
+    const restored = await collectSwiftFacts("", inputs(), { previous: updated.snapshot, changedPaths: [] });
+    assert.equal(restored.parsedFiles, 0);
+    assert.deepEqual(paths(restored.snapshot), ["/details"]);
+    sources.delete(shadow);
+    const removed = await collectSwiftFacts("", inputs(), { previous: updated.snapshot, changedPaths: [shadow] });
+    assert.equal(removed.parsedFiles, 0);
+    assert.deepEqual(paths(removed.snapshot), ["/status", "/details"]);
+  }
+  sources.set(shadow, fixture + "\nprivate typealias URLSession = StubSession");
+  const filePrivate = await collectSwiftFacts("", inputs(), { previous: upgraded.snapshot, changedPaths: [shadow] });
+  assert.deepEqual(paths(filePrivate.snapshot), ["/status", "/details"]);
+  sources.set(shadow, [
+    "import Foundation", "typealias SessionAlias = Foundation.URLSession", "extension SessionAlias {",
+    "  func data(from url: URL) async throws -> (Data, URLResponse) { fatalError() }", "}",
+  ].join("\n"));
+  const overloaded = await collectSwiftFacts("", inputs(), { previous: filePrivate.snapshot, changedPaths: [shadow] });
+  assert.equal(overloaded.parsedFiles, 1);
+  assert.deepEqual(paths(overloaded.snapshot), []);
+
+  const scopedImport = "import struct TestDoubles.URLSession\n";
+  sources.set(shadow, scopedImport);
+  const importElsewhere = await collectSwiftFacts("", inputs(), { previous: initial.snapshot, changedPaths: [shadow] });
+  assert.deepEqual(paths(importElsewhere.snapshot), ["/status", "/details"]);
+  sources.set(main, scopedImport + sender);
+  const importHere = await collectSwiftFacts("", inputs(), { previous: importElsewhere.snapshot, changedPaths: [main] });
+  assert.deepEqual(paths(importHere.snapshot), ["/details"]);
 });
 
 test("제품 실행 명령이 현재 Git 저장소의 첫 그래프와 브라우저 주소를 준비한다", { timeout: 20_000 }, async (t) => {
@@ -898,6 +1019,84 @@ test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 �
     assert.equal(await caption.isVisible(), false);
     assert.equal((await protocol()).filter(entry => entry.method === "turn/start").length, 5);
     t.diagnostic(`Chrome ${browser.version()}에서 앱 및 서버 원문, 실패와 재전송, 작업 화면 왕복, 늦은 결과 정리, 지도 공개본 변경을 확인했습니다.`);
+  });
+
+test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 중복 라우트는 연결하지 않는다",
+  { timeout: 35_000 }, async t => {
+    const { root, project, after } = await makeWorkspace(t);
+    const config = join(project, ".worldmap");
+    const repositories = ["photo-swift", "photo-backend", "photo-alternate"].map(id => ({ id, path: join(root, id) }));
+    const [app, backend, alternate] = repositories;
+    await mkdir(config);
+    for (const { path } of repositories) {
+      await mkdir(join(path, "src"), { recursive: true });
+      execFileSync("git", ["init", "--quiet", path], { env: gitEnvironment });
+    }
+    const swift = [
+      "import Foundation", "struct PhotoSender {",
+      "  func attachPhoto(_ photo: Data) async throws -> Data {",
+      "    return try await sendPhoto(photo)", "  }",
+      "  func sendPhoto(_ photo: Data) async throws -> Data {",
+      '    guard let endpoint = URL(string: "https://photos.example.invalid/images") else { throw URLError(.badURL) }',
+      "    var request = URLRequest(url: endpoint)", '    request.httpMethod = "POST"',
+      '    request.setValue("image/jpeg", forHTTPHeaderField: "Content-Type")',
+      "    return try await URLSession.shared.upload(for: request, from: photo).0", "  }", "}",
+    ].join("\n");
+    const route = [
+      'import express from "express";', "const app = express();",
+      "function receivePhoto(req, res) { res.sendStatus(202); }", 'app.post("/images", receivePhoto);',
+    ].join("\n");
+    const alternateFile = join(alternate.path, "src", "routes.ts");
+    await Promise.all([
+      writeFile(join(config, "repository.json"), JSON.stringify({ repositories })),
+      writeFile(join(app.path, "src", "PhotoSender.swift"), swift),
+      writeFile(join(backend.path, "src", "routes.ts"), route),
+      writeFile(alternateFile, route.replace("/images", "/other")),
+    ]);
+    const { environment, protocol } = await setupCodexFixture(root, after);
+    const server = await startServer(project, environment, ["--codex-chat"]);
+    after.push(() => server.stop());
+    const browser = await chromium.launch({ executablePath: chrome, headless: true });
+    after.unshift(() => browser.close());
+    const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, reducedMotion: "reduce" });
+    page.setDefaultTimeout(8_000);
+    const published = page.waitForResponse(async response => response.url().endsWith("/api/group") && response.ok() &&
+      (await response.json()).repositories.filter(entry => entry.publication).length === repositories.length);
+    await page.goto(server.url);
+    const group = await (await published).json();
+    assert.deepEqual(group.connections, [{ from: app.id, to: backend.id, method: "POST", path: "/images", ambiguous: false }]);
+    await chatEndpoint(server, page);
+    await page.locator("#chat-input").fill("흐름 결과 검증 swift-http");
+    await page.locator("#chat-input").press("Enter");
+    await page.getByRole("heading", { name: "Swift 사진 첨부와 전송" }).waitFor();
+    const relations = page.locator("#map-relations li");
+    assert.deepEqual(await relations.allTextContents(), [
+      "photo-swift / attachPhoto(_:) → photo-swift / sendPhoto(_:)",
+      "photo-swift / sendPhoto(_:) → photo-backend / receivePhoto (POST /images)",
+      "photo-backend / receivePhoto → photo-swift / sendPhoto(_:) (202 Accepted)",
+    ]);
+    const markers = page.locator("#map-nodes");
+    await markers.getByRole("button", { name: "sendPhoto(_:)", exact: true }).click();
+    const source = page.locator("#node-source");
+    const read = async (pattern, snippet) => {
+      await source.locator("#node-source-body").waitFor();
+      assert.match(await source.locator("#node-source-location").innerText(), pattern);
+      assert.ok((await source.locator("#node-source-code").innerText()).includes(snippet));
+      await page.getByRole("button", { name: "코드 창 닫기" }).click();
+    };
+    await read(/photo-swift \/ src\/PhotoSender\.swift:6/, "URLSession.shared.upload");
+    await markers.getByRole("button", { name: "receivePhoto", exact: true }).click();
+    await read(/photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
+    await writeFile(alternateFile, route);
+    await page.locator("#map-flow-boundary").waitFor();
+    assert.deepEqual(await relations.allTextContents(), [
+      "photo-swift / attachPhoto(_:) → photo-swift / sendPhoto(_:)",
+    ]);
+    assert.equal(await markers.getByRole("button", { name: "receivePhoto", exact: true }).count(), 0);
+    await page.getByRole("button", { name: "전체 지도 보기" }).click();
+    await page.locator("#map-flow-caption").waitFor({ state: "hidden" });
+    assert.equal((await protocol()).filter(entry => entry.method === "turn/start").length, 1);
+    t.diagnostic(`Chrome ${browser.version()}에서 Swift 요청과 응답, 양쪽 원문 및 중복 라우트 보류를 확인했습니다.`);
   });
 
 test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 계획만 승인한다", { timeout: 45_000 }, async t => {

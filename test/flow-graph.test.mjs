@@ -186,3 +186,19 @@ test("실제 HTTP 호출 줄과 라우트 줄을 현재 그래프의 호출 함�
   assert.equal(result.connections.find(edge => edge.kind === "request").to.repository, "backend");
   assert.ok(result.connections.some(edge => edge.kind === "response"));
 });
+
+test("Foundation을 명시한 Swift HTTP 호출 위치를 소속 함수에 대응한다", () => {
+  const { backend, handler, segments } = transport();
+  const request = code("send", 4, "PhotoSender.swift", "send(_:)");
+  const app = repository("app", [request], [], [
+    { kind: "request", method: "POST", path: "/images", file: request.path, line: 8,
+      anchor: { node: request.id, operation: "URLSession.shared.upload" } },
+  ]);
+  const start = at("app", request);
+  const callSite = { ...start, symbol: "Foundation.URLSession.shared.upload", line: 8 };
+  const result = run([app, backend], { start, segments: [
+    { ...segments[1], from: callSite, to: at("backend", handler), request: callSite },
+  ] }, { app: "older", backend: "older" });
+  assert.deepEqual(pairs(result), [["send", "network", "request"]]);
+  assert.deepEqual(result.boundaries, []);
+});

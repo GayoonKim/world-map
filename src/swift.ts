@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
-import type { CodeNode, Graph } from "./graph.js";
+import type { CodeNode, Graph, HttpFact } from "./graph.js";
+import { httpMethods, isStaticHttpPath } from "./group.js";
 import { discoverSources, isSwiftSource, readSource } from "./sources.js";
 import { swiftGrammar } from "./swift-wasm.js";
 
@@ -11,6 +12,7 @@ interface SyntaxNode {
   readonly startPosition: Point;
   readonly endPosition: Point;
   readonly hasError: boolean;
+  readonly children: readonly (SyntaxNode | null)[];
   readonly namedChildren: readonly (SyntaxNode | null)[];
   childForFieldName(name: string): SyntaxNode | null;
 }
@@ -60,6 +62,11 @@ const swiftTypeKinds = new Set(["class", "struct", "enum", "actor"]);
 type Declaration = { node: CodeNode; type: CodeNode; staticMember: boolean; filePrivate: boolean };
 type Call = { caller: Declaration; qualifier?: string; signature: string; line: number };
 type AmbiguousMember = { owner: string; name: string };
+type FoundationShadow = { name: string; fileOnly: boolean };
+type SwiftHttpFact = HttpFact & { requiredNames: string[] };
+type SwiftHttpPath = { path: string; requiredNames: string[] };
+const foundationNames = new Set(["URL", "URLRequest", "URLSession", "Foundation"]);
+const scopedImportKinds = new Set(["typealias", "struct", "class", "enum", "protocol", "let", "var", "func"]);
 
 export interface SwiftFileFacts extends Graph {
   path: string;
@@ -67,6 +74,8 @@ export interface SwiftFileFacts extends Graph {
   calls: Call[];
   declarations: Declaration[];
   ambiguousMembers?: AmbiguousMember[];
+  http?: SwiftHttpFact[];
+  foundationShadows?: FoundationShadow[];
 }
 
 export interface SwiftSnapshot {
@@ -82,11 +91,19 @@ function signature(name: string, labels: string[]): string {
   return `${name}(${labels.map((label) => label + ":").join("")})`;
 }
 
-function callShape(node: SyntaxNode): { name: string; qualifier?: string; key: string; args: SyntaxNode[] } | undefined {
+function callSyntax(node: SyntaxNode): { callee: SyntaxNode; args: SyntaxNode[] } | undefined {
+  if (node.type !== "call_expression" || node.hasError) return;
   const [callee, suffix, ...other] = children(node);
-  if (!callee || suffix?.type !== "call_suffix" || other.length || node.hasError) return;
+  if (!callee || suffix?.type !== "call_suffix" || other.length) return;
   const [argumentsNode, ...trailing] = children(suffix);
   if (argumentsNode?.type !== "value_arguments" || trailing.length) return;
+  return { callee, args: children(argumentsNode, "value_argument") };
+}
+
+function callShape(node: SyntaxNode): { name: string; qualifier?: string; key: string } | undefined {
+  const call = callSyntax(node);
+  if (!call) return;
+  const { callee, args } = call;
   let name: string;
   let qualifier: string | undefined;
   if (callee.type === "simple_identifier") {
@@ -98,9 +115,148 @@ function callShape(node: SyntaxNode): { name: string; qualifier?: string; key: s
     qualifier = target.text;
     name = member.text;
   } else return;
-  const args = children(argumentsNode, "value_argument");
   const labels = args.map((arg) => arg.childForFieldName("name")?.text ?? "_");
-  return { name, qualifier, key: signature(name, labels), args };
+  return { name, qualifier, key: signature(name, labels) };
+}
+
+function expressionValue(node: SyntaxNode | null): SyntaxNode | null {
+  while (node) {
+    if (node.type === "try_expression" || node.type === "await_expression") {
+      node = node.childForFieldName("expr");
+    } else if (node.type === "postfix_expression" && node.childForFieldName("operation")?.type === "bang") {
+      node = node.childForFieldName("target");
+    } else if (node.type === "navigation_expression" && /^\.[01]$/.test(node.childForFieldName("suffix")?.text ?? "")) {
+      node = node.childForFieldName("target");
+    } else return node;
+  }
+  return null;
+}
+
+function literalString(node: SyntaxNode | null): string | undefined {
+  if (node?.type === "line_string_literal") return /^"([^"\\\r\n]*)"$/.exec(node.text)?.[1];
+}
+
+function foundationCall(value: SyntaxNode | null) {
+  const node = expressionValue(value);
+  const call = node && callSyntax(node);
+  if (!node || !call) return;
+  const spelling = call.callee.text.replace(/\s/g, "");
+  const name = spelling.replace(/^Foundation\./, "");
+  return { node, name, lookupName: spelling.split(".")[0], args: call.args,
+    labels: call.args.map(arg => arg.childForFieldName("name")?.text) };
+}
+
+function literalHttpPath(value: SyntaxNode | null): SwiftHttpPath | undefined {
+  const call = foundationCall(value);
+  if (call?.name !== "URL" || call.labels.join(",") !== "string") return;
+  const text = literalString(call.args[0].childForFieldName("value"));
+  if (!text) return;
+  const match = /^https?:\/\/[^\s/?#\\]+(\/[^\s?#\\]*)?(?:\?[^\s#]*)?$/.exec(text);
+  if (!match) return;
+  const path = match[1] ?? "/";
+  if (!isStaticHttpPath(path)) return;
+  try {
+    const url = new URL(text);
+    if (url.hostname && !url.username && !url.password && url.pathname === path) {
+      return { path, requiredNames: [call.lookupName, "URL.init"] };
+    }
+  } catch {
+    return;
+  }
+}
+
+function forgetReferences(node: SyntaxNode | null, forget: (name: string) => void): void {
+  if (!node) return;
+  if (node.type === "simple_identifier") forget(node.text);
+  for (const child of children(node)) forgetReferences(child, forget);
+}
+
+function swiftHttpFacts(body: SyntaxNode, declaration: Declaration): SwiftHttpFact[] {
+  const urls = new Map<string, SwiftHttpPath>();
+  const requests = new Map<string, SwiftHttpPath & { method: string }>();
+  const facts: SwiftHttpFact[] = [];
+  const forget = (name: string) => {
+    urls.delete(name);
+    requests.delete(name);
+  };
+  const pathFor = (node: SyntaxNode | null) => node?.type === "simple_identifier" ? urls.get(node.text) : literalHttpPath(node);
+  const requestFor = (value: SyntaxNode | null) => {
+    if (value?.type === "simple_identifier") return requests.get(value.text);
+    const call = foundationCall(value);
+    if (call?.name !== "URLRequest" || call.labels.join(",") !== "url") return;
+    const path = pathFor(call.args[0].childForFieldName("value"));
+    if (path) return { path: path.path, method: "GET", requiredNames: [...path.requiredNames, call.lookupName, "URLRequest.init"] };
+  };
+  for (const statement of children(children(body, "statements")[0] ?? body)) {
+    if (statement.type === "guard_statement") {
+      const [binding, name, value, otherwise, block, ...rest] = children(statement);
+      const path = binding?.text === "let" && name?.type === "simple_identifier" && otherwise?.type === "else" &&
+        block?.type === "statements" && !rest.length ? literalHttpPath(value) : undefined;
+      forgetReferences(statement, forget);
+      if (path) urls.set(name.text, path);
+      continue;
+    }
+    if (statement.type === "assignment") {
+      const target = statement.childForFieldName("target")?.text.replace(/\s/g, "");
+      const field = /^(\w+)\.(httpMethod|httpBody)$/.exec(target ?? "");
+      const result = statement.childForFieldName("result");
+      if (field && statement.childForFieldName("operator")?.text === "=") {
+        const [, name, property] = field;
+        forgetReferences(result, forget);
+        const request = requests.get(name);
+        if (request && property === "httpMethod") {
+          const method = literalString(result);
+          if (method && httpMethods.has(method)) request.method = method;
+          else forget(name);
+        } else if (!request) forget(name);
+        continue;
+      }
+    }
+    const pattern = statement.type === "property_declaration" && children(statement, "pattern").length === 1
+      ? statement.childForFieldName("name") : null;
+    const name = pattern?.childForFieldName("bound_identifier")?.text;
+    const value = pattern ? statement.childForFieldName("value") :
+      statement.type === "control_transfer_statement" ? statement.childForFieldName("result") : statement;
+    const call = foundationCall(value);
+    const header = call && /^(\w+)\.(?:setValue|addValue)$/.exec(call.name);
+    if (call && header && requests.has(header[1]) && call.labels.join(",") === ",forHTTPHeaderField") {
+      const field = literalString(call.args[1].childForFieldName("value"))?.toLowerCase();
+      if (field === "content-type" || field === "accept") {
+        forgetReferences(call.args[0].childForFieldName("value"), forget);
+        continue;
+      }
+    }
+    let request;
+    if (call?.name === "URLSession.shared.data") {
+      const input = call.args[0]?.childForFieldName("value") ?? null;
+      const labels = call.labels.join(",");
+      const path = labels === "from" ? pathFor(input) : undefined;
+      request = path ? { ...path, method: "GET" } : labels === "for" ? requestFor(input) : undefined;
+    } else if (call?.name === "URLSession.shared.upload" && call.labels.join(",") === "for,from") {
+      forgetReferences(call.args[1].childForFieldName("value"), forget);
+      request = requestFor(call.args[0].childForFieldName("value"));
+    }
+    if (call && request) {
+      const operation = call.name.replace(".shared.", ".");
+      const requiredNames = [...new Set([...request.requiredNames, call.lookupName, operation])];
+      facts.push({ kind: "request", ...request, requiredNames,
+        file: declaration.node.path, line: location(call.node),
+        anchor: { node: declaration.node.id, operation: call.name } });
+      if (pattern) forgetReferences(pattern, forget);
+      continue;
+    }
+    const url = name ? literalHttpPath(value) : undefined;
+    const setup = name && call?.name === "URLRequest" ? requestFor(value) : undefined;
+    if (name && (url || setup)) {
+      forget(name);
+      if (url) urls.set(name, url);
+      if (setup) requests.set(name, setup);
+    } else {
+      // 지원하지 않는 분기, 재할당 또는 inout 사용 이후에는 이전 요청 값을 연결 근거로 쓰지 않는다.
+      forgetReferences(statement, forget);
+    }
+  }
+  return facts;
 }
 
 function parseCall(node: SyntaxNode, caller: Declaration, shadowed: Set<string>): Call | undefined {
@@ -115,9 +271,75 @@ function declarationSignature(methodName: SyntaxNode, parameters: SyntaxNode[]):
   ));
 }
 
+function boundNames(pattern: SyntaxNode): string[] {
+  return children(pattern).flatMap(node => node.type === "pattern" ? boundNames(node) :
+    node.type === "simple_identifier" ? [node.text] : []);
+}
+
+function unescapeIdentifier(name: string): string {
+  return name.replace(/^`([^`]+)`$/, "$1");
+}
+
+function fileOnlyDeclaration(node: SyntaxNode): boolean {
+  const modifiers = children(node, "modifiers")[0];
+  return Boolean(modifiers && children(modifiers, "visibility_modifier").some(modifier =>
+    modifier.text === "private" || modifier.text === "fileprivate"));
+}
+
+function extensionOverloads(body: SyntaxNode, fileOnly: boolean): FoundationShadow[] {
+  const overloads: FoundationShadow[] = [];
+  for (const member of children(body)) {
+    const name = unescapeIdentifier(member.childForFieldName("name")?.text ?? "");
+    const parameters = children(member, "parameter").map(parameter =>
+      unescapeIdentifier((parameter.childForFieldName("external_name") ?? parameter.childForFieldName("name"))?.text ?? ""));
+    // 타입 별칭이나 모듈을 해석하지 못하므로 같은 호출 형태를 제공하는 확장은 보수적으로 처리한다.
+    const [first, second] = parameters;
+    let key: string | undefined;
+    if (member.type === "function_declaration") {
+      if (name === "data" && (first === "from" || first === "for")) key = "URLSession.data";
+      if (name === "upload" && first === "for" && second === "from") key = "URLSession.upload";
+    } else if (member.type === "init_declaration") {
+      if (first === "string") key = "URL.init";
+      if (first === "url") key = "URLRequest.init";
+    }
+    if (key) overloads.push({ name: key, fileOnly: fileOnly || fileOnlyDeclaration(member) });
+  }
+  return overloads;
+}
+
+function declarationShadows(members: SyntaxNode[], fileOnly = false): FoundationShadow[] {
+  return members.flatMap(member => {
+    if (member.type === "import_declaration") {
+      if (!member.children.some(node => node && scopedImportKinds.has(node.type))) return [];
+      const identifier = children(member, "identifier")[0];
+      const names = identifier ? children(identifier, "simple_identifier").map(node => unescapeIdentifier(node.text)) : [];
+      const imported = names.at(-1);
+      return names.length > 1 && names[0] !== "Foundation" && imported && foundationNames.has(imported)
+        ? [{ name: imported, fileOnly: true }] : [];
+    }
+    const extension = member.childForFieldName("declaration_kind")?.type === "extension";
+    const privateMember = fileOnly || fileOnlyDeclaration(member);
+    const names = member.type === "property_declaration" ? children(member, "pattern").flatMap(boundNames) :
+      extension ? [] : [member.childForFieldName("name")?.text ?? ""];
+    const shadows = names.map(unescapeIdentifier).filter(name => foundationNames.has(name))
+      .map(name => ({ name, fileOnly: privateMember }));
+    if (member.type === "class_declaration" || member.type === "protocol_declaration") {
+      const body = member.childForFieldName("body");
+      if (body) {
+        shadows.push(...declarationShadows(children(body), privateMember));
+        if (extension) shadows.push(...extensionOverloads(body, privateMember));
+      }
+    }
+    return shadows;
+  });
+}
+
 function extractFile(parser: SwiftParser, path: string, text: string, digest: string): SwiftFileFacts {
   const ambiguousMembers: AmbiguousMember[] = [];
-  const graph: SwiftFileFacts = { ...emptyGraph(), path, digest, calls: [], declarations: [], ambiguousMembers };
+  const http: SwiftHttpFact[] = [];
+  const shadows: FoundationShadow[] = [];
+  const graph: SwiftFileFacts = { ...emptyGraph(), path, digest, calls: [], declarations: [], ambiguousMembers, http,
+    foundationShadows: shadows };
   const nodeIds = new Map<string, number>();
 
   function addNode(node: CodeNode, parent?: CodeNode): void {
@@ -133,6 +355,10 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
   const tree = parser.parse(text);
   try {
     if (tree.rootNode.hasError) graph.syntaxIssues++;
+    const fileMembers = children(tree.rootNode);
+    const hasFoundation = fileMembers.some(member => member.type === "import_declaration" && /^import\s+Foundation$/.test(member.text));
+    shadows.push(...declarationShadows(fileMembers));
+    const httpEnabled = hasFoundation && !tree.rootNode.hasError;
     for (const type of children(tree.rootNode, "class_declaration")) {
       const name = type.childForFieldName("name");
       const body = type.childForFieldName("body");
@@ -178,6 +404,11 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
         if (!method.hasError) graph.declarations.push(declaration);
         if (methodBody.hasError) continue;
         const { shadowed, expressions } = callSiteEvidence(method, methodBody, type, body);
+        if (httpEnabled && methodBody.text.includes("URLSession")) {
+          const shadowedFoundationNames = new Set([...shadowed].map(unescapeIdentifier));
+          http.push(...swiftHttpFacts(methodBody, declaration).filter(fact =>
+            !fact.requiredNames.some(name => shadowedFoundationNames.has(name))));
+        }
         for (const expression of expressions) {
           const call = parseCall(expression, declaration, shadowed);
           if (call) graph.calls.push(call);
@@ -286,14 +517,15 @@ export async function collectSwiftFacts(
   for (const [path, filename] of files) {
     if (!isSwiftSource(path)) continue;
     const cached = previous.get(path);
-    if (cached && !changedPaths.has(path)) {
-      facts.push(cached);
+    const current = cached?.foundationShadows && cached.http ? cached : undefined;
+    if (current && !changedPaths.has(path)) {
+      facts.push(current);
       continue;
     }
     const text = sources.read ? await sources.read(path) : await readSource(root, filename);
     const digest = createHash("sha256").update(text).digest("hex");
-    if (cached?.digest === digest) {
-      facts.push(cached);
+    if (current?.digest === digest) {
+      facts.push(current);
     } else {
       parser ??= await swiftParser();
       facts.push(extractFile(parser, path, text, digest));
@@ -305,6 +537,19 @@ export async function collectSwiftFacts(
 
 export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph {
   const graph = emptyGraph();
+  const shadows = new Map<string, (FoundationShadow & { file: string })[]>();
+  for (const file of snapshot.files) {
+    for (const shadow of file.foundationShadows ?? []) {
+      const matches = shadows.get(shadow.name) ?? [];
+      matches.push({ ...shadow, file: file.path });
+      shadows.set(shadow.name, matches);
+    }
+  }
+  // 상속과 extension이 다른 파일에서 이름을 제공할 수 있어 모듈을 구별할 근거가 없으면 연결을 보류한다.
+  graph.http = snapshot.files.flatMap(file => (file.http ?? [])
+    .filter(fact => fact.requiredNames && !fact.requiredNames.some(name => shadows.get(name)?.some(shadow =>
+      !shadow.fileOnly || shadow.file === fact.file)))
+    .map(({ requiredNames, ...fact }) => fact));
   const declarations = new Map<string, Declaration[]>();
   const topLevelTypes = new Map<string, CodeNode[]>();
   const ambiguousMembers = new Map<string, Set<string>>();

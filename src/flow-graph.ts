@@ -153,11 +153,13 @@ export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): R
     if (location.line !== undefined) {
       const callers = graph.callsAt.get(key(location.path, location.line));
       const anchors = new Map<string, CodeNode>();
+      const operation = location.path.endsWith(".swift")
+        ? location.symbol?.replace(/^Foundation\.(?=URLSession\.shared\.)/, "") : location.symbol;
       for (const fact of entry.graph.http ?? []) {
         if (fact.file !== location.path || fact.line !== location.line || !fact.anchor) continue;
         const node = graph.nodes.get(fact.anchor.node);
         if (node?.path === location.path &&
-            (!location.symbol || location.symbol === node.label || location.symbol === fact.anchor.operation)) {
+            (!location.symbol || candidates.includes(node) || operation === fact.anchor.operation)) {
           anchors.set(node.id, node);
         }
       }

@@ -269,6 +269,17 @@ async function handle(line, client) {
         const target = { repository: "repo", path: "PhotoSample/Domain/Policy/PhotoSizePolicy.swift", symbol: "acceptsFile(bytes:)", line: 4 };
         let output = { title: "사진 첨부 흐름", start: scenario === "invalid" ? { ...start, path: "../outside.swift" } : start,
           segments: [{ kind: "call", from: start, to: target }] };
+        if (scenario === "swift-http") {
+          const client = (symbol, line) => ({ repository: "photo-swift", path: "src/PhotoSender.swift", symbol, line });
+          const attach = client("attachPhoto(_:)", 3), send = client("sendPhoto(_:)", 6);
+          const receive = { repository: "photo-backend", path: "src/routes.ts", symbol: "receivePhoto", line: 3 };
+          output = { title: "Swift 사진 첨부와 전송", start: attach, segments: [
+            { kind: "call", from: attach, to: send },
+            { kind: "request", from: send, to: receive, request: client("URLSession.shared.upload", 11),
+              route: { ...receive, symbol: "app.post", line: 4 } },
+            { kind: "response", from: receive, to: client("sendPhoto", 11), requestSegment: 1, label: "202 Accepted" },
+          ] };
+        }
         if (scenario.startsWith("http-")) {
           const client = (symbol, line) => ({ repository: "photo-client", path: "src/photo.ts", symbol, line });
           const backend = (symbol, line) => ({ repository: "photo-backend", path: "src/routes.ts", symbol, line });

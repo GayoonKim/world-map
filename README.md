@@ -59,6 +59,7 @@ World Map은 마무리 대기 중인 PR을 10초마다 확인합니다. 재실�
 ## 지원 범위
 
 - Swift에서 소스 선언과 직접 호출을 볼 수 있습니다.
+- 질문별 흐름에서는 Swift의 `URLSession.shared`에 있는 `data(from:)`, `data(for:)`, `upload(for:from:)`를 지원합니다. 같은 함수에서 URL 경로와 HTTP 메서드를 확인할 수 있으면 등록된 Express 라우트에 연결합니다. Swift 이름이나 서버 대상이 모호하면 확인된 구간까지 표시합니다.
 - TypeScript와 JavaScript에서는 이름 있는 최상위 함수, 호출 대상을 확인할 수 있는 정적 메서드와 일부 객체 메서드를 연결합니다. 같은 파일 안의 선언과 저장소 안의 상대 경로 import를 따라갑니다. JavaScript는 ESM import를 지원하며, TypeScript는 `.tsx` 파일과 연결된 함수 원문을 열 수 있습니다.
 - 로컬 패키지의 첫 지도는 Node.js 22와 OpenSSL 3 런타임을 갖춘 Mac의 Chrome에서 확인했습니다. LadybugDB의 바이너리는 macOS와 Linux의 ARM64 및 x64, Windows x64용으로 제공됩니다. npm 설치 시 선택 의존성을 포함하세요.
 
