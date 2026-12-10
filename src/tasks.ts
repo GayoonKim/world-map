@@ -220,7 +220,7 @@ function taskPreparation(entry: TaskEntry, folder: string, id: string, phaseId?:
     throw new Error("공통 계획에 수정 대상과 기준 커밋을 지정한 뒤 다시 시도해 주세요.");
   }
   const selected = phaseId === undefined ? plan.phases.map(phase => phase.id) : [phaseId];
-  for (const id of selected) phaseSequence(plan, entry.phases, id);
+  const phases = selected.map(id => phaseSequence(plan, entry.phases, id).at(-1)!);
   const planVersion = phaseId === undefined ? entry.planVersion : entry.phaseVersions?.get(phaseId);
   if (!planVersion) throw new Error("최신 구현 계획을 확인해 주세요.");
   const shared = plan.implementation.map(target => ({
@@ -230,7 +230,16 @@ function taskPreparation(entry: TaskEntry, folder: string, id: string, phaseId?:
     ...target, phaseId: id, path: "worldmap-phase-" + createHash("sha256").update(id).digest("hex") + "/" + target.path,
   }));
   const split = plan.delivery === "separate";
-  const targets = split ? selected.flatMap(separate) : shared;
+  const targets = split ? phases.flatMap(({ id, workspaces }) => {
+    const available = separate(id);
+    if (workspaces === undefined && available.length === 1) return available;
+    if (workspaces === undefined) throw new Error(`세부 계획 ${id}에 수정할 작업 공간을 지정해 주세요.`);
+    const scoped = available.filter(target => workspaces.includes(target.id));
+    if (scoped.length !== workspaces.length) {
+      throw new Error(`세부 계획 ${id}의 작업 공간을 공통 계획의 수정 대상과 대조해 주세요.`);
+    }
+    return scoped;
+  }) : shared;
   const otherLayoutPaths = (split ? shared : plan.phases.flatMap(phase => separate(phase.id))).map(target => target.path);
   if (split && shared.some(space => targets.some(target =>
       target.path === space.path || target.path.startsWith(space.path + "/") || space.path.startsWith(target.path + "/")))) {

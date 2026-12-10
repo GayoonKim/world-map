@@ -52,6 +52,7 @@ export interface TaskReviewAlternative {
 export interface PhasePlan {
   id: string;
   summary: string;
+  workspaces?: string[];
   changes: Change[];
 }
 
@@ -254,7 +255,11 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
     return { id: text(item.id, `${at}.id`), reason: text(item.reason, `${at}.reason`),
       ...(pullRequests === undefined ? {} : { pullRequests }) };
   });
-  return { id, summary: text(data.summary, "세부 계획 설명"), changes };
+  const workspaces = data.workspaces === undefined ? undefined : list(data.workspaces, "세부 계획의 작업 공간", text);
+  if (workspaces && (!workspaces.length || new Set(workspaces).size !== workspaces.length)) {
+    throw new Error("세부 계획의 작업 공간을 하나 이상 지정하고 중복을 제거해 주세요.");
+  }
+  return { id, summary: text(data.summary, "세부 계획 설명"), workspaces, changes };
 }
 
 export function phaseOrder(task: TaskPlan, id: string): PhaseRef[] {
