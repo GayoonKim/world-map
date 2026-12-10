@@ -1,5 +1,12 @@
 import type { HttpConnection, HttpFact } from "./graph.js";
 
+export const httpMethods = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
+
+export function isStaticHttpPath(path: string): boolean {
+  return path.length <= 1024 && /^\/(?:[\w.~\-]+(?:\/[\w.~\-]+)*\/?)?$/.test(path) &&
+    !path.split("/").some(segment => segment === "." || segment === "..");
+}
+
 export function matchHttp(repositories: { id: string; facts: HttpFact[] }[]): HttpConnection[] {
   const routes = new Map<string, Set<string>>();
   for (const { id, facts } of repositories) {

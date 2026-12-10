@@ -2,6 +2,7 @@ import { createHash } from "node:crypto";
 import { extname } from "node:path";
 import ts from "typescript";
 import type { HttpFact } from "./graph.js";
+import { httpMethods, isStaticHttpPath } from "./group.js";
 import { isJavaScriptSource, isScriptSource, readSource } from "./sources.js";
 import { fileCallables } from "./typescript.js";
 
@@ -11,16 +12,13 @@ export interface HttpFileFacts {
   facts: HttpFact[];
 }
 
-const methods = new Set(["GET", "POST", "PUT", "PATCH", "DELETE", "HEAD", "OPTIONS"]);
-
 function literal(node: ts.Node | undefined): string | undefined {
   return node && (ts.isStringLiteral(node) || ts.isNoSubstitutionTemplateLiteral(node)) ? node.text : undefined;
 }
 
 function staticPath(node: ts.Node | undefined): string | undefined {
   const path = literal(node);
-  return path && path.length <= 1024 && /^\/(?:[\w.~\-]+(?:\/[\w.~\-]+)*\/?)?$/.test(path) &&
-    !path.split("/").some((segment) => segment === "." || segment === "..") ? path : undefined;
+  return path && isStaticHttpPath(path) ? path : undefined;
 }
 
 function requestMethod(node: ts.Expression | undefined): string | undefined {
@@ -33,7 +31,7 @@ function requestMethod(node: ts.Expression | undefined): string | undefined {
     const name = ts.isIdentifier(item.name) ? item.name.text : literal(item.name);
     if (name !== "method") continue;
     const value = literal(item.initializer);
-    if (!value || !methods.has(value)) return;
+    if (!value || !httpMethods.has(value)) return;
     method = value;
   }
   return method;
@@ -82,7 +80,7 @@ export function extractHttpFacts(path: string, text: string): { facts: HttpFact[
   const facts: HttpFact[] = [];
   function add(kind: HttpFact["kind"], method: string | undefined, node: ts.CallExpression, owner?: string, operation?: string) {
     const route = staticPath(node.arguments[0]);
-    if (!route || !method || !methods.has(method)) return;
+    if (!route || !method || !httpMethods.has(method)) return;
     const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
     const anchor = owner && operation ? { node: owner, operation } : undefined;
     facts.push({ kind, method, path: route, file: path, line, ...(anchor ? { anchor } : {}) });

@@ -10,7 +10,7 @@ const httpFileId = (path: string) => "http-file:" + path;
 
 function resolveGraph(snapshot: SourceSnapshot): Graph {
   const graph = resolveSwiftGraph(snapshot);
-  graph.http = snapshot.httpFiles.flatMap((file) => file.facts);
+  graph.http = [...(graph.http ?? []), ...snapshot.httpFiles.flatMap((file) => file.facts)];
   for (const file of snapshot.httpFiles) {
     graph.nodes.push({ id: httpFileId(file.path), kind: "file", label: basename(file.path), path: file.path, line: 1 });
   }

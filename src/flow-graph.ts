@@ -157,7 +157,7 @@ export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): R
         if (fact.file !== location.path || fact.line !== location.line || !fact.anchor) continue;
         const node = graph.nodes.get(fact.anchor.node);
         if (node?.path === location.path &&
-            (!location.symbol || location.symbol === node.label || location.symbol === fact.anchor.operation)) {
+            (!location.symbol || candidates.includes(node) || location.symbol === fact.anchor.operation)) {
           anchors.set(node.id, node);
         }
       }
