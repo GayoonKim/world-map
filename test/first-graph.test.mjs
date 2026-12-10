@@ -15,7 +15,7 @@ import { chromium } from "playwright-core";
 import { matchHttp } from "../dist/group.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
-import { analyzeSwift, collectSwiftFacts } from "../dist/swift.js";
+import { analyzeSwift, collectSwiftFacts, resolveSwiftGraph } from "../dist/swift.js";
 import { startEventStreamProxy } from "./support/event-stream-proxy.mjs";
 
 const photoRegion = "PhotoSample";
@@ -230,6 +230,64 @@ test("Swift URLSession은 확인한 메서드와 경로를 소속 함수에 연�
   const reused = await collectSwiftFacts("", sources, { previous: upgraded.snapshot, changedPaths: [] });
   assert.equal(reused.parsedFiles, 0);
   assert.equal(reads, 2);
+});
+
+test("Swift HTTP 연결은 같은 모듈의 이름 가림을 증분 분석과 캐시 복원에서 반영한다", async () => {
+  const main = "PhotoSender.swift";
+  const shadow = "MockSession.swift";
+  const sources = new Map([[main, [
+    "import Foundation", "struct PhotoSender {",
+    "  func localOrNetwork() async throws -> Data {",
+    '    return try await URLSession.shared.data(from: URL(string: "https://photos.example.invalid/status")!).0',
+    "  }", "  func explicitNetwork() async throws -> Data {",
+    '    return try await Foundation.URLSession.shared.data(from: Foundation.URL(string: "https://photos.example.invalid/details")!).0',
+    "  }", "}",
+  ].join("\n")]]);
+  const inputs = () => ({
+    files: new Map([...sources.keys()].map(name => [name, name])),
+    rulePaths: [],
+    read: async name => sources.get(name),
+  });
+  const paths = snapshot => resolveSwiftGraph(snapshot).http.map(fact => fact.path);
+  const initial = await collectSwiftFacts("", inputs());
+  assert.deepEqual(paths(initial.snapshot), ["/status", "/details"]);
+  const legacy = { ...initial.snapshot, files: initial.snapshot.files.map(file => ({ ...file, foundationShadows: undefined,
+    http: file.http.map(({ requiredNames, ...fact }) => fact) })) };
+  assert.deepEqual(paths(legacy), []);
+  const upgraded = await collectSwiftFacts("", inputs(), { previous: legacy, changedPaths: [] });
+  assert.equal(upgraded.parsedFiles, 1);
+  assert.deepEqual(paths(upgraded.snapshot), ["/status", "/details"]);
+
+  const fixture = "struct StubSession { static let shared = StubSession() }";
+  for (const declaration of [
+    "typealias URLSession = StubSession",
+    "extension PhotoSender { typealias URLSession = StubSession }",
+    "class SessionOwner { typealias URLSession = StubSession }",
+  ]) {
+    sources.set(shadow, fixture + "\n" + declaration);
+    const updated = await collectSwiftFacts("", inputs(), { previous: upgraded.snapshot, changedPaths: [shadow] });
+    assert.equal(updated.parsedFiles, 1);
+    assert.deepEqual(paths(updated.snapshot), ["/details"]);
+    const fresh = await collectSwiftFacts("", inputs());
+    assert.deepEqual(paths(fresh.snapshot), paths(updated.snapshot));
+    const restored = await collectSwiftFacts("", inputs(), { previous: updated.snapshot, changedPaths: [] });
+    assert.equal(restored.parsedFiles, 0);
+    assert.deepEqual(paths(restored.snapshot), ["/details"]);
+    sources.delete(shadow);
+    const removed = await collectSwiftFacts("", inputs(), { previous: updated.snapshot, changedPaths: [shadow] });
+    assert.equal(removed.parsedFiles, 0);
+    assert.deepEqual(paths(removed.snapshot), ["/status", "/details"]);
+  }
+  sources.set(shadow, fixture + "\nprivate typealias URLSession = StubSession");
+  const filePrivate = await collectSwiftFacts("", inputs(), { previous: upgraded.snapshot, changedPaths: [shadow] });
+  assert.deepEqual(paths(filePrivate.snapshot), ["/status", "/details"]);
+  sources.set(shadow, [
+    "import Foundation", "typealias SessionAlias = Foundation.URLSession", "extension SessionAlias {",
+    "  func data(from url: URL) async throws -> (Data, URLResponse) { fatalError() }", "}",
+  ].join("\n"));
+  const overloaded = await collectSwiftFacts("", inputs(), { previous: filePrivate.snapshot, changedPaths: [shadow] });
+  assert.equal(overloaded.parsedFiles, 1);
+  assert.deepEqual(paths(overloaded.snapshot), []);
 });
 
 test("제품 실행 명령이 현재 Git 저장소의 첫 그래프와 브라우저 주소를 준비한다", { timeout: 20_000 }, async (t) => {

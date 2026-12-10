@@ -61,6 +61,10 @@ const swiftTypeKinds = new Set(["class", "struct", "enum", "actor"]);
 type Declaration = { node: CodeNode; type: CodeNode; staticMember: boolean; filePrivate: boolean };
 type Call = { caller: Declaration; qualifier?: string; signature: string; line: number };
 type AmbiguousMember = { owner: string; name: string };
+type FoundationShadow = { name: string; fileOnly: boolean };
+type SwiftHttpFact = HttpFact & { requiredNames: string[] };
+type SwiftHttpPath = { path: string; requiredNames: string[] };
+const foundationNames = new Set(["URL", "URLRequest", "URLSession", "Foundation"]);
 
 export interface SwiftFileFacts extends Graph {
   path: string;
@@ -68,6 +72,8 @@ export interface SwiftFileFacts extends Graph {
   calls: Call[];
   declarations: Declaration[];
   ambiguousMembers?: AmbiguousMember[];
+  http?: SwiftHttpFact[];
+  foundationShadows?: FoundationShadow[];
 }
 
 export interface SwiftSnapshot {
@@ -132,11 +138,13 @@ function foundationCall(value: SyntaxNode | null) {
   const node = expressionValue(value);
   const call = node && callSyntax(node);
   if (!node || !call) return;
-  const name = call.callee.text.replace(/\s/g, "").replace(/^Foundation\./, "");
-  return { node, name, args: call.args, labels: call.args.map(arg => arg.childForFieldName("name")?.text) };
+  const spelling = call.callee.text.replace(/\s/g, "");
+  const name = spelling.replace(/^Foundation\./, "");
+  return { node, name, lookupName: spelling.split(".")[0], args: call.args,
+    labels: call.args.map(arg => arg.childForFieldName("name")?.text) };
 }
 
-function literalHttpPath(value: SyntaxNode | null): string | undefined {
+function literalHttpPath(value: SyntaxNode | null): SwiftHttpPath | undefined {
   const call = foundationCall(value);
   if (call?.name !== "URL" || call.labels.join(",") !== "string") return;
   const text = literalString(call.args[0].childForFieldName("value"));
@@ -147,7 +155,9 @@ function literalHttpPath(value: SyntaxNode | null): string | undefined {
   if (!isStaticHttpPath(path)) return;
   try {
     const url = new URL(text);
-    if (url.hostname && !url.username && !url.password && url.pathname === path) return path;
+    if (url.hostname && !url.username && !url.password && url.pathname === path) {
+      return { path, requiredNames: [call.lookupName, "URL.init"] };
+    }
   } catch {
     return;
   }
@@ -159,10 +169,10 @@ function forgetReferences(node: SyntaxNode | null, forget: (name: string) => voi
   for (const child of children(node)) forgetReferences(child, forget);
 }
 
-function swiftHttpFacts(body: SyntaxNode, owner: CodeNode): HttpFact[] {
-  const urls = new Map<string, string>();
-  const requests = new Map<string, { path: string; method: string }>();
-  const facts: HttpFact[] = [];
+function swiftHttpFacts(body: SyntaxNode, declaration: Declaration): SwiftHttpFact[] {
+  const urls = new Map<string, SwiftHttpPath>();
+  const requests = new Map<string, SwiftHttpPath & { method: string }>();
+  const facts: SwiftHttpFact[] = [];
   const forget = (name: string) => {
     urls.delete(name);
     requests.delete(name);
@@ -173,7 +183,7 @@ function swiftHttpFacts(body: SyntaxNode, owner: CodeNode): HttpFact[] {
     const call = foundationCall(value);
     if (call?.name !== "URLRequest" || call.labels.join(",") !== "url") return;
     const path = pathFor(call.args[0].childForFieldName("value"));
-    if (path) return { path, method: "GET" };
+    if (path) return { path: path.path, method: "GET", requiredNames: [...path.requiredNames, call.lookupName, "URLRequest.init"] };
   };
   for (const statement of children(children(body, "statements")[0] ?? body)) {
     if (statement.type === "guard_statement") {
@@ -219,14 +229,17 @@ function swiftHttpFacts(body: SyntaxNode, owner: CodeNode): HttpFact[] {
       const input = call.args[0]?.childForFieldName("value") ?? null;
       const labels = call.labels.join(",");
       const path = labels === "from" ? pathFor(input) : undefined;
-      request = path ? { path, method: "GET" } : labels === "for" ? requestFor(input) : undefined;
+      request = path ? { ...path, method: "GET" } : labels === "for" ? requestFor(input) : undefined;
     } else if (call?.name === "URLSession.shared.upload" && call.labels.join(",") === "for,from") {
       forgetReferences(call.args[1].childForFieldName("value"), forget);
       request = requestFor(call.args[0].childForFieldName("value"));
     }
     if (call && request) {
-      facts.push({ kind: "request", ...request, file: owner.path, line: location(call.node),
-        anchor: { node: owner.id, operation: call.name } });
+      const operation = call.name.replace(".shared.", ".");
+      const requiredNames = [...new Set([...request.requiredNames, call.lookupName, operation])];
+      facts.push({ kind: "request", ...request, requiredNames,
+        file: declaration.node.path, line: location(call.node),
+        anchor: { node: declaration.node.id, operation: call.name } });
       if (pattern) forgetReferences(pattern, forget);
       continue;
     }
@@ -256,10 +269,60 @@ function declarationSignature(methodName: SyntaxNode, parameters: SyntaxNode[]):
   ));
 }
 
+function boundNames(pattern: SyntaxNode): string[] {
+  return children(pattern).flatMap(node => node.type === "pattern" ? boundNames(node) :
+    node.type === "simple_identifier" ? [node.text] : []);
+}
+
+function fileOnlyDeclaration(node: SyntaxNode): boolean {
+  return /\b(?:private|fileprivate)\b/.test(children(node, "modifiers")[0]?.text ?? "");
+}
+
+function extensionOverloads(body: SyntaxNode, fileOnly: boolean): FoundationShadow[] {
+  const overloads: FoundationShadow[] = [];
+  for (const member of children(body)) {
+    const name = member.childForFieldName("name")?.text;
+    const parameters = children(member, "parameter").map(parameter =>
+      (parameter.childForFieldName("external_name") ?? parameter.childForFieldName("name"))?.text);
+    // 타입 별칭이나 모듈을 해석하지 못하므로 같은 호출 형태를 제공하는 확장은 보수적으로 처리한다.
+    const [first, second] = parameters;
+    let key: string | undefined;
+    if (member.type === "function_declaration") {
+      if (name === "data" && (first === "from" || first === "for")) key = "URLSession.data";
+      if (name === "upload" && first === "for" && second === "from") key = "URLSession.upload";
+    } else if (member.type === "init_declaration") {
+      if (first === "string") key = "URL.init";
+      if (first === "url") key = "URLRequest.init";
+    }
+    if (key) overloads.push({ name: key, fileOnly: fileOnly || fileOnlyDeclaration(member) });
+  }
+  return overloads;
+}
+
+function declarationShadows(members: SyntaxNode[], fileOnly = false): FoundationShadow[] {
+  return members.flatMap(member => {
+    const extension = member.childForFieldName("declaration_kind")?.type === "extension";
+    const privateMember = fileOnly || fileOnlyDeclaration(member);
+    const names = member.type === "property_declaration" ? children(member, "pattern").flatMap(boundNames) :
+      extension ? [] : [member.childForFieldName("name")?.text ?? ""];
+    const shadows = names.filter(name => foundationNames.has(name)).map(name => ({ name, fileOnly: privateMember }));
+    if (member.type === "class_declaration" || member.type === "protocol_declaration") {
+      const body = member.childForFieldName("body");
+      if (body) {
+        shadows.push(...declarationShadows(children(body), privateMember));
+        if (extension) shadows.push(...extensionOverloads(body, privateMember));
+      }
+    }
+    return shadows;
+  });
+}
+
 function extractFile(parser: SwiftParser, path: string, text: string, digest: string): SwiftFileFacts {
   const ambiguousMembers: AmbiguousMember[] = [];
-  const http: HttpFact[] = [];
-  const graph: SwiftFileFacts = { ...emptyGraph(), path, digest, calls: [], declarations: [], ambiguousMembers, http };
+  const http: SwiftHttpFact[] = [];
+  const shadows: FoundationShadow[] = [];
+  const graph: SwiftFileFacts = { ...emptyGraph(), path, digest, calls: [], declarations: [], ambiguousMembers, http,
+    foundationShadows: shadows };
   const nodeIds = new Map<string, number>();
 
   function addNode(node: CodeNode, parent?: CodeNode): void {
@@ -277,12 +340,8 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
     if (tree.rootNode.hasError) graph.syntaxIssues++;
     const fileMembers = children(tree.rootNode);
     const hasFoundation = fileMembers.some(member => member.type === "import_declaration" && /^import\s+Foundation$/.test(member.text));
-    const foundationNames = ["URL", "URLRequest", "URLSession", "Foundation"];
-    const shadowsFoundation = (members: SyntaxNode[]) => members.some(member => {
-      const name = member.childForFieldName("name");
-      return name && foundationNames.includes(name.childForFieldName("bound_identifier")?.text ?? name.text);
-    });
-    const httpEnabled = hasFoundation && !tree.rootNode.hasError && !shadowsFoundation(fileMembers);
+    shadows.push(...declarationShadows(fileMembers));
+    const httpEnabled = hasFoundation && !tree.rootNode.hasError;
     for (const type of children(tree.rootNode, "class_declaration")) {
       const name = type.childForFieldName("name");
       const body = type.childForFieldName("body");
@@ -304,7 +363,6 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
         kind: "type", label: name.text, path, line: location(type),
       };
       addNode(typeNode, file);
-      const httpMethodsEnabled = httpEnabled && !shadowsFoundation(children(body));
       for (const method of children(body, "function_declaration")) {
         const methodBody = method.childForFieldName("body");
         const identity = swiftMethod(path, name.text, method);
@@ -329,8 +387,9 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
         if (!method.hasError) graph.declarations.push(declaration);
         if (methodBody.hasError) continue;
         const { shadowed, expressions } = callSiteEvidence(method, methodBody, type, body);
-        if (httpMethodsEnabled && methodBody.text.includes("URLSession") && !foundationNames.some(name => shadowed.has(name))) {
-          http.push(...swiftHttpFacts(methodBody, node));
+        if (httpEnabled && methodBody.text.includes("URLSession")) {
+          http.push(...swiftHttpFacts(methodBody, declaration).filter(fact =>
+            !fact.requiredNames.some(name => shadowed.has(name))));
         }
         for (const expression of expressions) {
           const call = parseCall(expression, declaration, shadowed);
@@ -440,14 +499,15 @@ export async function collectSwiftFacts(
   for (const [path, filename] of files) {
     if (!isSwiftSource(path)) continue;
     const cached = previous.get(path);
-    if (cached?.http && !changedPaths.has(path)) {
-      facts.push(cached);
+    const current = cached?.foundationShadows && cached.http ? cached : undefined;
+    if (current && !changedPaths.has(path)) {
+      facts.push(current);
       continue;
     }
     const text = sources.read ? await sources.read(path) : await readSource(root, filename);
     const digest = createHash("sha256").update(text).digest("hex");
-    if (cached?.http && cached.digest === digest) {
-      facts.push(cached);
+    if (current?.digest === digest) {
+      facts.push(current);
     } else {
       parser ??= await swiftParser();
       facts.push(extractFile(parser, path, text, digest));
@@ -459,7 +519,19 @@ export async function collectSwiftFacts(
 
 export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph {
   const graph = emptyGraph();
-  graph.http = snapshot.files.flatMap(file => file.http ?? []);
+  const shadows = new Map<string, (FoundationShadow & { file: string })[]>();
+  for (const file of snapshot.files) {
+    for (const shadow of file.foundationShadows ?? []) {
+      const matches = shadows.get(shadow.name) ?? [];
+      matches.push({ ...shadow, file: file.path });
+      shadows.set(shadow.name, matches);
+    }
+  }
+  // 상속과 extension이 다른 파일에서 이름을 제공할 수 있어 모듈을 구별할 근거가 없으면 연결을 보류한다.
+  graph.http = snapshot.files.flatMap(file => (file.http ?? [])
+    .filter(fact => fact.requiredNames && !fact.requiredNames.some(name => shadows.get(name)?.some(shadow =>
+      !shadow.fileOnly || shadow.file === fact.file)))
+    .map(({ requiredNames, ...fact }) => fact));
   const declarations = new Map<string, Declaration[]>();
   const topLevelTypes = new Map<string, CodeNode[]>();
   const ambiguousMembers = new Map<string, Set<string>>();
