@@ -74,8 +74,11 @@ export interface TaskItem {
 }
 
 export interface TaskList { tasks: TaskItem[]; revision: number; error?: string }
+export type PhasePreview = { id: string; title: string; summary: string; changes: { id: string; reason: string }[] };
+
 export interface TaskPreview {
   review?: TaskReview;
+  phases?: PhasePreview[];
   pullReviews?: ReviewView[];
   planVersion?: string;
   error?: string;

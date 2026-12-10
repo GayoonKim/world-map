@@ -204,6 +204,9 @@ async function handle(line, client) {
       assert.match(text, /파일 경로와 함수명은 사용자가 코드 위치를 요청했거나/);
       const taskPlan = thread.cwd === project ? undefined
         : JSON.parse(await readFile(join(thread.cwd, "worldmap-task.json"), "utf8"));
+      const phaseContext = taskPlan?.phases.find(({ id, title, file }) => text.includes(
+        `현재 선택한 세부 계획은 ${JSON.stringify(title)} (${JSON.stringify(id)})입니다. 이번 질문을 해석할 때 작업 폴더의 ${JSON.stringify(file)}을 참고하세요.`));
+      thread.phaseId = phaseContext?.id;
       thread.hasReviewInstructions = true;
       assert.match(text, /설명형 공통 계획은 schemaVersion 2/);
       assert.match(text, /path에는 app처럼 작업 폴더 안에서 해당 저장소의 전용 worktree를 만들 하위 폴더 이름/);
@@ -247,6 +250,12 @@ async function handle(line, client) {
       turn.items.push(user);
       notify("item/completed", { ...turnParams, item: user });
       notify("thread/tokenUsage/updated", { ...turnParams, tokenUsage: { modelContextWindow: 1_000, last: { totalTokens: 250 } } });
+      if (text.startsWith("선택 단계 검증 ")) {
+        assert.equal(thread.phaseId, text.slice("선택 단계 검증 ".length));
+        await record({ method: "phase-context", threadId: thread.id, phaseId: thread.phaseId });
+        await complete(thread, turn, `검증한 단계 ${thread.phaseId}`);
+        return;
+      }
       if (text === "검색 입력 개선 계획을 작성해 줘.") {
         assert.equal(thread.cwd, project);
         assert.ok(thread.hasReviewInstructions);

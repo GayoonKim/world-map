@@ -3,7 +3,7 @@ import { lstat, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs
 import { join } from "node:path";
 import { CodexPipe, RpcError, type Rpc } from "./codex.js";
 import { openStdio, type CodexTransport } from "./codex-transport.js";
-import { commonPlanName, parseTaskPlan } from "./plan.js";
+import { commonPlanName, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
 import { readSource } from "./sources.js";
 import type { TaskChatTarget } from "./tasks.js";
 import { approvalRequest, type Approval } from "./chat-approvals.js";
@@ -118,14 +118,25 @@ async function checkFolder(folder: string): Promise<{ dev: number; ino: number }
   return info;
 }
 
-async function checkTask(target: Target): Promise<{ dev: number; ino: number }> {
-  const identity = await checkFolder(target.folder);
+async function checkTask(target: Target, phaseId?: string) {
+  const { dev, ino } = await checkFolder(target.folder);
+  let plan;
   try {
     const data = await readSource(target.folder, join(target.folder, commonPlanName));
-    const plan = parseTaskPlan(JSON.parse(data));
-    if (plan.id === target.id) return { dev: identity.dev, ino: identity.ino };
+    plan = parseTaskPlan(JSON.parse(data));
   } catch {}
-  throw new Error("현재 작업의 공통 계획을 확인한 뒤 작업을 다시 선택해 주세요.");
+  if (plan?.id !== target.id) throw new Error("현재 작업의 공통 계획을 확인한 뒤 작업을 다시 선택해 주세요.");
+  if (phaseId === undefined) return { dev, ino };
+  try {
+    const phases = phaseOrder(plan, phaseId);
+    await Promise.all(phases.map(async ({ file, id }) => {
+      const data = await readSource(target.folder, join(target.folder, file));
+      parsePhasePlan(JSON.parse(data), id);
+    }));
+    return { dev, ino, phase: phases.at(-1) };
+  } catch {
+    throw new Error("현재 세부 계획을 확인한 뒤 단계를 다시 선택해 주세요.");
+  }
 }
 
 const answerInstructions = [
@@ -827,11 +838,11 @@ export class ChatService {
   }
 
   async send(target: Target | undefined, text: string, completionRequest: string | undefined,
-    planContext: { taskRoot?: string; reviewedPlan?: string }): Promise<void> {
+    planContext: { taskRoot?: string; reviewedPlan?: string; phaseId?: string }): Promise<void> {
     const state = this.session(target);
     if (state.running) throw new Error("Codex가 이 대화의 요청을 처리하고 있습니다.");
     await this.open(target);
-    const task = target && await checkTask(target);
+    const task = target && await checkTask(target, planContext.phaseId);
     const { connection, id: threadId } = state;
     if (state.running || !connection || !threadId) throw new Error("현재 대화에서 전송할 수 없습니다.");
     if (state.permissionUpdate) throw new Error("권한 변경을 확인한 뒤 메시지를 보내 주세요.");
@@ -853,8 +864,12 @@ export class ChatService {
       if (target && completionRequest) await this.notifyCompletion(completionRequest, target, { action: "start" }).catch(() => {});
       const planInstructions = reviewPlanInstructions(this.project, planContext.taskRoot, target);
       const planVersion = target && planContext.reviewedPlan === target.planVersion ? target.planVersion : undefined;
+      const phase = task?.phase;
+      const phaseInstructions = phase
+        ? `현재 선택한 세부 계획은 ${JSON.stringify(phase.title)} (${JSON.stringify(phase.id)})입니다. 이번 질문을 해석할 때 작업 폴더의 ${JSON.stringify(phase.file)}을 참고하세요.`
+        : "현재 선택한 세부 계획이 없습니다. 공통 계획을 기준으로 답하세요.";
       const instructions = [answerInstructions, planInstructions,
-        ...(target ? [implementationInstructions(this.project, target, planVersion), completionInstructions] : [])].join("\n\n");
+        ...(target ? [phaseInstructions, implementationInstructions(this.project, target, planVersion), completionInstructions] : [])].join("\n\n");
       if (state.instructions?.threadId !== threadId || state.instructions.text !== instructions) {
         await connection.request("thread/inject_items", {
           threadId,

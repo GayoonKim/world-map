@@ -13,17 +13,18 @@ function button(title: string, value: string, pressed: boolean, pick: () => void
   const element = document.createElement("button");
   element.type = "button";
   element.textContent = title;
-  element.value = value;
+  element.dataset.navigationKey = value;
   element.setAttribute("aria-pressed", String(pressed));
   element.addEventListener("click", pick);
   return element;
 }
 
 function replaceNavigation(container: HTMLElement, children: HTMLElement[]): void {
-  const focus = document.activeElement instanceof HTMLButtonElement && container.contains(document.activeElement)
-    ? document.activeElement.value : undefined;
+  const active = document.activeElement;
+  const focus = active instanceof HTMLElement && container.contains(active) ? active.dataset.navigationKey : undefined;
   container.replaceChildren(...children);
-  if (focus) Array.from(container.querySelectorAll("button")).find((item) => item.value === focus)?.focus();
+  if (focus) Array.from(container.querySelectorAll<HTMLElement>("[data-navigation-key]"))
+    .find(item => item.dataset.navigationKey === focus)?.focus();
 }
 
 function renderReviewText(element: HTMLElement, text: string, codeByDefault = false): void {
@@ -89,7 +90,7 @@ function renderReviewTable(candidates: ReviewTableOption[]): HTMLElement {
 }
 
 export function showTaskPreviews(
-  events: EventTarget, selectChat: (task?: TaskItem, reviewedPlan?: string) => void, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
+  events: EventTarget, selectChat: (task?: TaskItem, reviewedPlan?: string, phaseId?: string) => void, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
   openRelatedCode: (task: TaskItem, review: ReviewView, trigger: HTMLButtonElement) => Promise<void>,
 ): (names: Map<string, string>) => void {
   const navigation = get("task-list");
@@ -123,12 +124,14 @@ export function showTaskPreviews(
   let catalog: TaskList = { tasks: [], revision: 0 };
   let repositoryNames = new Map<string, string>();
   let selected: TaskItem | undefined;
+  let selectedPhase: string | undefined;
   let listRequest = 0;
   let previewRequest = 0;
-  const cache = new Map<string, TaskPreview>();
+  const cache = new Map<string, { revision: number; preview: TaskPreview }>();
+  const phaseTab = get<HTMLButtonElement>("task-phase-tab");
   const planTab = get<HTMLButtonElement>("task-plan-tab");
   const prTab = get<HTMLButtonElement>("task-pr-tab");
-  const tabs = [planTab, get<HTMLButtonElement>("task-tests-tab"), prTab];
+  const tabs = [phaseTab, planTab, get<HTMLButtonElement>("task-tests-tab"), prTab];
   let activeTab = planTab;
   let renderedPullReviews = "";
 
@@ -239,7 +242,16 @@ export function showTaskPreviews(
   function showPlan(): void {
     const task = selected;
     if (!task) return;
-    const preview = cache.get(taskViewKey(task));
+    const preview = cache.get(taskViewKey(task))?.preview;
+    const phase = preview?.phases?.find(({ id }) => id === selectedPhase);
+    get("task-phase-title").textContent = task.phases.find(({ id }) => id === selectedPhase)?.title ?? "";
+    renderReviewText(get("task-phase-summary"), phase?.summary ?? "");
+    get("task-phase-changes").hidden = !phase?.changes.length;
+    get("task-phase-change-list").replaceChildren(...(phase?.changes ?? []).map(({ reason }) => {
+      const item = document.createElement("li");
+      renderReviewText(item, reason);
+      return item;
+    }));
     showTests(preview?.review);
     showPullReviews(task, preview?.pullReviews ?? []);
     const review = preview?.review;
@@ -415,36 +427,63 @@ export function showTaskPreviews(
         groups.set(id, group);
       }
     }
-    const expanded = new Map(Array.from(navigation.querySelectorAll("details"), group => [group.dataset.repository, group.open]));
+    const expanded = new Map(Array.from(navigation.querySelectorAll("details"), group =>
+      [group.querySelector("summary")?.dataset.navigationKey, group.open]));
     replaceNavigation(navigation, Array.from(groups, ([repository, tasks]) => {
       const entry = document.createElement("li");
       const folder = document.createElement("details");
       folder.dataset.repository = repository;
-      folder.open = expanded.get(repository) ?? true;
       const heading = document.createElement("summary");
+      heading.dataset.navigationKey = JSON.stringify([repository]);
+      folder.open = expanded.get(heading.dataset.navigationKey) ?? true;
       heading.textContent = repositoryNames.get(repository) ?? "저장소 미지정";
       const list = document.createElement("ul");
       for (const task of tasks) {
         const item = document.createElement("li");
-        const row = button(task.title, JSON.stringify([repository, task.key]), task.key === selected?.key,
-          () => {
-            open(task);
-            events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
-          });
-        row.className = "sidebar-tree-item";
-        row.title = task.title;
+        const taskFolder = document.createElement("details");
+        taskFolder.className = "task-folder";
+        const taskHeading = document.createElement("summary");
+        const taskKey = taskViewKey(task);
+        taskHeading.dataset.navigationKey = JSON.stringify([repository, taskKey]);
+        taskFolder.open = expanded.get(taskHeading.dataset.navigationKey) ?? false;
+        taskHeading.title = task.title;
         const name = document.createElement("span");
-        name.className = "task-row-title";
         name.textContent = task.title;
-        row.replaceChildren(name);
+        taskHeading.append(name);
         if (task.reviewStatus) {
           const status = document.createElement("span");
           status.className = "task-row-status";
           status.dataset.status = task.reviewStatus;
           status.textContent = statusText[task.reviewStatus];
-          row.append(status);
+          taskHeading.append(" ", status);
         }
-        item.append(row);
+        taskFolder.append(taskHeading);
+        if (task.error) {
+          const error = document.createElement("p");
+          error.className = "message task-error";
+          error.textContent = task.error;
+          taskFolder.append(error);
+        }
+        const phases = document.createElement("ul");
+        for (const phase of task.phases) {
+          const phaseItem = document.createElement("li");
+          const active = selected !== undefined && taskViewKey(selected) === taskKey && selectedPhase === phase.id;
+          const row = button(phase.title, JSON.stringify([repository, taskKey, phase.id]), active, () => {
+            const changedTask = !selected || taskViewKey(selected) !== taskKey;
+            open(task, phase.id, true);
+            if (changedTask) events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
+          });
+          row.className = "sidebar-tree-item";
+          row.title = phase.title;
+          const label = document.createElement("span");
+          label.className = "task-row-title";
+          label.textContent = phase.title;
+          row.replaceChildren(label);
+          phaseItem.append(row);
+          phases.append(phaseItem);
+        }
+        taskFolder.append(phases);
+        item.append(taskFolder);
         list.append(item);
       }
       folder.append(heading, list);
@@ -455,6 +494,7 @@ export function showTaskPreviews(
 
   function close(): void {
     selected = undefined;
+    selectedPhase = undefined;
     selectChat();
     previewRequest++;
     taskMap.hidden = back.hidden = true;
@@ -464,11 +504,14 @@ export function showTaskPreviews(
     showCompletion();
   }
 
-  function open(task: TaskItem): void {
-    const changedTask = !selected || taskViewKey(task) !== taskViewKey(selected);
+  function open(task: TaskItem, phaseId: string, phaseSelected = false): void {
     selected = task;
-    if (changedTask) showTab(planTab);
-    selectChat(task);
+    selectedPhase = phaseId;
+    const key = taskViewKey(task);
+    const cached = cache.get(key);
+    const current = !task.error && cached?.revision === catalog.revision;
+    if (phaseSelected) showTab(phaseTab);
+    selectChat(task, current ? cached.preview.planVersion : undefined, phaseId);
     const number = ++previewRequest;
     completionWindow.cancelDrag();
     base.hidden = true;
@@ -477,23 +520,23 @@ export function showTaskPreviews(
     get("task-title").textContent = task.title;
     listView();
     showPlan();
-    const key = taskViewKey(task);
     const showError = (message: string) => {
       notice.textContent = `${cache.has(key) ? "마지막 유효 미리보기를 표시합니다. " : ""}${message}`;
     };
     if (task.error) showError(task.error);
     else notice.textContent = "";
     spinner.hidden = Boolean(task.error) || cache.has(key);
-    if (task.error) return;
-    const params = new URLSearchParams({ task: task.key, revision: String(catalog.revision) });
+    if (task.error || current) return;
+    const revision = catalog.revision;
+    const params = new URLSearchParams({ task: task.key, revision: String(revision) });
     void getJson<TaskPreview>(`/api/task?${params}`).then((result) => {
       if (number !== previewRequest) return;
       spinner.hidden = true;
       if (result.stale) { void refresh(); return; }
       if (result.review) {
-        cache.set(key, result);
+        cache.set(key, { revision, preview: result });
         showPlan();
-        selectChat(task, result.planVersion);
+        selectChat(task, result.planVersion, phaseId);
       }
       if (result.error) showError(result.error);
       else notice.textContent = "";
@@ -517,8 +560,10 @@ export function showTaskPreviews(
       const valid = new Set(data.tasks.map(taskViewKey));
       for (const key of cache.keys()) if (!valid.has(key)) cache.delete(key);
       if (selected) {
-        const task = data.tasks.find((task) => task.key === selected?.key);
-        if (task) open(task);
+        const key = taskViewKey(selected);
+        const phaseId = selectedPhase;
+        const task = data.tasks.find(task => taskViewKey(task) === key);
+        if (task && phaseId && (task.error || task.phases.some(({ id }) => id === phaseId))) open(task, phaseId);
         else close();
       } else {
         listView();

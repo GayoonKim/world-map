@@ -189,7 +189,7 @@ function approvalCard(approval: Approval, answer: (choice: number) => void): HTM
 
 export function showChat(
   graphEvents: EventTarget, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
-): (task?: TaskItem, reviewedPlan?: string) => void {
+): (task?: TaskItem, reviewedPlan?: string, phaseId?: string) => void {
   const workspace = get("workspace");
   if (workspace.dataset.chatEnabled !== "true") return () => {};
   const independent = workspace.dataset.chatIndependent === "true";
@@ -253,6 +253,7 @@ export function showChat(
   const messageState = new WeakMap<Element, string>();
   let selected: TaskItem | undefined;
   let reviewedPlan: string | undefined;
+  let selectedPhase: string | undefined;
   let scope = "";
   let epoch = 0;
   let read = 0;
@@ -580,7 +581,7 @@ export function showChat(
       const { id, key, title, summary } = selected;
       completions.set(completion, { task: { key, title, summary }, id, sending: true });
     }
-    void post({ action: "send", text, completion, reviewedPlan }, () => {
+    void post({ action: "send", text, completion, reviewedPlan, phaseId: selectedPhase }, () => {
       if (origin === scope && input.value === text) input.value = "";
       else if (drafts.get(origin) === text) drafts.delete(origin);
     }, message => {
@@ -792,8 +793,9 @@ export function showChat(
   draw();
   if (independent) void connectIndependent();
   else observe(graphEvents);
-  return (task, planVersion) => {
+  return (task, planVersion, phaseId) => {
     reviewedPlan = planVersion;
+    selectedPhase = phaseId;
     const next = task ? JSON.stringify([task.key, task.id, Boolean(task.error)]) : "";
     selected = task;
     showRemoteFailure();
