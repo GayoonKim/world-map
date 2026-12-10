@@ -1093,6 +1093,21 @@ test("하위 계획을 선택해 작업 대화를 열고 같은 대화에서 단
   after.push(() => server.stop());
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   after.unshift(() => browser.close());
+  const compact = await browser.newPage({ baseURL: server.url, viewport: { width: 800, height: 850 } });
+  await compact.goto("/");
+  await compact.getByRole("button", { name: "탐색", exact: true }).click();
+  await showTasks(compact);
+  const compactFolder = taskFolders(compact, task.title);
+  await compactFolder.locator("summary").click();
+  const compactChatToggle = compact.getByRole("button", { name: "대화", exact: true });
+  assert.equal(await compactChatToggle.getAttribute("aria-expanded"), "false");
+  await compactFolder.getByRole("button", { name: task.phases[0].title, exact: true }).click();
+  assert.equal(await compactChatToggle.getAttribute("aria-expanded"), "true");
+  await compact.getByRole("heading", { name: "작업 대화", exact: true }).waitFor();
+  await compactChatToggle.click();
+  await compact.getByRole("tabpanel", { name: "세부 계획", exact: true }).getByText(phase.summary, { exact: true }).waitFor();
+  await compact.close();
+
   const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1280, height: 850 } });
   page.setDefaultTimeout(8_000);
   await page.goto("/");

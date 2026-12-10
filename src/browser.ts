@@ -68,7 +68,9 @@ function showPanels(events: EventTarget): void {
     panel.toggle.addEventListener("click", () => setExpanded(!isExpanded(panel)));
     if (panel.name === "chat" && panel.enabled) {
       events.addEventListener("task-selected", () => {
-        if (wide.matches && !isExpanded(panel)) setExpanded(true);
+        if (isExpanded(panel)) return;
+        setExpanded(true);
+        if (!wide.matches) panel.toggle.focus({ preventScroll: true });
       });
     }
     const resize = (width: number, max: number) => {
