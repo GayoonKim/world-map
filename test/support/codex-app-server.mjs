@@ -207,6 +207,7 @@ async function handle(line, client) {
       const phaseContext = taskPlan?.phases.find(({ id, title, file }) => text.includes(
         `현재 선택한 세부 계획은 ${JSON.stringify(title)} (${JSON.stringify(id)})입니다. 이번 질문을 해석할 때 작업 폴더의 ${JSON.stringify(file)}을 참고하세요.`));
       thread.phaseId = phaseContext?.id;
+      if (phaseContext) assert.match(text, /이 단계에 관한 변경을 합의하면 같은 세부 계획 파일에 저장하세요/);
       thread.hasReviewInstructions = true;
       assert.match(text, /설명형 공통 계획은 schemaVersion 2/);
       assert.match(text, /path에는 app처럼 작업 폴더 안에서 해당 저장소의 전용 worktree를 만들 하위 폴더 이름/);
@@ -250,10 +251,28 @@ async function handle(line, client) {
       turn.items.push(user);
       notify("item/completed", { ...turnParams, item: user });
       notify("thread/tokenUsage/updated", { ...turnParams, tokenUsage: { modelContextWindow: 1_000, last: { totalTokens: 250 } } });
+      if (text === "상위 대화 검증") {
+        assert.equal(thread.phaseId, undefined);
+        await complete(thread, turn, "상위 계획 문맥");
+        return;
+      }
       if (text.startsWith("선택 단계 검증 ")) {
         assert.equal(thread.phaseId, text.slice("선택 단계 검증 ".length));
         await record({ method: "phase-context", threadId: thread.id, phaseId: thread.phaseId });
-        await complete(thread, turn, `검증한 단계 ${thread.phaseId}`);
+        const reply = () => complete(thread, turn, `검증한 단계 ${thread.phaseId}`);
+        if (thread.phaseId === "limit") {
+          const waitForRelease = async () => {
+            const deadline = Date.now() + 8_000;
+            while (!await control("release-phase-reply") && Date.now() < deadline) await wait(25);
+            assert.ok(await control("release-phase-reply"));
+            await reply();
+            await record({ method: "phase-reply", phaseId: thread.phaseId });
+          };
+          void waitForRelease().catch(error => {
+            process.stderr.write(String(error));
+            process.exit(1);
+          });
+        } else await reply();
         return;
       }
       if (text === "검색 입력 개선 계획을 작성해 줘.") {

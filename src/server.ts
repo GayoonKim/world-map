@@ -224,7 +224,9 @@ function emit(state: RepositoryState): void {
 const chatEnabled = process.argv.slice(2).includes("--codex-chat");
 const independentChat = chatEnabled && independentCodexSupported;
 const chats = chatEnabled && !independentChat
-  ? new ChatService(project, (target, all, completion) => emitEvent("chat", { taskId: target?.id ?? null, all, completion })) : undefined;
+  ? new ChatService(project, (target, all, completion) => emitEvent("chat", {
+    taskId: target?.id ?? null, taskKey: target?.key ?? null, phaseId: target?.phaseId ?? null, all, completion,
+  })) : undefined;
 let tasks: TaskCatalog | undefined;
 let tasksError: string | undefined;
 const preparation = workspacePreparation(config, id => repositories.get(id)?.state.path, async (repository, ...args) => {

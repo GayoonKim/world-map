@@ -1,11 +1,11 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import { lstat, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexPipe, RpcError, type Rpc } from "./codex.js";
 import { openStdio, type CodexTransport } from "./codex-transport.js";
 import { commonPlanName, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
 import { readSource } from "./sources.js";
-import type { TaskChatTarget } from "./tasks.js";
+import { taskThreadFileName, type TaskChatTarget } from "./tasks.js";
 import { approvalRequest, type Approval } from "./chat-approvals.js";
 import { availablePermissionModes, currentPermissionMode, modeSettings, permissionMatches,
   type PermissionMode, type PermissionProfile, type PermissionProfiles, type PermissionSettings } from "./chat-permissions.js";
@@ -13,7 +13,7 @@ import { availablePermissionModes, currentPermissionMode, modeSettings, permissi
 type Wire = Record<string, unknown>;
 type RequestId = string | number;
 type Target = TaskChatTarget;
-type ThreadBinding = Pick<Target, "id" | "folder">;
+type ThreadBinding = Pick<Target, "id" | "folder" | "phaseId">;
 type Timing = { status: "completed" | "interrupted" | "failed"; endedAt?: number; duration?: number };
 type Item = { id: string; role: "user" | "agent"; text: string; activity?: string; subject?: string;
   active?: boolean; timing?: Timing };
@@ -106,8 +106,7 @@ function withoutCompletionMarker(text: string, running: boolean): string {
 }
 
 function fileName(target: ThreadBinding): string {
-  const version = createHash("sha256").update(target.id).digest("hex");
-  return join(target.folder, `worldmap-codex-${version}.json`);
+  return join(target.folder, taskThreadFileName(target.id, target.phaseId));
 }
 
 async function checkFolder(folder: string): Promise<{ dev: number; ino: number }> {
@@ -118,7 +117,8 @@ async function checkFolder(folder: string): Promise<{ dev: number; ino: number }
   return info;
 }
 
-async function checkTask(target: Target, phaseId?: string) {
+async function checkTask(target: Target) {
+  const { phaseId } = target;
   const { dev, ino } = await checkFolder(target.folder);
   let plan;
   try {
@@ -150,7 +150,7 @@ const answerInstructions = [
 
 function reviewPlanInstructions(project: string, taskRoot?: string, task?: Target): string {
   const location = task
-    ? `이 작업의 공통 계획은 ${JSON.stringify(join(task.folder, commonPlanName))}에 있습니다. 현재 계획을 읽고 사용자와 합의한 내용을 갱신하세요.`
+    ? `이 작업의 공통 계획은 ${JSON.stringify(join(task.folder, commonPlanName))}에 있습니다. 사용자와 합의한 내용은 해당 계획 파일에 갱신하세요.`
     : taskRoot
       ? `새 계획을 요청받으면 작업 폴더 ${JSON.stringify(taskRoot)} 아래에 고유한 이름의 폴더를 만들고 그 안에 ${commonPlanName}과 세부 계획을 작성하세요.`
       : `작업 폴더가 열려 있으면 그 폴더 안에 ${commonPlanName}과 세부 계획을 작성합니다. 경로를 확인할 수 없으면 사용자에게 알리세요.`;
@@ -192,7 +192,8 @@ async function storedThread(target: ThreadBinding): Promise<{ id?: string; known
   try {
     const data = asObject(JSON.parse(source));
     const ids = data.threadIds;
-    if (data.schemaVersion !== 1 || data.taskId !== target.id || !validId(data.currentThreadId) ||
+    if (data.schemaVersion !== 1 || data.taskId !== target.id || data.phaseId !== target.phaseId ||
+        !validId(data.currentThreadId) ||
         !Array.isArray(ids) || !ids.every(validId) || !ids.includes(data.currentThreadId)) throw new Error();
     return { id: data.currentThreadId, known: ids };
   } catch {
@@ -209,7 +210,7 @@ async function saveThread(target: ThreadBinding, id: string, known: string[], id
   await check();
   const final = fileName(target);
   const temporary = `${final}-${randomUUID()}.tmp`;
-  await writeFile(temporary, JSON.stringify({ schemaVersion: 1, taskId: target.id, currentThreadId: id, threadIds: known }) + "\n",
+  await writeFile(temporary, JSON.stringify({ schemaVersion: 1, taskId: target.id, phaseId: target.phaseId, currentThreadId: id, threadIds: known }) + "\n",
     { flag: "wx", mode: 0o600 });
   try {
     await check();
@@ -313,7 +314,7 @@ export class ChatService {
       async signal => { signal.throwIfAborted(); return openStdio(project); }) {}
 
   private session(target?: Target): Session {
-    const key = target ? JSON.stringify([target.id, target.folder]) : "";
+    const key = target ? JSON.stringify([target.id, target.folder, target.phaseId ?? null]) : "";
     let session = this.sessions.get(key);
     if (!session) {
       session = { target, known: [], items: new Map(), approvals: new Map(), changes: new Map(), running: false };
@@ -838,11 +839,11 @@ export class ChatService {
   }
 
   async send(target: Target | undefined, text: string, completionRequest: string | undefined,
-    planContext: { taskRoot?: string; reviewedPlan?: string; phaseId?: string }): Promise<void> {
+    planContext: { taskRoot?: string; reviewedPlan?: string }): Promise<void> {
     const state = this.session(target);
     if (state.running) throw new Error("Codex가 이 대화의 요청을 처리하고 있습니다.");
     await this.open(target);
-    const task = target && await checkTask(target, planContext.phaseId);
+    const task = target && await checkTask(target);
     const { connection, id: threadId } = state;
     if (state.running || !connection || !threadId) throw new Error("현재 대화에서 전송할 수 없습니다.");
     if (state.permissionUpdate) throw new Error("권한 변경을 확인한 뒤 메시지를 보내 주세요.");
@@ -866,7 +867,7 @@ export class ChatService {
       const planVersion = target && planContext.reviewedPlan === target.planVersion ? target.planVersion : undefined;
       const phase = task?.phase;
       const phaseInstructions = phase
-        ? `현재 선택한 세부 계획은 ${JSON.stringify(phase.title)} (${JSON.stringify(phase.id)})입니다. 이번 질문을 해석할 때 작업 폴더의 ${JSON.stringify(phase.file)}을 참고하세요.`
+        ? `현재 선택한 세부 계획은 ${JSON.stringify(phase.title)} (${JSON.stringify(phase.id)})입니다. 이번 질문을 해석할 때 작업 폴더의 ${JSON.stringify(phase.file)}을 참고하세요. 이 단계에 관한 변경을 합의하면 같은 세부 계획 파일에 저장하세요.`
         : "현재 선택한 세부 계획이 없습니다. 공통 계획을 기준으로 답하세요.";
       const instructions = [answerInstructions, planInstructions,
         ...(target ? [phaseInstructions, implementationInstructions(this.project, target, planVersion), completionInstructions] : [])].join("\n\n");

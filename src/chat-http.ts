@@ -20,8 +20,11 @@ export async function handleChatRequest(chats: ChatService, taskTarget: TaskCata
   }
   const key = url.searchParams.get("task");
   const id = url.searchParams.get("id");
-  const target = key && id ? taskTarget?.(key, id) : undefined;
-  if ((key !== null || id !== null) && !target) throw new RequestError(404, "진행 중 작업을 다시 선택해 주세요.");
+  const phaseId = url.searchParams.get("phase");
+  const target = key && id ? taskTarget?.(key, id, phaseId ?? undefined) : undefined;
+  if ((key !== null || id !== null || phaseId !== null) && !target) {
+    throw new RequestError(404, phaseId === null ? "진행 중 작업을 다시 선택해 주세요." : "진행 중 작업의 세부 계획을 다시 선택해 주세요.");
+  }
   if (request.method === "GET") {
     if (url.searchParams.get("history") === "1") {
       if (target) await chats.refreshHistory(target);
@@ -51,12 +54,11 @@ export async function handleChatRequest(chats: ChatService, taskTarget: TaskCata
         if (input.completion !== undefined && (!target || !validCompletionRequest(input.completion))) {
           throw new RequestError(400, "작업과 완료 요청을 확인해 주세요.");
         }
-        const phaseId = input.phaseId;
-        if (phaseId !== undefined && (!target || typeof phaseId !== "string" || !phaseId.trim())) {
+        if (input.phaseId !== undefined && input.phaseId !== target?.phaseId) {
           throw new RequestError(400, "진행 중 작업의 세부 계획을 다시 선택해 주세요.");
         }
         const reviewedPlan = typeof input.reviewedPlan === "string" ? input.reviewedPlan : undefined;
-        await chats.send(target, input.text.trim(), input.completion, { taskRoot, reviewedPlan, phaseId });
+        await chats.send(target, input.text.trim(), input.completion, { taskRoot, reviewedPlan });
       } else if (input.action === "answer" && typeof input.request === "string" &&
           typeof input.choice === "number" && Number.isSafeInteger(input.choice)) {
         chats.answer(target, input.request, input.choice);

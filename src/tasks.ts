@@ -34,13 +34,20 @@ export interface CompletionPlan extends PreparationPlan {
   completionVersion: string;
   summary: TaskItem["summary"];
   references: { repository: string; number: number }[];
-  files: string[];
+  phases: { id: string; file: string }[];
+}
+
+export function taskThreadFileName(id: string, phaseId?: string): string {
+  const key = phaseId === undefined ? id : JSON.stringify([id, phaseId]);
+  const version = createHash("sha256").update(key).digest("hex");
+  return phaseId === undefined ? `worldmap-codex-${version}.json` : `worldmap-codex-phase-${version}.json`;
 }
 
 export interface TaskChatTarget {
   key: string;
   id: string;
   folder: string;
+  phaseId?: string;
   planVersion?: string;
 }
 
@@ -52,7 +59,7 @@ export interface TaskCatalog {
   refreshPullReviews(): Promise<void>;
   review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; prepared: PreparationPlan } | undefined>;
   completion(key: string, id: string): Promise<CompletionPlan>;
-  chatTarget(key: string, id: string): TaskChatTarget | undefined;
+  chatTarget(key: string, id: string, phaseId?: string): TaskChatTarget | undefined;
   close(): Promise<void>;
 }
 
@@ -360,11 +367,11 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     root,
     refreshPullReviews,
     list: () => ({ tasks: Array.from(entries.values(), ({ item }) => item), revision: publishedRevision, error }),
-    chatTarget(key, id) {
+    chatTarget(key, id, phaseId) {
       const entry = entries.get(key);
-      if (!error && entry?.plan?.id === id && !entry.item.error) {
-        return { key, id, folder: join(root, key), planVersion: entry.planVersion };
-      }
+      if (error || entry?.plan?.id !== id || entry.item.error) return;
+      if (phaseId !== undefined && !entry.plan.phases.some(phase => phase.id === phaseId)) return;
+      return { key, id, folder: join(root, key), phaseId, planVersion: entry.planVersion };
     },
     preview(key, listRevision) {
       if (listRevision !== publishedRevision) return { stale: true };
@@ -404,7 +411,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const references = [...new Map(changes.flatMap(change => change.pullRequests!).map(({ repository, number }) =>
         [repository.toLowerCase() + "/" + number, { repository: repository.toLowerCase(), number }] as const)).values()];
       return { ...prepared, completionVersion: entry.completionVersion!, references, summary: entry.item.summary,
-        files: entry.plan!.phases.map(({ file }) => file) };
+        phases: entry.plan!.phases.map(({ id, file }) => ({ id, file })) };
     },
     async close() {
       closed = true;
