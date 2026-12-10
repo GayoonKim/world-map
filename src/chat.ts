@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { ChatFlowResults, flowContext, flowInstructions, withoutFlowResult } from "./chat-flow.js";
 import { lstat, readFile, realpath, rename, rm, rmdir, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { CodexPipe, RpcError, type Rpc } from "./codex.js";
@@ -327,11 +328,12 @@ export class ChatService {
   private readonly shutdown = new AbortController();
   private readonly modelLists = new Map<string, Promise<ModelChoice[]>>();
   private readonly completions = new Map<string, Completion>();
+  private readonly flows = new ChatFlowResults(() => this.changed(undefined, false, false, true));
   private windows: RateWindow[] = [];
   private ratesRevision = 0;
   private closed = false;
 
-  constructor(private readonly project: string, private readonly changed: (target?: Target, all?: boolean, completion?: boolean) => void,
+  constructor(private readonly project: string, private readonly changed: (target?: Target, all?: boolean, completion?: boolean, flow?: boolean) => void,
     private readonly transport: (signal: AbortSignal) => Promise<CodexTransport> =
       async signal => { signal.throwIfAborted(); return openStdio(project); }) {}
 
@@ -348,7 +350,8 @@ export class ChatService {
   view(target?: Target): ChatView {
     const state = this.session(target);
     return { messages: [...state.items.values()].map(item => item.role === "agent" && !item.activity
-      ? { ...item, text: withoutCompletionMarker(item.text, state.running) } : item), running: state.running,
+      ? { ...item, text: withoutCompletionMarker(target ? item.text : withoutFlowResult(item.text, state.running), state.running) }
+      : item), running: state.running,
       approvals: [...state.approvals.values()].map(({ view }) => view),
       startedAt: state.startedAt, model: state.model, nextModel: state.nextModel,
       permissionProfile: state.permissionSettings?.permissions, permissionMode: currentPermissionMode(state.permissionSettings),
@@ -378,6 +381,7 @@ export class ChatService {
         this.resuming.clear();
         this.modelLists.clear();
         this.windows = [];
+        this.flows.closePending();
         for (const state of this.sessions.values()) {
           if (state.connection !== pipe) continue;
           state.connection = undefined;
@@ -443,6 +447,19 @@ export class ChatService {
     }
     if (!state) return;
     const turnId = asText(params.turnId) || asText(asObject(params.turn).id);
+    if (!state.target && turnId) {
+      if (event.method === "item/completed") {
+        const item = asObject(params.item);
+        if (item.type === "agentMessage" && item.phase === "final_answer") {
+          this.flows.observe(threadId, turnId, undefined, [asText(item.text)]);
+        }
+      } else if (event.method === "turn/completed") {
+        const turn = asObject(params.turn);
+        const answers = asArray(turn.items).map(asObject)
+          .filter(item => item.type === "agentMessage" && item.phase === "final_answer").map(item => asText(item.text));
+        this.flows.observe(threadId, turnId, asText(turn.status), answers);
+      }
+    }
     let completion = false;
     if (event.method === "thread/tokenUsage/updated") {
       const usage = asObject(params.tokenUsage);
@@ -887,7 +904,7 @@ export class ChatService {
   }
 
   async send(target: Target | undefined, text: string, completionRequest: string | undefined,
-    planContext: { taskRoot?: string; reviewedPlan?: string }): Promise<void> {
+    planContext: { taskRoot?: string; reviewedPlan?: string; flowRequest?: string }): Promise<void> {
     const state = this.session(target);
     if (state.running) throw new Error("Codex가 이 대화의 요청을 처리하고 있습니다.");
     await this.open(target);
@@ -895,6 +912,8 @@ export class ChatService {
     const { connection, id: threadId } = state;
     if (state.running || !connection || !threadId) throw new Error("현재 대화에서 전송할 수 없습니다.");
     if (state.permissionUpdate) throw new Error("권한 변경을 확인한 뒤 메시지를 보내 주세요.");
+    const flowRequest = planContext.flowRequest;
+    if (flowRequest && this.flows.has(flowRequest)) throw new Error("메시지를 다시 보내 주세요.");
     if (target && task && completionRequest) {
       if (this.completions.has(completionRequest)) throw new Error("메시지를 다시 보내 주세요.");
       state.completion = { request: completionRequest, folder: target.folder, dev: task.dev, ino: task.ino, reported: false, remote: false };
@@ -919,7 +938,7 @@ export class ChatService {
         : "상위 작업 대화입니다. 공통 계획의 phases에 연결된 세부 계획 파일에서 각 단계 대화가 저장한 합의 내용을 읽고 필요한 범위를 조율하세요.";
       const instructions = [answerInstructions, planInstructions,
         ...(target ? [phaseInstructions, implementationInstructions(this.project, target, planVersion, completionRequest),
-          completionInstructions] : [])].join("\n\n");
+          completionInstructions] : [flowInstructions])].join("\n\n");
       if (state.instructions?.threadId !== threadId || state.instructions.text !== instructions) {
         await connection.request("thread/inject_items", {
           threadId,
@@ -932,11 +951,14 @@ export class ChatService {
         });
         if (state.connection === connection) state.instructions = { threadId, text: instructions };
       }
+      if (flowRequest) this.flows.start(flowRequest, threadId);
       const result = asObject(await connection.request("turn/start", {
         threadId, input: [{ type: "text", text }], ...(next ? { model: next.model, effort: next.effort } : {}),
+        ...(target ? {} : { additionalContext: flowRequest ? { "world-map-flow": flowContext(flowRequest) } : {} }),
       }));
       const turn = asObject(result.turn);
       if (!validId(turn.id)) throw new Error(unavailable);
+      if (flowRequest) this.flows.bind(flowRequest, turn.id);
       if (next) {
         state.model = next;
         if (state.nextModel === next) state.nextModel = undefined;
@@ -947,6 +969,7 @@ export class ChatService {
       }
       this.changed(target);
     } catch {
+      if (flowRequest) this.flows.discard(flowRequest);
       const completion = state.completion?.request === completionRequest && this.finishCompletion(state, false);
       state.running = false;
       state.turn = undefined;
@@ -962,6 +985,18 @@ export class ChatService {
     }
   }
 
+  flowResult(request: string) {
+    return this.flows.get(request);
+  }
+
+  flowPending(request: string): boolean {
+    return this.flows.has(request);
+  }
+
+  acknowledgeFlow(request: string): void {
+    if (this.flows.get(request)) this.flows.discard(request);
+  }
+
   answer(target: Target | undefined, id: string, choice: number): void {
     const state = this.session(target);
     const entry = state.approvals.get(id);
@@ -975,6 +1010,7 @@ export class ChatService {
 
   close(): void {
     this.closed = true;
+    this.flows.close();
     this.shutdown.abort();
     this.pipe?.close();
     for (const state of this.sessions.values()) this.finishCompletion(state, false);

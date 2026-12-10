@@ -44,7 +44,7 @@ function returnedObject(declaration: ts.FunctionDeclaration): ts.ObjectLiteralEx
   }
 }
 
-function fileCallables(source: ts.SourceFile, path: string, language: ScriptLanguage): { declaration: Callable; node: CodeNode }[] {
+export function fileCallables(source: ts.SourceFile, path: string, language: ScriptLanguage): { declaration: Callable; node: CodeNode }[] {
   const entries: { declaration: Callable; node: CodeNode }[] = [];
   const count = new Map<string, number>();
   const functions = topLevelFunctions(source);

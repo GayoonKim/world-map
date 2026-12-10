@@ -56,6 +56,7 @@ const staticFiles = new Map([
   ["/source-prism.js", [new URL("./source-prism.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/task-browser.js", [new URL("./task-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/chat-browser.js", [new URL("./chat-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/flow-graph.js", [new URL("./flow-graph.js", import.meta.url), "text/javascript; charset=utf-8"]],
 ] as const);
 
 interface PublishedDatabase {
@@ -224,8 +225,8 @@ function emit(state: RepositoryState): void {
 const chatEnabled = process.argv.slice(2).includes("--codex-chat");
 const independentChat = chatEnabled && independentCodexSupported;
 const chats = chatEnabled && !independentChat
-  ? new ChatService(project, (target, all, completion) => emitEvent("chat", {
-    taskId: target?.id ?? null, taskKey: target?.key ?? null, phaseId: target?.phaseId ?? null, all, completion,
+  ? new ChatService(project, (target, all, completion, flow) => emitEvent("chat", {
+    taskId: target?.id ?? null, taskKey: target?.key ?? null, phaseId: target?.phaseId ?? null, all, completion, flow,
   })) : undefined;
 let tasks: TaskCatalog | undefined;
 let tasksError: string | undefined;

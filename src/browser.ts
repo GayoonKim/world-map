@@ -1,4 +1,6 @@
 import type { CodeNode, GroupView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
+import type { ChatFlowDelivery } from "./chat-flow.js";
+import { resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
 import { showChat } from "./chat-browser.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
 import { showTaskPreviews } from "./task-browser.js";
@@ -151,6 +153,7 @@ let graphConnected = false;
 let refreshNumber = 0;
 let view: GroupView = { repositories: [], connections: [] };
 let renderedFiles = "";
+let activeFlow: { delivery: ChatFlowDelivery; graph: ResolvedFlowGraph; publications: string } | undefined;
 
 const clearMap = get<HTMLButtonElement>("clear-map-focus");
 const searchForm = get<HTMLFormElement>("map-search");
@@ -176,8 +179,8 @@ type SourceSelection = {
 let sourceSelection: SourceSelection | undefined;
 const worldMap = showWorldMap((selection, manual) => {
   const focused = get("world-map").dataset.hasMapFocus === "true";
-  clearMap.hidden = !selection && !focused;
-  clearMap.textContent = focused ? "전체 지도 보기" : "선택 해제";
+  clearMap.hidden = !selection && !focused && !activeFlow;
+  clearMap.textContent = focused || activeFlow ? "전체 지도 보기" : "선택 해제";
   if (manual && selection) openNodeSource(selection.repository, selection.node);
   else if (sourceSelection && (!selection || sourceSelection.repository !== selection.repository ||
       sourceSelection.node !== selection.node.id)) closeNodeSource(false);
@@ -324,6 +327,9 @@ document.addEventListener("keydown", event => {
 
 function revealMapNode(repository: string, node: string): boolean {
   if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
+  if (activeFlow && !activeFlow.graph.nodes.some(item => item.repository === repository && item.node.id === node)) {
+    leaveFlow();
+  }
   return worldMap.reveal(repository, node);
 }
 
@@ -539,10 +545,33 @@ function currentRepository(): GroupView["repositories"][number] | undefined {
     view.repositories.find(({ graph }) => graph) ?? view.repositories[0];
 }
 
+function flowPublications(): string {
+  return JSON.stringify(view.repositories.map(({ repository, publication }) => [repository.id, publication]));
+}
+
+function leaveFlow(): void {
+  activeFlow = undefined;
+  events.dispatchEvent(new Event("chat-flow-dismissed"));
+  closeNodeSource(false);
+  worldMap.update(view, repositoryNames());
+  worldMap.clear();
+}
+
 function showView(): void {
   const selected = currentRepository();
   const names = repositoryNames();
-  worldMap.update(view, names);
+  if (activeFlow) {
+    const publications = flowPublications();
+    if (publications !== activeFlow.publications) {
+      const graph = resolveFlowGraph(view, activeFlow.delivery);
+      if (graph.nodes.length) activeFlow = { ...activeFlow, graph, publications };
+      else {
+        activeFlow = undefined;
+        closeNodeSource(false);
+      }
+    }
+  }
+  worldMap.update(view, names, activeFlow?.graph);
   drawExplorers(names);
   if (searchRepository && !names.has(searchRepository)) setSearchRepository();
   updateSearchScope(names);
@@ -579,7 +608,10 @@ async function refresh(): Promise<void> {
 }
 
 clearMap.addEventListener("click", () => {
-  worldMap.clear();
+  if (activeFlow) {
+    leaveFlow();
+    get("map-stage").focus({ preventScroll: true });
+  } else worldMap.clear();
 });
 
 retry.addEventListener("click", async () => {
@@ -644,7 +676,28 @@ function connectGraph(events: EventTarget): void {
 const events = new EventTarget();
 showPanels(events);
 showSidebarTabs();
-const updateTaskRepositories = showTaskPreviews(events, showChat(events, graphFetch), graphFetch, openRelatedCode);
+const selectChat = showChat(events, graphFetch, () => Object.fromEntries(
+  view.repositories.flatMap(({ repository, publication }) => publication ? [[repository.id, publication]] : [])));
+const updateTaskRepositories = showTaskPreviews(events, selectChat, graphFetch, openRelatedCode);
+events.addEventListener("chat-flow-result", event => {
+  const delivery = (event as CustomEvent<ChatFlowDelivery>).detail;
+  const flow = resolveFlowGraph(view, delivery);
+  if (flow.nodes.length) {
+    const previous = activeFlow?.graph;
+    const topology = (graph: ResolvedFlowGraph) => JSON.stringify([
+      graph.nodes.map(({ repository, node }) => JSON.stringify([repository, node.id])).sort(),
+      graph.connections.map(({ kind, from, to, http }) =>
+        JSON.stringify([kind, from, to, http?.method, http?.path])).sort(),
+      graph.boundaries.map(({ reason, from, to }) => JSON.stringify([reason, from, to])).sort(),
+    ]);
+    if (!previous || topology(previous) !== topology(flow)) {
+      activeFlow = { delivery, graph: flow, publications: flowPublications() };
+      closeNodeSource(false);
+      worldMap.update(view, repositoryNames(), flow);
+    }
+  }
+  events.dispatchEvent(new CustomEvent<ResolvedFlowGraph>("chat-flow-graph", { detail: flow }));
+});
 events.addEventListener("task-selected", () => closeNodeSource(false));
 events.addEventListener("open", () => {
   graphConnected = true;

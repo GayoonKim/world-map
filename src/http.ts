@@ -2,7 +2,8 @@ import { createHash } from "node:crypto";
 import { extname } from "node:path";
 import ts from "typescript";
 import type { HttpFact } from "./graph.js";
-import { isScriptSource, readSource } from "./sources.js";
+import { isJavaScriptSource, isScriptSource, readSource } from "./sources.js";
+import { fileCallables } from "./typescript.js";
 
 export interface HttpFileFacts {
   path: string;
@@ -75,24 +76,35 @@ export function extractHttpFacts(path: string, text: string): { facts: HttpFact[
     }
   }
 
+  const language = isJavaScriptSource(path) ? "javascript" : "typescript";
+  const callables = new Map<ts.Node, string>(fileCallables(source, path, language)
+    .map(({ declaration, node }) => [declaration, node.id]));
   const facts: HttpFact[] = [];
-  function add(kind: HttpFact["kind"], method: string | undefined, node: ts.CallExpression) {
+  function add(kind: HttpFact["kind"], method: string | undefined, node: ts.CallExpression, owner?: string, operation?: string) {
     const route = staticPath(node.arguments[0]);
     if (!route || !method || !methods.has(method)) return;
     const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-    facts.push({ kind, method, path: route, file: path, line });
+    const anchor = owner && operation ? { node: owner, operation } : undefined;
+    facts.push({ kind, method, path: route, file: path, line, ...(anchor ? { anchor } : {}) });
   }
   function visit(node: ts.Node): void {
     if (ts.isCallExpression(node) && !node.questionDotToken) {
       const { expression } = node;
       if (ts.isIdentifier(expression) && expression.text === "fetch" && !checker.getSymbolAtLocation(expression)) {
-        add("request", requestMethod(node.arguments[1]), node);
+        let owner = node.parent;
+        while (owner && !ts.isFunctionLike(owner)) owner = owner.parent;
+        add("request", requestMethod(node.arguments[1]), node, owner && callables.get(owner), expression.text);
       } else if (ts.isPropertyAccessExpression(expression) && !expression.questionDotToken &&
           ts.isIdentifier(expression.expression) && ts.isExpressionStatement(node.parent) && node.parent.parent === source &&
           node.arguments.length >= 2) {
         const app = checker.getSymbolAtLocation(expression.expression);
         const name = expression.name.text;
-        if (app && expressApps.has(app) && name === name.toLowerCase()) add("route", name.toUpperCase(), node);
+        if (app && expressApps.has(app) && name === name.toLowerCase()) {
+          const handler = node.arguments.at(-1);
+          const declaration = handler && ts.isIdentifier(handler) ? checker.getSymbolAtLocation(handler)?.valueDeclaration : undefined;
+          add("route", name.toUpperCase(), node,
+            declaration && callables.get(declaration), expression.expression.text + "." + name);
+        }
       }
     }
     node.forEachChild(visit);

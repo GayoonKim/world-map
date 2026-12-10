@@ -27,7 +27,7 @@
     "start": "node dist/server.js",
     "pr:publish": "node dist/pr-review-cli.js",
     "repo:add": "node scripts/add-repository.mjs",
-    "test": "npm run build && node --test test/check-staged.test.mjs test/first-graph.test.mjs test/pr-review.test.mjs test/npm-pack.test.mjs"
+    "test": "npm run build && node --test test/check-staged.test.mjs test/flow-graph.test.mjs test/first-graph.test.mjs test/pr-review.test.mjs test/npm-pack.test.mjs"
   },
   "dependencies": {
     "chokidar": "4.0.3",

@@ -181,6 +181,13 @@ button:disabled { opacity: .65; cursor: default; }
 .map-search-results button:hover { border-color: var(--accent); }
 .map-search-results small { color: var(--muted); }
 #world-map { overflow: clip; }
+.map-flow-caption {
+  position: absolute; z-index: 2; inset: 72px 12px auto; width: max-content; max-width: calc(100% - 24px);
+  padding: 7px 10px; border: 1px solid #34384e; border-radius: 6px; background: #11131ef5;
+  overflow-wrap: anywhere; pointer-events: none;
+}
+.map-flow-caption h2 { margin: 0; color: #eef5fc; font-size: 14px; }
+.map-flow-caption p { margin: 4px 0 0; color: #f8cd91; font-size: 12px; }
 .map-toolbar {
   position: absolute; z-index: 3; inset-inline: 12px; inset-block-end: 12px;
   display: flex; gap: 6px; pointer-events: none;
@@ -242,7 +249,9 @@ button:disabled { opacity: .65; cursor: default; }
   text-overflow: ellipsis; white-space: nowrap; background: #080a13cf; border-radius: 3px; line-height: 1.4;
 }
 .map-position[data-label-side="left"] .map-label { right: calc(50% + 8px); left: auto; }
+#world-map[data-flow] .map-point .map-label { max-width: min(126px, 20vw); }
 .map-cluster h2.map-position .map-label { left: calc(50% + 13px); max-width: 150px; color: #f1f1ff; }
+#world-map[data-flow] .map-cluster h2 .map-label { inset: auto auto 100% 50%; transform: translateX(-50%); }
 .map-cluster h2.map-position::before {
   content: ""; position: absolute; z-index: -1; width: 218px; height: 182px; top: 50%; left: 50%; pointer-events: none;
   transform: translate(-50%, -50%); background: radial-gradient(ellipse, var(--node-color), transparent 68%); opacity: .15;

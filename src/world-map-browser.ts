@@ -1,4 +1,5 @@
 import type { CodeNode, GroupView } from "./graph.js";
+import type { FlowConnection, ResolvedFlowGraph } from "./flow-graph.js";
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const regionOf = (path: string) => path.includes("/") ? path.split("/")[0] : "";
@@ -16,6 +17,15 @@ interface Point {
 
 interface Camera extends Point {
   scale: number;
+}
+
+interface MapLink {
+  from: HTMLElement;
+  to: HTMLElement;
+  emphasis: boolean;
+  arrow: boolean;
+  kind?: FlowConnection["kind"];
+  label?: string;
 }
 
 interface RepositoryLayout {
@@ -68,15 +78,20 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
   const zoomIn = get<HTMLButtonElement>("zoom-map-in");
   const zoomOut = get<HTMLButtonElement>("zoom-map-out");
   const relationList = get("map-relations");
+  const flowCaption = get("map-flow-caption");
+  const flowTitle = get("map-flow-title");
+  const flowBoundary = get("map-flow-boundary");
   const scroll = get("base-map").parentElement!;
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   const stars = spaceStars();
   let view: GroupView = { repositories: [], connections: [] };
   let names = new Map<string, string>();
+  let flow: ResolvedFlowGraph | undefined;
   let selection: Selection | undefined;
+  let beforeFlow: { selection?: Selection; camera?: Camera } | undefined;
   let beforeFocus: { selection?: Selection; camera?: Camera; automatic: Camera; repositories: string; left: number; top: number } | undefined;
   let points = new Map<string, HTMLButtonElement>();
-  let links: { from: HTMLElement; to: HTMLElement; emphasis: boolean; arrow: boolean }[] = [];
+  let links: MapLink[] = [];
   let pulseStart: number | undefined;
   const overviewFiles = new Map<string, string[]>();
   const layouts = new Map<string, RepositoryLayout>();
@@ -149,7 +164,7 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
   }
 
   function currentCamera(): Camera {
-    return camera ?? fit(automaticPoints);
+    return camera ?? fit(flow ? visiblePoints : automaticPoints);
   }
 
   function positionCamera(): void {
@@ -230,7 +245,8 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
     ctx.globalAlpha = 1;
     const progress = pulseStart === undefined || reducedMotion.matches ? 1 : Math.max(0, (now - pulseStart) / 740);
     let pulsing = false;
-    for (const { from, to, emphasis, arrow } of links) {
+    const labels: { text: string; x: number; y: number }[] = [];
+    for (const { from, to, emphasis, arrow, kind, label } of links) {
       const a = from.getBoundingClientRect();
       const b = to.getBoundingClientRect();
       const x = a.left + a.width / 2 - bounds.left;
@@ -246,18 +262,27 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
       const endX = loop ? x + 4 : u - Math.cos(angle) * 6;
       const endY = loop ? y - 4 : v - Math.sin(angle) * 6;
       const loopLeft = x - 24, loopRight = x + 22, loopTop = y - 29;
-      ctx.strokeStyle = emphasis ? "#b6d5ff" : arrow ? "#7898c7" : "#4e6388";
+      ctx.strokeStyle = kind === "response" ? "#89d8c8" : emphasis ? "#b6d5ff" : arrow ? "#7898c7" : "#4e6388";
       ctx.lineWidth = emphasis ? 1.65 : 1.15;
       ctx.beginPath();
       ctx.moveTo(x, y);
       if (loop) ctx.bezierCurveTo(loopLeft, loopTop, loopRight, loopTop, endX, endY);
       else ctx.quadraticCurveTo(cx, cy, endX, endY);
-      if (arrow) {
-        ctx.lineTo(endX - 7 * Math.cos(angle - .45), endY - 7 * Math.sin(angle - .45));
-        ctx.moveTo(endX, endY);
-        ctx.lineTo(endX - 7 * Math.cos(angle + .45), endY - 7 * Math.sin(angle + .45));
-      }
+      if (kind === "response") ctx.setLineDash([5, 4]);
       ctx.stroke();
+      ctx.setLineDash([]);
+      if (arrow) {
+        ctx.beginPath();
+        ctx.moveTo(endX - 7 * Math.cos(angle - .45), endY - 7 * Math.sin(angle - .45));
+        ctx.lineTo(endX, endY);
+        ctx.lineTo(endX - 7 * Math.cos(angle + .45), endY - 7 * Math.sin(angle + .45));
+        ctx.stroke();
+      }
+      if (label) {
+        const length = Math.hypot(dx, dy) || 1;
+        labels.push({ text: label, x: loop ? x : (x + 2 * cx + u) / 4 - dy / length * 12,
+          y: loop ? y - 34 : (y + 2 * cy + v) / 4 + dx / length * 12 });
+      }
       if (progress < 1 && emphasis && arrow) {
         const start = 1 - progress;
         const weights = loop ? [start ** 3, 3 * start ** 2 * progress, 3 * start * progress ** 2, progress ** 3] :
@@ -272,6 +297,19 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
         ctx.fill();
         ctx.globalAlpha = 1;
         pulsing = true;
+      }
+    }
+    if (labels.length) {
+      ctx.font = "11px system-ui, sans-serif";
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.lineJoin = "round";
+      ctx.strokeStyle = "#0b0f1b";
+      ctx.fillStyle = "#dce7fb";
+      ctx.lineWidth = 4;
+      for (const { text, x, y } of labels) {
+        ctx.strokeText(text, x, y, 136);
+        ctx.fillText(text, x, y, 136);
       }
     }
     if (!pulsing) pulseStart = undefined;
@@ -348,7 +386,11 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
   function render(): void {
     const active = document.activeElement;
     const activeKey = active instanceof HTMLElement && layer.contains(active) ? active.dataset.point : undefined;
-    map.dataset.hasMapFocus = String(Boolean(beforeFocus));
+    map.dataset.hasMapFocus = String(Boolean(beforeFocus && !flow));
+    map.toggleAttribute("data-flow", Boolean(flow));
+    flowCaption.hidden = !flow;
+    flowTitle.textContent = flow?.title ?? "";
+    flowBoundary.hidden = !flow?.boundaries.length;
     points = new Map();
     const anchors = new Map<string, HTMLElement>();
     links = [];
@@ -357,13 +399,20 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
     focusPoints = [];
     const accessible: string[] = [];
     const selected = selection;
-    const visibleRepositories = view.repositories;
-    const regions = visibleRepositories.map(({ repository, graph }) => {
+    const flowNodes = new Map<string, CodeNode[]>();
+    for (const { repository, node } of flow?.nodes ?? []) {
+      const nodes = flowNodes.get(repository) ?? [];
+      nodes.push(node);
+      flowNodes.set(repository, nodes);
+    }
+    const visibleRepositories = flow ? view.repositories.filter(({ repository }) => flowNodes.has(repository.id)) : view.repositories;
+    const regions = visibleRepositories.map(({ repository, graph }, index) => {
       const name = names.get(repository.id) ?? repository.path;
       const cluster = document.createElement("section");
       cluster.className = "map-cluster";
       cluster.setAttribute("aria-label", name);
       const layout = layoutFor(repository.id);
+      const center = flow ? { x: index * 300, y: 0 } : layout.center;
       cluster.dataset.color = String(layout.color);
       const title = document.createElement("h2");
       const anchor = document.createElement("span");
@@ -372,14 +421,15 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
       title.append(anchor, mapLabel(name));
       anchors.set(repository.id, anchor);
       cluster.append(title);
-      position(title, layout.center);
-      overviewPoints.push(layout.center);
-      visiblePoints.push(layout.center);
+      position(title, center);
+      if (!flow) overviewPoints.push(center);
+      visiblePoints.push(center);
       if (!graph) return cluster;
-      const nodes = new Map(graph.nodes.map(node => [node.id, node]));
+      const shownFlowNodes = flowNodes.get(repository.id);
+      const nodes = new Map((shownFlowNodes ?? graph.nodes).map(node => [node.id, node]));
       const focus = selected?.repository === repository.id ? selected.node : undefined;
       const focusedPaths = new Set(focus ? [focus.path] : []);
-      const mapCalls = focus ? graph.relations.filter(relation => relation.kind === "calls" &&
+      const mapCalls = focus && !flow ? graph.relations.filter(relation => relation.kind === "calls" &&
         (relation.from === focus.id || relation.to === focus.id)) : [];
       const visible = new Map<string, Map<string, CodeNode>>();
       function add(node: CodeNode, representative = false): void {
@@ -388,38 +438,43 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
         if (!representative || markers.size < 4) markers.set(node.id, node);
         visible.set(region, markers);
       }
-      for (const id of overviewFiles.get(repository.id) ?? []) {
-        const node = nodes.get(id);
-        if (node?.kind === "file") add(node, true);
-      }
-      for (const node of graph.nodes) if (node.kind === "file") add(node, true);
-      const files = [...visible.values()].flatMap(markers => [...markers.values()]);
-      overviewFiles.set(repository.id, files.map(file => file.id));
-      for (const file of files) overviewPoints.push(filePoint(layout, file.path));
-      if (focus) {
-        for (const node of graph.nodes) if (node.kind === "file" && focusedPaths.has(node.path)) add(node);
-        add(focus);
-        if (focus.kind !== "function") {
-          const childIds = focus.kind === "type"
-            ? new Set(graph.relations.filter(relation => relation.kind === "contains" && relation.from === focus.id).map(relation => relation.to))
-            : undefined;
-          for (const node of graph.nodes.filter(node => node.kind === "function" &&
-            (childIds ? childIds.has(node.id) : node.path === focus.path)).slice(0, 12)) add(node);
+      const flowPositions = new Map(shownFlowNodes?.map((node, row) => [node.id, { x: center.x, y: (row + 1) * 102 }]));
+      if (shownFlowNodes) {
+        for (const node of shownFlowNodes) add(node);
+      } else {
+        for (const id of overviewFiles.get(repository.id) ?? []) {
+          const node = nodes.get(id);
+          if (node?.kind === "file") add(node, true);
         }
-      }
-      for (const { from, to } of mapCalls) {
-        const source = nodes.get(from), target = nodes.get(to);
-        if (source && target) { add(source); add(target); }
+        for (const node of graph.nodes) if (node.kind === "file") add(node, true);
+        const files = [...visible.values()].flatMap(markers => [...markers.values()]);
+        overviewFiles.set(repository.id, files.map(file => file.id));
+        for (const file of files) overviewPoints.push(filePoint(layout, file.path));
+        if (focus) {
+          for (const node of graph.nodes) if (node.kind === "file" && focusedPaths.has(node.path)) add(node);
+          add(focus);
+          if (focus.kind !== "function") {
+            const childIds = focus.kind === "type"
+              ? new Set(graph.relations.filter(relation => relation.kind === "contains" && relation.from === focus.id).map(relation => relation.to))
+              : undefined;
+            for (const node of graph.nodes.filter(node => node.kind === "function" &&
+              (childIds ? childIds.has(node.id) : node.path === focus.path)).slice(0, 12)) add(node);
+          }
+        }
+        for (const { from, to } of mapCalls) {
+          const source = nodes.get(from), target = nodes.get(to);
+          if (source && target) { add(source); add(target); }
+        }
       }
       const visibleNodes = [...visible.values()].flatMap(markers => [...markers.values()]);
       const shown = new Set(visibleNodes.map(node => node.id));
       const highlighted = new Set(focus ? [focus.id] : []);
-      const callLinks = graph.relations.filter(relation => relation.kind === "calls" &&
+      const callLinks = flow ? [] : graph.relations.filter(relation => relation.kind === "calls" &&
         shown.has(relation.from) && shown.has(relation.to));
       for (const { from, to } of mapCalls) { highlighted.add(from); highlighted.add(to); }
       const selectedFiles = new Map(visibleNodes.filter(node => node.kind === "file").map(node => [node.path, node.id]));
       const parentByChild = new Map<string, string>();
-      for (const { kind, from, to } of graph.relations) {
+      for (const { kind, from, to } of flow ? [] : graph.relations) {
         if (kind === "contains" && shown.has(from) && shown.has(to)) parentByChild.set(to, from);
       }
       for (const node of visibleNodes) {
@@ -450,14 +505,17 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
           dot.setAttribute("aria-hidden", "true");
           const label = mapLabel(node.label);
           button.append(dot, label);
-          const file = filePoint(layout, node.path);
-          const point = node.kind === "file" ? file : symbolPoint(layout, node, file);
-          position(button, point, point.x < layout.center.x);
+          let point = flowPositions.get(node.id);
+          if (!point) {
+            const file = filePoint(layout, node.path);
+            point = node.kind === "file" ? file : symbolPoint(layout, node, file);
+          }
+          position(button, point, flow ? index === 0 && visibleRepositories.length > 1 : point.x < center.x);
           visiblePoints.push(point);
           if (focus && highlighted.has(node.id)) {
             focusPoints.push(point);
           }
-          button.dataset.dimmed = String(Boolean(selected && !highlighted.has(node.id)));
+          button.dataset.dimmed = String(Boolean(!flow && selected && !highlighted.has(node.id)));
           button.addEventListener("click", event => {
             if (event.detail && event.target === label) {
               let nearest = button;
@@ -487,6 +545,7 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
         region.append(markersList);
         cluster.append(region);
       }
+      if (flow) return cluster;
       const dotFor = (node: string) => points.get(pointKey(repository.id, node))?.querySelector<HTMLElement>(".map-dot");
       for (const node of visibleNodes) {
         const to = dotFor(node.id);
@@ -504,7 +563,22 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
       }
       return cluster;
     });
-    for (const connection of view.connections) {
+    for (const { from, to, kind, labels, http } of flow?.connections ?? []) {
+      const origin = points.get(pointKey(from.repository, from.node));
+      const target = points.get(pointKey(to.repository, to.node));
+      if (!origin || !target) continue;
+      const originDot = origin.querySelector<HTMLElement>(".map-dot");
+      const targetDot = target.querySelector<HTMLElement>(".map-dot");
+      if (!originDot || !targetDot) continue;
+      const label = kind === "request" && http ? `${http.method} ${http.path}` :
+        labels?.join(", ") ?? (kind === "response" ? "응답" : undefined);
+      const detail = [...new Set([label, ...(labels ?? [])].filter(Boolean))].join(", ");
+      const description = (point: HTMLButtonElement, repository: string) =>
+        [names.get(repository), point.textContent].filter(Boolean).join(" / ");
+      accessible.push(`${description(origin, from.repository)} → ${description(target, to.repository)}${detail ? ` (${detail})` : ""}`);
+      links.push({ from: originDot, to: targetDot, emphasis: true, arrow: true, kind, label });
+    }
+    for (const connection of flow ? [] : view.connections) {
       if (connection.ambiguous) continue;
       const from = anchors.get(connection.from), to = anchors.get(connection.to);
       if (!from || !to) continue;
@@ -520,7 +594,7 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
     map.hidden = !view.repositories.some(item => item.graph);
     {
       const latestRepositories = repositoryLayoutKey();
-      if (latestRepositories !== overviewRepositories) {
+      if (!flow && latestRepositories !== overviewRepositories) {
         overviewRepositories = latestRepositories;
         automaticPoints = overviewPoints;
       }
@@ -557,12 +631,12 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
     reveal(repository: string, id: string): boolean {
       const node = entry(repository)?.graph?.nodes.find(item => item.id === id);
       if (!node) return false;
-      rememberFocus();
+      if (!flow) rememberFocus();
       pulseStart = undefined;
       selection = { repository, node };
       render();
       onSelect(selection);
-      moveToFocus();
+      if (!flow) moveToFocus();
       return true;
     },
     clear(): void {
@@ -587,20 +661,33 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
       onSelect(selection);
       if (prior) scroll.scrollTo({ left: prior.left, top: prior.top, behavior: "instant" });
     },
-    update(next: GroupView, nextNames: Map<string, string>): void {
-      const changed = next.connections !== view.connections || next.repositories.length !== view.repositories.length ||
+    update(next: GroupView, nextNames: Map<string, string>, nextFlow?: ResolvedFlowGraph): void {
+      const flowChanged = flow?.requestId !== nextFlow?.requestId;
+      const changed = nextFlow !== flow || next.connections !== view.connections || next.repositories.length !== view.repositories.length ||
         next.repositories.some((item, i) => view.repositories[i]?.graph !== item.graph ||
           view.repositories[i]?.repository.id !== item.repository.id || names.get(item.repository.id) !== nextNames.get(item.repository.id));
       view = next;
       names = nextNames;
+      const previousSelection = selection;
+      if (flowChanged) {
+        if (nextFlow && !flow) beforeFlow = { selection, camera };
+        selection = nextFlow ? undefined : beforeFlow?.selection;
+        camera = nextFlow ? undefined : beforeFlow?.camera;
+        if (!nextFlow) beforeFlow = undefined;
+        pulseStart = undefined;
+        movement = undefined;
+      }
+      flow = nextFlow;
       for (const id of overviewFiles.keys()) if (!entry(id)) overviewFiles.delete(id);
       for (const id of layouts.keys()) if (!entry(id)) layouts.delete(id);
       if (selection) {
         const node = entry(selection.repository)?.graph?.nodes.find(item => item.id === selection?.node.id);
-        if (node) selection.node = node;
-        else { selection = undefined; onSelect(); }
+        const shown = !flow || flow.nodes.some(item => item.repository === selection?.repository && item.node.id === node?.id);
+        if (node && shown) selection.node = node;
+        else selection = undefined;
       }
       if (changed) render();
+      if (flowChanged || selection !== previousSelection) onSelect(selection);
     },
   };
 }
