@@ -3,7 +3,7 @@ import { once } from "node:events";
 import { lstat, unlink } from "node:fs/promises";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import { dirname } from "node:path";
-import { ChatService } from "./chat.js";
+import { ChatService, validCompletionRequest } from "./chat.js";
 import { handleChatRequest } from "./chat-http.js";
 import { controlSocket, openHostedTransport } from "./codex-transport.js";
 import { json, readJsonInput, RequestError } from "./local-http.js";
@@ -87,8 +87,23 @@ export async function startChatServer(project: string, root: string) {
   });
 
   const control = serve(async (request, response) => {
-    if (request.method !== "POST" || request.url !== "/connect") throw new RequestError(404, "대화 연결 경로를 확인해 주세요.");
+    if (request.method !== "POST") throw new RequestError(404, "대화 연결 경로를 확인해 주세요.");
     const body = await readJsonInput(request);
+    if (request.url === "/implementation") {
+      if (!Array.isArray(body.paths) || !body.paths.length || !body.paths.every(path => typeof path === "string")) {
+        throw new RequestError(400, "구현 작업 공간을 확인해 주세요.");
+      }
+      if (body.request === undefined) {
+        json(response, 200, { status: chats.implementationBusy(body.paths) ? "busy" : "idle" });
+      } else {
+        if (!validCompletionRequest(body.request) || typeof body.version !== "string") {
+          throw new RequestError(400, "구현을 요청한 대화를 확인해 주세요.");
+        }
+        json(response, 200, { status: chats.claimImplementation(body.request, body.paths, body.version) });
+      }
+      return;
+    }
+    if (request.url !== "/connect") throw new RequestError(404, "대화 연결 경로를 확인해 주세요.");
     if (typeof body.origin !== "string" || !/^http:\/\/127\.0\.0\.1:[1-9]\d{0,4}$/.test(body.origin) ||
         (body.taskRoot !== undefined && typeof body.taskRoot !== "string")) {
       throw new RequestError(400, "World Map의 로컬 주소와 작업 경로를 확인해 주세요.");

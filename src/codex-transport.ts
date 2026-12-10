@@ -131,12 +131,11 @@ async function connectOrStart<T>(project: string, connect: () => Promise<T>, sig
   throw new Error(unavailable);
 }
 
-export async function connectChatServer(project: string, origin: string, taskRoot: string | undefined, signal: AbortSignal) {
-  const root = await projectEndpoint(project);
-  return connectOrStart(project, () => new Promise<unknown>((resolve, reject) => {
-    const body = JSON.stringify({ origin, taskRoot });
+function controlRequest(root: string, path: string, input: object, signal: AbortSignal): Promise<unknown> {
+  return new Promise<unknown>((resolve, reject) => {
+    const body = JSON.stringify(input);
     const call = request({
-      socketPath: controlSocket(root), path: "/connect", method: "POST", signal,
+      socketPath: controlSocket(root), path, method: "POST", signal,
       headers: { "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body) },
     }, response => {
       const chunks: Buffer[] = [];
@@ -151,7 +150,26 @@ export async function connectChatServer(project: string, origin: string, taskRoo
     call.setTimeout(3_000, () => call.destroy(new Error(unavailable)));
     call.on("error", reject);
     call.end(body);
-  }), signal);
+  });
+}
+
+export async function connectChatServer(project: string, origin: string, taskRoot: string | undefined, signal: AbortSignal) {
+  const root = await projectEndpoint(project);
+  return connectOrStart(project, () => controlRequest(root, "/connect", { origin, taskRoot }, signal), signal);
+}
+
+export async function implementationStatus(project: string, paths: string[], request?: string, version?: string) {
+  const root = await projectEndpoint(project);
+  try {
+    const result = await controlRequest(root, "/implementation", { paths, request, version }, AbortSignal.timeout(3_000));
+    const status = (result as { status?: unknown })?.status;
+    if (status === "busy" || status === "idle" || status === "claimed" || status === "missing") return status;
+  } catch (error) {
+    if (request === undefined && connectionUnavailable(error) && !await lstat(appSocket(root)).catch(cause => {
+      if ((cause as NodeJS.ErrnoException).code !== "ENOENT") throw cause;
+    })) return "idle";
+  }
+  throw new Error("대화 서버에서 실행 중인 작업을 확인할 수 없습니다.");
 }
 
 export async function openHostedTransport(root: string, signal: AbortSignal): Promise<CodexTransport> {

@@ -870,7 +870,7 @@ test("작업 대화의 구현 요청에서 검토한 계획으로 전용 작업 
   assert.equal(git("status", "--porcelain"), "");
 });
 
-test("대화 위치와 구현 요청 범위를 구분하고 같은 작업 공간에 순서대로 반영한다", { timeout: 45_000 }, async t => {
+test("대화 위치와 구현 요청 범위를 구분하고 같은 작업 공간에 순서대로 반영한다", { timeout: 55_000 }, async t => {
   const { root, project, repository, after } = await makeFixture(t);
   const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trimEnd();
   git("add", ".");
@@ -892,7 +892,8 @@ test("대화 위치와 구현 요청 범위를 구분하고 같은 작업 공간
   const resultPath = join(folder, result.file);
   await writeFile(resultPath, JSON.stringify(resultPlan));
 
-  const server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+  const flags = ["--codex-chat", "--tasks-dir", tasks];
+  let server = await startServer(project, environment, flags);
   after.push(() => server.stop());
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   after.unshift(() => browser.close());
@@ -947,11 +948,24 @@ test("대화 위치와 구현 요청 범위를 구분하고 같은 작업 공간
   assert.equal((await view(phase.id)).status, "ready");
   assert.equal((await view()).status, "review");
 
+  const beforeRestart = await chatEndpoint(server, page);
+  if (beforeRestart.base !== beforeRestart.origin) {
+    await server.stop();
+    server = await startServer(project, environment, flags);
+    await page.goto(server.url);
+    await showTasks(page);
+    const afterRestart = await chatEndpoint(server, page);
+    assert.equal(afterRestart.base, beforeRestart.base, "대화 서버는 지도 서버를 다시 시작해도 유지됩니다.");
+    t.diagnostic("첫 구현이 실행 중인 대화 서버를 유지한 채 지도 서버만 재시작했습니다.");
+  }
   await parent.click();
   const conflicting = await send("범위 구현 검증 전체");
   await waitAnswer("같은 작업 공간에서 구현 요청을 처리하고 있습니다. 먼저 시작한 실행이 끝난 뒤 다시 요청해 주세요.", conflicting);
   await assert.rejects(access(join(worktree, "verified-result")), { code: "ENOENT" });
   await writeFile(join(root, "release-implementation"), "");
+  if (!await first.isVisible()) await parent.click();
+  await first.click();
+  await messages.getByText("첫 단계 구현 확인", { exact: true }).waitFor();
   await released(firstRequest);
 
   resultPlan.summary = "단계 대화에서 합의한 최신 결과 문구입니다.";
@@ -3292,6 +3306,138 @@ for (const [name, environment, message] of [
     assert.equal(loads(), 1);
   });
 }
+
+test("단계별 PR은 Chrome에서 다른 작업 공간을 사용하고 병합된 단계만 정리한다", { timeout: 50_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t);
+  const git = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], {
+    env: gitEnvironment, encoding: "utf8", timeout: 12_000,
+  }).trim();
+  const commit = (folder, message) => {
+    git(folder, "add", ".");
+    git(folder, "-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid",
+      "commit", "--quiet", "--no-gpg-sign", "-m", message);
+    return git(folder, "rev-parse", "HEAD");
+  };
+  const baseCommit = commit(repository, "단계별 검증 기준");
+  git(repository, "branch", "-M", "main");
+  const bare = join(root, "origin.git");
+  git(root, "init", "--quiet", "--bare", bare);
+  git(repository, "push", "--quiet", bare, "HEAD:refs/heads/main");
+  const remote = "https://github.com/worldmap-fixture/photos.git";
+  git(repository, "remote", "add", "origin", remote);
+  git(repository, "config", "url.file://" + bare + ".insteadOf", remote);
+  const { environment } = await setupCodexFixture(root, after);
+  environment.WORLDMAP_TEST_REMOTE_TICK = join(root, "remote-tick");
+  const pulls = join(root, "pulls.json");
+  const ghProgram = join(root, "read-pull.mjs");
+  await writeFile(ghProgram, [
+    'import { readFileSync } from "node:fs";',
+    'import { join } from "node:path";',
+    'const root = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;',
+    'const result = JSON.parse(readFileSync(join(root, "pulls.json"), "utf8"))[process.argv[4]];',
+    'if (!result || process.argv[2] !== "pr" || process.argv[3] !== "view") process.exit(2);',
+    'console.log(JSON.stringify(result));',
+  ].join("\n"));
+  await writeFile(join(root, "bin", "gh"), '#!/bin/sh\nexec "' + process.execPath + '" "' + ghProgram + '" "$@"\n', { mode: 0o700 });
+
+  const tasks = join(root, "tasks");
+  const folder = join(tasks, "photo");
+  await mkdir(folder, { recursive: true });
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({
+    id: "photo-repo", path: repository, remote: { repository: "worldmap-fixture/photos", branch: "main" },
+  }));
+  const { task, phase } = photoPlan();
+  task.title = "두 단계 별도 PR";
+  task.delivery = "separate";
+  task.workspaces[0].repositoryId = "photo-repo";
+  task.implementation = [{ workspace: task.workspaces[0].id, baseCommit }];
+  const result = { id: "result", title: "결과 안내", file: "worldmap-plan-result.json", dependsOn: [] };
+  const ref = number => [{ repository: "worldmap-fixture/photos", number }];
+  phase.changes[0].pullRequests = ref(1);
+  const resultPlan = { id: result.id, summary: "전송 결과를 표시합니다.",
+    changes: [{ id: "notice", reason: "결과를 확인합니다.", pullRequests: ref(2) }] };
+  task.phases.push(result);
+  await writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task));
+  const firstPlanFile = join(folder, task.phases[0].file);
+  const secondPlanFile = join(folder, result.file);
+  await writeFile(firstPlanFile, JSON.stringify(phase));
+  await writeFile(secondPlanFile, JSON.stringify(resultPlan));
+  const server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1280, height: 850 } });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  await showTasks(page);
+  const parent = taskFolders(page, task.title).locator("summary");
+  const first = page.getByRole("button", { name: task.phases[0].title, exact: true });
+  const second = page.getByRole("button", { name: result.title, exact: true });
+  const input = page.locator("#chat-input");
+  const messages = page.locator("#chat-messages");
+  const endpoint = "/api/task-preparation?" + new URLSearchParams({ task: "photo", id: task.id });
+  const plan = await page.request.get(endpoint).then(response => response.json());
+  assert.deepEqual(plan.workspaces.map(item => item.phaseId), [phase.id, result.id]);
+  const [a, b] = plan.workspaces.map(item => join(folder, item.path));
+  assert.notEqual(a, b);
+
+  const send = async text => {
+    await page.locator("#chat-main-thread").waitFor();
+    await input.fill(text);
+    await input.press("Enter");
+  };
+  await parent.click();
+  await send("전체 범위 준비 검증");
+  await messages.getByText("이 작업의 전용 공간을 준비했습니다.", { exact: true }).waitFor();
+  for (const id of [phase.id, result.id]) {
+    const view = await page.request.get(endpoint + "&phase=" + id).then(response => response.json());
+    assert.equal(view.status, "ready", "전체 구현 승인이 각 단계의 공간을 포함합니다.");
+  }
+  await first.click();
+  await send("범위 구현 검증 limit");
+  await messages.getByText("첫 단계 실행 중", { exact: true }).waitFor();
+  await second.click();
+  await send("범위 구현 검증 result");
+  await messages.getByText("result 구현 확인", { exact: true }).waitFor();
+  assert.equal(await readFile(join(a, "verified-limit"), "utf8"), phase.summary);
+  assert.equal(await readFile(join(b, "verified-result"), "utf8"), resultPlan.summary);
+  await assert.rejects(access(join(a, "verified-result")), { code: "ENOENT" });
+  await assert.rejects(access(join(b, "verified-limit")), { code: "ENOENT" });
+  assert.notEqual(git(a, "branch", "--show-current"), git(b, "branch", "--show-current"));
+  await writeFile(join(root, "release-implementation"), "");
+  await first.click();
+  await messages.getByText("첫 단계 구현 확인", { exact: true }).waitFor();
+
+  const firstHead = commit(a, "첫 단계 PR");
+  const secondHead = commit(b, "둘째 단계 PR");
+  const unpublished = join(b, "local-draft.txt");
+  await writeFile(unpublished, "둘째 단계에서 보존할 변경");
+  git(a, "push", "--quiet", bare, firstHead + ":refs/heads/main");
+  await writeFile(environment.WORLDMAP_TEST_REMOTE_TICK, "");
+  const pull = (number, head, merged) => ({
+    number, url: "https://github.com/worldmap-fixture/photos/pull/" + number,
+    state: merged ? "MERGED" : "OPEN", mergedAt: merged ? "2026-12-05T00:00:00Z" : null,
+    baseRefName: "main", headRefOid: head, mergeCommit: merged ? { oid: head } : null, reviewDecision: "APPROVED",
+  });
+  await atomicSave(pulls, JSON.stringify({ 1: pull(1, firstHead, true), 2: pull(2, secondHead, false) }));
+  await send("단계별 PR 마무리 검증");
+  await messages.getByText("단계별 PR의 병합 확인을 요청했습니다.", { exact: true }).waitFor();
+  const deadline = Date.now() + 22_000;
+  while (await access(a).then(() => true, error => {
+    assert.equal(error.code, "ENOENT");
+    return false;
+  })) {
+    assert.ok(Date.now() < deadline, "병합된 첫 단계의 작업 공간이 정리됩니다.");
+    await wait(60);
+  }
+  assert.equal(await readFile(unpublished, "utf8"), "둘째 단계에서 보존할 변경");
+  assert.equal(git(b, "rev-parse", "HEAD"), secondHead);
+  await access(firstPlanFile);
+  await access(secondPlanFile);
+  await taskFolders(page, task.title).waitFor();
+  t.diagnostic("두 단계의 작업 폴더와 브랜치가 분리됐고, 첫 PR 병합 후 둘째 작업 폴더와 미커밋 변경이 보존됐습니다.");
+});
 
 for (const restart of [false, true]) {
   test(restart ? "재실행 뒤 A를 선택할 때 원격 마무리를 재개한다" : "한 번의 PR 요청 뒤 전체 병합과 검색 공개로 A만 완료한다",

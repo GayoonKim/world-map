@@ -12,13 +12,13 @@ import type { CleanupTarget } from "./workspace-preparation.js";
 
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 type Ticket = { key: string; id: string; planVersion: string; phaseVersions?: ReadonlyMap<string, string>;
-  expires?: number; implementation?: string };
+  expires?: number };
 type Published = { tip: string; publication: string };
 type Removal = { targets: CleanupTarget[]; files: { name: string; digest: string; phaseId?: string }[];
   groups: { id: string; merges: string[] }[];
 };
 type Record = {
-  key: string; id: string; request: string; version: string; summary: CompletedTask;
+  key: string; id: string; phaseId?: string; request: string; version: string; summary: CompletedTask;
   state: "waiting" | "cleaning" | "files" | "completed"; removal?: Removal; folder: string; dev: number; ino: number;
 };
 type Job = { record: Record; work?: Promise<void>; error?: string; merged?: number };
@@ -27,6 +27,7 @@ const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "E
 const pollingMilliseconds = 10_000;
 
 export function remoteCompletion(config: string, catalog: () => TaskCatalog | undefined, dependencies: {
+  busy(plan: CompletionPlan): Promise<boolean>;
   remote(id: string): RemoteBranch | undefined;
   sync(id: string, commits: string[]): Promise<Published>;
   current(id: string, published: Published): Promise<boolean>;
@@ -38,11 +39,15 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   const tickets = new Map<string, Ticket>();
   const active = new Map<string, Job>();
   const resuming = new Set<string>();
+  const arming = new Map<string, Promise<void>>();
   let closed = false;
-  const slot = (key: string, id: string) => digest(JSON.stringify([key, id]));
-  const path = (key: string, id: string) => join(directory, slot(key, id) + ".json");
-  const busy = (job: Job) => [...tickets.values()].some(ticket => (ticket.expires === undefined || ticket.expires > Date.now()) &&
-    ticket.key === job.record.key && ticket.id === job.record.id);
+  const slot = (key: string, id: string, phaseId?: string) =>
+    digest(JSON.stringify(phaseId === undefined ? [key, id] : [key, id, phaseId]));
+  const path = (key: string, id: string, phaseId?: string) => join(directory, slot(key, id, phaseId) + ".json");
+  const phasesFor = (key: string, id: string) => catalog()?.chatTarget(key, id)?.phaseVersions?.keys() ?? [];
+  const busy = (job: Job) => job.record.phaseId === undefined &&
+    [...tickets.values()].some(ticket => (ticket.expires === undefined || ticket.expires > Date.now()) &&
+      ticket.key === job.record.key && ticket.id === job.record.id);
 
   async function folder(create = false) {
     if (create) await mkdir(directory, { mode: 0o700 }).catch(error => {
@@ -56,9 +61,9 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     return true;
   }
 
-  async function load(key: string, id: string): Promise<Record | undefined> {
+  async function load(key: string, id: string, phaseId?: string): Promise<Record | undefined> {
     if (!await folder()) return;
-    const handle = await open(path(key, id), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
+    const handle = await open(path(key, id, phaseId), constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch(error => {
       if (!missing(error)) throw error;
     });
     if (!handle) return;
@@ -66,12 +71,12 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       const info = await handle.stat();
       if (!info.isFile() || info.size > 1_048_576) throw new Error("마무리 기록을 확인해 주세요.");
       const record = JSON.parse(await handle.readFile("utf8")) as Record;
-      if (record.key !== key || record.id !== id || !validCompletionRequest(record.request) ||
+      if (record.key !== key || record.id !== id || record.phaseId !== phaseId || !validCompletionRequest(record.request) ||
           !["waiting", "cleaning", "files", "completed"].includes(record.state)) {
         throw new Error("마무리 기록을 확인해 주세요.");
       }
       // 공통 계획이 남아 있으면 임시 종료 전 저장된 완료 기록에서 정리를 재개한다.
-      if (record.state === "completed" && await sameFolder(record) &&
+      if (record.phaseId === undefined && record.state === "completed" && await sameFolder(record) &&
           await fileDigest(record.folder, commonPlanName) !== undefined) record.state = "files";
       return record;
     } finally { await handle.close(); }
@@ -82,7 +87,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     const temporary = join(directory, randomUUID() + ".tmp");
     try {
       await writeFile(temporary, JSON.stringify(record) + "\n", { flag: "wx", mode: 0o600 });
-      await rename(temporary, path(record.key, record.id));
+      await rename(temporary, path(record.key, record.id, record.phaseId));
     } finally { await rm(temporary, { force: true }); }
   }
 
@@ -101,7 +106,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
 
   async function readPlan(record: Record): Promise<CompletionPlan> {
     await checkFolder(record);
-    const plan = await catalog()?.completion(record.key, record.id);
+    const plan = await catalog()?.completion(record.key, record.id, record.phaseId);
     if (!plan || plan.folder !== record.folder || plan.completionVersion !== record.version) {
       throw new Error("마무리 요청 이후 계획이 바뀌었습니다. 최신 계획에 연결된 PR을 확인하고 다시 요청해 주세요.");
     }
@@ -117,6 +122,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   }
 
   async function filesToRemove(plan: CompletionPlan) {
+    if (plan.phaseId !== undefined) return [];
     const files: Removal["files"] = [];
     const bindings = [
       { name: taskThreadFileName(plan.id) },
@@ -154,7 +160,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       await unlink(join(record.folder, item.name)).catch(error => { if (!missing(error)) throw error; });
     }
     record.state = "completed";
-    await rmdir(record.folder).catch(() => {});
+    if (record.phaseId === undefined) await rmdir(record.folder).catch(() => {});
   }
 
   async function process(job: Job, queries: Map<string, Promise<MergedPull | undefined>>) {
@@ -169,6 +175,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       return;
     }
     const plan = await readPlan(record);
+    if (await dependencies.busy(plan)) return;
     const targets = new Map(plan.targets.map(target => {
       const remote = dependencies.remote(target.repositoryId);
       if (!remote) throw new Error("수정한 저장소의 지도용 폴더와 자동 갱신 기준 브랜치를 지정해 주세요.");
@@ -214,7 +221,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     if (prepared.status === "rejected") throw prepared.reason;
 
     const recheck = async () => {
-      if (closed || busy(job) || !(await Promise.all([...published].map(([id, result]) => dependencies.current(id, result)))).every(Boolean)) {
+      if (closed || busy(job) || await dependencies.busy(plan) || !(await Promise.all([...published].map(([id, result]) => dependencies.current(id, result)))).every(Boolean)) {
         throw new Error("작업을 사용 중이거나 지도 공개본이 바뀌었습니다. 다음 확인에서 다시 점검합니다.");
       }
       await readPlan(record);
@@ -276,22 +283,19 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       tickets.set(request, { key, id, planVersion: target.planVersion, phaseVersions: target.phaseVersions,
         expires: Date.now() + 30 * 60_000 });
     },
-    claimImplementation(plan: PreparationPlan, phaseId: string | undefined, request?: string) {
+    checkImplementation(plan: PreparationPlan, phaseId: string | undefined, request?: string) {
       const { key, id, planVersion } = plan;
-      if ([...tickets].some(([token, ticket]) =>
-        token !== request && ticket.key === key && ticket.id === id && ticket.implementation)) {
-        throw new RequestError(409, "같은 작업 공간에서 구현 요청을 처리하고 있습니다. 먼저 시작한 실행이 끝난 뒤 다시 요청해 주세요.");
+      if ([...active.values()].some(({ record }) => record.key === key && record.id === id &&
+          (record.state === "cleaning" || record.state === "files") &&
+          (record.phaseId === undefined || plan.targets.some(target => target.phaseId === record.phaseId)))) {
+        throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
       }
-      if (request === undefined && phaseId === undefined) return;
+      if (request === undefined && phaseId === undefined && plan.targets.every(target => target.phaseId === undefined)) return;
       const ticket = request === undefined ? undefined : tickets.get(request);
       const reviewed = phaseId === undefined ? ticket?.planVersion : ticket?.phaseVersions?.get(phaseId);
       if (!ticket || ticket.key !== key || ticket.id !== id || ticket.expires !== undefined || reviewed !== planVersion) {
         throw new RequestError(409, "현재 대화에서 검토한 구현 범위와 최신 계획을 확인해 주세요.");
       }
-      if (ticket.implementation && ticket.implementation !== planVersion) {
-        throw new RequestError(409, "이 요청의 구현 범위를 바꾸려면 새 메시지로 구현을 요청해 주세요.");
-      }
-      ticket.implementation = planVersion;
     },
     cancel(key: string, id: string, request: string) {
       const ticket = tickets.get(request);
@@ -310,59 +314,100 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         if (remote) throw new RequestError(409, "현재 작업의 마무리 요청을 다시 확인해 주세요.");
         return;
       }
-      let job: Job | undefined;
-      try {
+      const jobs: Job[] = [];
+      const jobKey = slot(key, id);
+      const register = (arming.get(jobKey) ?? Promise.resolve()).catch(() => {}).then(async () => {
         if (!remote) return;
-        const plan = await catalog()?.completion(key, id);
-        if (!plan || plan.planVersion !== ticket.planVersion) throw new RequestError(409, "현재 작업 계획과 PR을 다시 확인해 주세요.");
-        const previous = active.get(slot(key, id));
-        if (previous?.work) await previous.work;
-        if (previous && previous.record.state !== "waiting") {
-          throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
+        const catalogNow = catalog();
+        const task = catalogNow?.list().tasks.find(item => item.id === id && item.key === key);
+        const split = catalogNow?.chatTarget(key, id)?.delivery === "separate";
+        if (!task || !catalogNow) throw new RequestError(409, "현재 진행 중인 작업을 다시 선택해 주세요.");
+        const scopes = split ? [...phasesFor(key, id)] : [undefined];
+        for (const phaseId of scopes) {
+          const scoped = slot(key, id, phaseId);
+          const previous = active.get(scoped);
+          if (previous?.work) await previous.work;
+          const priorRecord = previous?.record ?? await load(key, id, phaseId);
+          if (priorRecord && priorRecord.state !== "waiting") {
+            if (split) continue;
+            throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
+          }
+          const plan = await catalogNow.completion(key, id, phaseId).catch(error => {
+            if (!split) throw error;
+          });
+          const reviewed = phaseId === undefined ? ticket.planVersion : ticket.phaseVersions?.get(phaseId);
+          if (!plan || plan.planVersion !== reviewed) {
+            if (split) continue;
+            throw new RequestError(409, "현재 작업 계획과 PR을 다시 확인해 주세요.");
+          }
+          const { dev, ino } = await lstat(plan.folder);
+          const title = phaseId === undefined ? task.title : task.phases.find(phase => phase.id === phaseId)!.title;
+          const record: Record = { key, id, phaseId, request, version: plan.completionVersion,
+            summary: { key, title, summary: plan.summary }, state: "waiting", folder: plan.folder, dev, ino };
+          await save(record);
+          const job = { record };
+          jobs.push(job);
+          active.set(scoped, job);
         }
-        const { dev, ino } = await lstat(plan.folder);
-        const task = catalog()!.list().tasks.find(item => item.id === id && item.key === key);
-        if (!task) throw new RequestError(409, "현재 진행 중인 작업을 다시 선택해 주세요.");
-        const record: Record = { key, id, request, version: plan.completionVersion,
-          summary: { key, title: task.title, summary: plan.summary }, state: "waiting", folder: plan.folder, dev, ino };
-        await save(record);
-        job = { record };
-        active.set(slot(key, id), job);
-      } finally {
+        if (!jobs.length) throw new RequestError(409, "현재 작업 계획과 PR을 다시 확인해 주세요.");
+      });
+      arming.set(jobKey, register);
+      try { await register; }
+      finally {
+        if (arming.get(jobKey) === register) arming.delete(jobKey);
         tickets.delete(request);
         dependencies.changed(key, id);
+        for (const job of jobs) run(job);
       }
-      if (job) run(job);
     },
     async resume(key: string, id: string, request: string) {
       const keyId = slot(key, id);
-      if (active.has(keyId) || resuming.has(keyId)) return;
+      if (resuming.has(keyId) || arming.has(keyId) || !catalog()?.chatTarget(key, id)) return;
       resuming.add(keyId);
+      let resumed = false;
       try {
-        const record = await load(key, id);
-        if (!record || record.state === "completed" || active.has(keyId) || !catalog()?.chatTarget(key, id)) return;
-        await checkFolder(record);
-        record.request = request;
-        await save(record);
-        const job = { record };
-        active.set(keyId, job);
-        run(job);
-        return request;
+        for (const phaseId of [undefined, ...phasesFor(key, id)]) {
+          const scoped = slot(key, id, phaseId);
+          if (active.has(scoped)) continue;
+          const record = await load(key, id, phaseId);
+          if (!record || record.state === "completed") continue;
+          await checkFolder(record);
+          record.request = request;
+          await save(record);
+          const job = { record };
+          active.set(scoped, job);
+          run(job);
+          resumed = true;
+        }
+        return resumed ? request : undefined;
       } finally { resuming.delete(keyId); }
     },
     async view(key: string, id: string, request: string) {
-      const keyId = slot(key, id);
       const ticket = tickets.get(request);
       if (ticket?.key === key && ticket.id === id) return { status: "pending" };
-      const job = active.get(keyId);
-      const record = job?.record ?? await load(key, id);
-      if (!record || record.request !== request) return;
-      return { status: record.state === "completed" ? "completed" : "pending",
-        summary: record.state === "completed" ? record.summary : undefined, error: job?.error, merged: job?.merged };
+      const jobs = [];
+      for (const phaseId of [undefined, ...phasesFor(key, id)]) {
+        const job = active.get(slot(key, id, phaseId));
+        const record = job?.record ?? await load(key, id, phaseId);
+        if (record?.request === request) jobs.push({ record, error: job?.error, merged: job?.merged });
+      }
+      if (!jobs.length) return;
+      const pending = jobs.find(job => job.record.state !== "completed");
+      const first = pending ?? jobs[0];
+      const summary = jobs.length === 1 ? first.record.summary : {
+        key, title: catalog()?.list().tasks.find(task => task.key === key && task.id === id)?.title ?? first.record.summary.title,
+        summary: {
+          changes: jobs.flatMap(job => job.record.summary.summary?.changes ?? []),
+          locations: jobs.flatMap(job => job.record.summary.summary?.locations ?? []),
+        },
+      };
+      return { status: pending ? "pending" : "completed",
+        summary: pending ? undefined : summary, error: first.error, merged: first.merged };
     },
     async close() {
       closed = true;
       clearInterval(timer);
+      await Promise.allSettled(arming.values());
       await Promise.all([...active.values()].map(job => job.work));
     },
   };

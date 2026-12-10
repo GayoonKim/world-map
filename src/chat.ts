@@ -21,7 +21,8 @@ export type ModelChoice = { model: string; name: string; efforts: string[]; defa
 type ModelSelection = { model: string; name?: string; effort?: string };
 type RateWindow = { minutes: number; used: number; resetsAt?: number };
 type Answer = { view: Approval; id: RequestId; responses: object[] };
-type Completion = { request: string; folder: string; dev: number; ino: number; reported: boolean; remote: boolean; expires?: NodeJS.Timeout };
+type Completion = { request: string; folder: string; dev: number; ino: number; reported: boolean; remote: boolean;
+  implementation?: { paths: string[]; version: string }; expires?: NodeJS.Timeout };
 export interface ChatView {
   messages: Item[];
   running: boolean;
@@ -190,6 +191,10 @@ function implementationInstructions(project: string, task: Target, planVersion: 
     "현재 사용자 메시지와 맥락에서 이 작업의 실제 코드 구현을 맡겼는지 판단합니다. 사용자의 의도가 명확한 구현 요청이 승인입니다. 계획 수정, 검토, 동작 설명만 요청받으면 계획과 설명 범위에서 답하고 작업 준비나 코드 수정을 시작하지 않습니다. 구현 여부가 모호하면 의도부터 확인합니다.",
     "사용자가 명시한 구현 범위를 우선합니다. 대상이 문맥으로 명확하면 상위 대화의 기본 범위는 전체 계획, 하위 대화의 기본 범위는 선택한 단계입니다. 전체나 다른 단계를 명시한 요청은 현재 대화의 위치와 관계없이 그 범위로 처리합니다. 범위가 모호하면 코드 수정 전에 확인하세요.",
     "전체를 요청받으면 공통 계획에 나열된 최신 세부 계획을 모두 읽고 한 번에 구현과 검증을 진행하세요. 한 단계만 요청받으면 그 단계의 계획으로 구현하고, 필요한 선행 조건은 확인한 뒤 추가 구현이 필요하면 사용자와 범위를 맞추세요.",
+    "공통 계획의 delivery가 shared이거나 생략되면 같은 저장소의 단계를 한 PR로 제출할 때 쓰는 작업 공간을 공유합니다. 단계마다 별도 PR을 제출해 달라는 의사가 명확하면 공통 계획의 delivery를 separate로 설정하고 최신 계획을 검토하도록 안내하세요. PR 제출 방식이 바뀌면 새 계획 버전으로 다시 구현을 요청받은 뒤 시작합니다.",
+    task.delivery === "separate"
+      ? "현재 계획은 단계별 PR 방식입니다. 준비 결과의 workspaces에서 phaseId로 해당 단계의 경로를 확인하세요. 전체 구현에서는 각 단계의 전용 작업 공간에 해당 변경만 반영합니다. PR을 만들 때도 각 단계의 변경과 전용 브랜치를 함께 확인합니다."
+      : "현재 계획은 공유 작업 공간 방식입니다. 단계가 달라도 같은 저장소에서는 준비된 현재 브랜치와 기존 변경을 이어서 사용합니다.",
     scopes.length ? "이번 요청에서 검토한 범위입니다. phase가 null이면 전체 계획입니다. " + JSON.stringify(scopes) : "",
     planVersion && request && defaultVersion
       ? `명확한 구현 요청에 응답할 때만 ${JSON.stringify(join(project, ".worldmap", "browser-port"))}의 포트로 127.0.0.1에 접속하세요. 기본 범위는 GET ${route}를 조회합니다. 받은 planVersion과 이번 대화 요청의 계획 버전 ${defaultVersion}을 대조하세요. 기본 범위와 다른 요청은 위 목록에서 해당 경로와 버전을 사용하세요. 버전이 일치하면 상태가 ready인 경우에도 같은 경로에 Origin을 해당 로컬 서버 주소, Content-Type을 application/json으로 지정해 POST {"planVersion":"${defaultVersion}"}를 보냅니다. 다른 범위라면 그 범위의 검토 버전을 본문에 사용하세요. 응답이 성공한 뒤 GET으로 ready를 확인합니다.`
@@ -515,6 +520,7 @@ export class ChatService {
     const record = state.completion;
     state.completion = undefined;
     if (!record || this.completions.get(record.request) !== record) return false;
+    record.implementation = undefined;
     if (state.target) void this.notifyCompletion(record.request, state.target, { action: "finish", remote: completed && record.remote }).catch(() => {
       if (completed && record.remote) {
         state.error = "PR은 열었지만 자동 마무리를 등록하지 못했습니다. PR 연결과 World Map 실행 상태를 확인해 주세요.";
@@ -563,6 +569,24 @@ export class ChatService {
   forgetCompletion(request: string): void {
     clearTimeout(this.completions.get(request)?.expires);
     this.completions.delete(request);
+  }
+
+  implementationBusy(paths: readonly string[], request?: string): boolean {
+    return [...this.completions.values()].some(record =>
+      record.request !== request && record.implementation?.paths.some(path => paths.includes(path)));
+  }
+
+  claimImplementation(request: string, paths: string[], version: string): "busy" | "missing" | "claimed" {
+    const record = this.completions.get(request);
+    if (!record || record.expires || !paths.every(path => path.startsWith(record.folder + "/") || path.startsWith(record.folder + "\\"))) {
+      return "missing";
+    }
+    if (record.implementation && (record.implementation.version !== version ||
+        paths.length !== record.implementation.paths.length ||
+        paths.some(path => !record.implementation!.paths.includes(path)))) return "missing";
+    if (this.implementationBusy(paths, request)) return "busy";
+    record.implementation = { paths, version };
+    return "claimed";
   }
 
   completionStatus(request: string): "pending" | "completed" | undefined {

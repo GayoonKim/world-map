@@ -369,7 +369,7 @@ async function handle(line, client) {
         await complete(thread, turn, "가운데에서 최신 계획을 검토해 주세요.");
         return;
       }
-      if (text === "이 변경을 이제 코드에 반영해 줘." || text.startsWith("범위 구현 검증 ")) {
+      if (text === "이 변경을 이제 코드에 반영해 줘." || text === "전체 범위 준비 검증" || text.startsWith("범위 구현 검증 ")) {
         const requested = text.startsWith("범위 구현 검증 ") ? text.slice("범위 구현 검증 ".length) : undefined;
         const phase = requested === "전체" ? null : requested;
         const scope = requested === undefined ? thread.preparation : thread.scopes.find(scope => scope.phase === phase);
@@ -431,6 +431,11 @@ async function handle(line, client) {
           return;
         }
         await complete(thread, turn, "이 작업의 전용 공간을 준비했습니다.");
+        return;
+      }
+      if (text === "단계별 PR 마무리 검증") {
+        assert.ok(thread.canTrackRemote && dirname(thread.cwd) === join(root, "tasks"));
+        await complete(thread, turn, "단계별 PR의 병합 확인을 요청했습니다.\n\n[[worldmap-remote-finish-ready]]");
         return;
       }
       if (text === "커밋하고 푸시해서 PR 열어 줘") {
