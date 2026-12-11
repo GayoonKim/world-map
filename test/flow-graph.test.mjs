@@ -87,6 +87,7 @@ test("질문별 지도는 검증한 경로를 대표 단계로 묶고 재시도�
   const focused = focusFlowOverview(previous, followUp);
   assert.equal(focused.requestId, "follow-up");
   assert.equal(focused.overviewRequestId, previous.requestId);
+  assert.deepEqual(focused.boundaries.map(({ reason }) => reason), ["overview-unresolved"]);
   assert.deepEqual(focused.presentation.nodes, previous.presentation.nodes);
   assert.deepEqual(focused.presentation.connections.filter(edge => edge.focus).map(edge => edge.labels), [
     ["재전송 선택 시"], ["기존 사진 재사용"],

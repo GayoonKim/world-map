@@ -153,7 +153,12 @@ let graphConnected = false;
 let refreshNumber = 0;
 let view: GroupView = { repositories: [], connections: [] };
 let renderedFiles = "";
-let activeFlow: { delivery: ChatFlowDelivery; graph: ResolvedFlowGraph; publications: string } | undefined;
+let activeFlow: {
+  baseDelivery: ChatFlowDelivery;
+  followUpDelivery?: ChatFlowDelivery;
+  graph: ResolvedFlowGraph;
+  publications: string;
+} | undefined;
 
 const clearMap = get<HTMLButtonElement>("clear-map-focus");
 const searchForm = get<HTMLFormElement>("map-search");
@@ -564,7 +569,10 @@ function showView(): void {
   if (activeFlow) {
     const publications = flowPublications();
     if (publications !== activeFlow.publications) {
-      const graph = resolveFlowGraph(view, activeFlow.delivery);
+      const base = resolveFlowGraph(view, activeFlow.baseDelivery);
+      const graph = activeFlow.followUpDelivery
+        ? focusFlowOverview(base, resolveFlowGraph(view, activeFlow.followUpDelivery)) ?? base
+        : base;
       if (graph.nodes.length) activeFlow = { ...activeFlow, graph, publications };
       else {
         activeFlow = undefined;
@@ -685,8 +693,9 @@ events.addEventListener("chat-flow-result", event => {
   const resolved = resolveFlowGraph(view, delivery);
   const publications = flowPublications();
   const previous = activeFlow?.graph;
-  const retained = delivery.result.overview?.followUp && previous && activeFlow?.publications === publications
-    ? focusFlowOverview(previous, resolved) : undefined;
+  const retained = delivery.result.overview?.followUp && activeFlow?.publications === publications
+    ? focusFlowOverview(activeFlow.followUpDelivery ? resolveFlowGraph(view, activeFlow.baseDelivery) : activeFlow.graph, resolved)
+    : undefined;
   const flow = retained ?? resolved;
   if (flow.nodes.length) {
     const topology = (graph: ResolvedFlowGraph) => JSON.stringify([
@@ -697,8 +706,13 @@ events.addEventListener("chat-flow-result", event => {
     const changed = !previous || topology(previous) !== topology(flow);
     const presentationChanged = flow.presentation?.summarized && JSON.stringify(previous?.presentation) !== JSON.stringify(flow.presentation);
     const boundariesChanged = JSON.stringify(previous?.boundaries) !== JSON.stringify(flow.boundaries);
-    if (changed || presentationChanged || boundariesChanged) {
-      activeFlow = { delivery: retained && activeFlow ? activeFlow.delivery : delivery, graph: flow, publications };
+    const displayChanged = changed || presentationChanged || boundariesChanged;
+    if (displayChanged || retained) {
+      activeFlow = retained && activeFlow
+        ? { ...activeFlow, followUpDelivery: delivery, graph: flow }
+        : { baseDelivery: delivery, graph: flow, publications };
+    }
+    if (displayChanged) {
       if (changed) closeNodeSource(false);
       worldMap.update(view, repositoryNames(), flow);
     }

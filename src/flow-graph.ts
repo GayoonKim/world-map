@@ -186,17 +186,17 @@ function describeFlow(
   return { nodes: visible.length ? visible : [start], connections: [...connections.values()], summarized: true };
 }
 
-export function focusFlowOverview(previous: ResolvedFlowGraph, current: ResolvedFlowGraph): ResolvedFlowGraph | undefined {
-  if (!previous.presentation?.summarized || !current.presentation?.summarized) return;
-  const focus = new Set(current.presentation.connections.filter(link => link.focus).map(linkKey));
-  const oldLinks = new Set(previous.presentation.connections.map(linkKey));
-  if (!focus.size || current.presentation.connections.some(link => !oldLinks.has(linkKey(link)))) return;
-  const boundaries = new Map([...previous.boundaries, ...current.boundaries].map(boundary =>
+export function focusFlowOverview(base: ResolvedFlowGraph, followUp: ResolvedFlowGraph): ResolvedFlowGraph | undefined {
+  if (!base.presentation?.summarized || !followUp.presentation?.summarized) return;
+  const focus = new Set(followUp.presentation.connections.filter(link => link.focus).map(linkKey));
+  const baseLinks = new Set(base.presentation.connections.map(linkKey));
+  if (!focus.size || followUp.presentation.connections.some(link => !baseLinks.has(linkKey(link)))) return;
+  const boundaries = new Map([...base.boundaries, ...followUp.boundaries].map(boundary =>
     [JSON.stringify([boundary.reason, boundary.from, boundary.to]), boundary]));
-  return { ...previous, requestId: current.requestId, overviewRequestId: previous.overviewRequestId ?? previous.requestId,
+  return { ...base, requestId: followUp.requestId, overviewRequestId: base.requestId,
     boundaries: [...boundaries.values()],
-    presentation: { ...previous.presentation,
-      connections: previous.presentation.connections.map(({ focus: _previousFocus, ...link }) =>
+    presentation: { ...base.presentation,
+      connections: base.presentation.connections.map(({ focus: _baseFocus, ...link }) =>
         focus.has(linkKey(link)) ? { ...link, focus: true } : link),
     },
   };

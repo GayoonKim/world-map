@@ -949,12 +949,13 @@ test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 �
   { timeout: 45_000 }, async t => {
     const { root, project, after } = await makeWorkspace(t);
     const client = join(root, "photo-client"), backend = join(root, "photo-backend");
+    const other = join(root, "other-code");
     const config = join(project, ".worldmap");
     const tasks = join(root, "tasks");
     const taskFolder = join(tasks, "photo");
-    await Promise.all([config, taskFolder, join(client, "src"), join(backend, "src")]
+    await Promise.all([config, taskFolder, join(client, "src"), join(backend, "src"), other]
       .map(path => mkdir(path, { recursive: true })));
-    for (const path of [client, backend]) execFileSync("git", ["init", "--quiet", path], { env: gitEnvironment });
+    for (const path of [client, backend, other]) execFileSync("git", ["init", "--quiet", path], { env: gitEnvironment });
     const clientSource = [
       "export function attachPhoto(photo: string) {", "  return sendPhoto(photo);", "}",
       "function sendPhoto(photo: string, failed = false) {", "  if (failed) return handleFailure(photo);",
@@ -972,8 +973,10 @@ test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 �
     await Promise.all([
       writeFile(join(client, "src", "photo.ts"), clientSource),
       writeFile(backendFile, backendSource),
+      writeFile(join(other, "Other.swift"), "struct Other { func run() {} }\n"),
       writeFile(join(config, "repository.json"), JSON.stringify({ repositories: [
         { id: "photo-client", path: client }, { id: "photo-backend", path: backend },
+        { id: "other-code", path: other },
       ] })),
       writeFile(join(config, "tasks-folder.json"), JSON.stringify({ path: tasks })),
       writeFile(join(taskFolder, "worldmap-task.json"), JSON.stringify(task)),
@@ -987,7 +990,7 @@ test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 �
     const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(8_000);
     const map = page.waitForResponse(async response => response.url().endsWith("/api/group") && response.ok() &&
-      (await response.json()).repositories.filter(entry => entry.publication).length === 2);
+      (await response.json()).repositories.filter(entry => entry.publication).length === 3);
     await page.goto(server.url);
     await map;
     const endpoint = await chatEndpoint(server, page);
@@ -1033,6 +1036,24 @@ test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 �
     assert.deepEqual(await failureRelations(), [failureDescription]);
     assert.equal(await source.isVisible(), true);
     assert.equal(await page.locator('#map-nodes [aria-pressed="true"]').innerText(), "접수 성공");
+    async function applyFollowUp(scenario) {
+      const request = send(scenario);
+      await page.waitForResponse(async response => response.ok() && response.request().method() === "POST" &&
+        new URL(response.url()).searchParams.get("flow") === await request);
+    }
+    const boundary = page.locator("#map-flow-boundary");
+    await applyFollowUp("http-summary-retry-warning");
+    await boundary.waitFor();
+    await applyFollowUp("http-summary-retry");
+    const warningCleared = await boundary.isHidden();
+    await rename(join(other, "Other.swift"), join(other, "Checkpoint.swift"));
+    await page.locator('#directory-list button[title="Checkpoint.swift"]').waitFor({ state: "attached" });
+    assert.deepEqual({ warningCleared, focusedRelations: await emphasized.allTextContents() }, {
+      warningCleared: true,
+      focusedRelations: ["photo-client / 재전송 → photo-client / 사진 전송 (기존 전송 재사용)"],
+    });
+    assert.deepEqual(await labels(), ["사진 전송", "실패", "재전송", "접수 성공"]);
+    assert.equal(await source.isVisible(), true);
     await page.getByRole("button", { name: "코드 창 닫기" }).click();
     await send("http-full");
     await title("사진 전송과 재전송").waitFor();
@@ -1074,7 +1095,7 @@ test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 �
       response.url() === flowUrl && response.request().method() === "POST" && response.ok());
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
     await caption.waitFor({ state: "hidden" });
-    assert.deepEqual(await labels(), ["photo.ts", "routes.ts"]);
+    assert.deepEqual(await labels(), ["Checkpoint.swift", "photo.ts", "routes.ts"]);
     await writeFile(join(root, "release-http-delayed"), "");
     await acknowledged;
     assert.equal((await page.request.get(flowUrl, { headers: { Origin: endpoint.origin } })).status(), 404);
@@ -1090,7 +1111,7 @@ test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 �
     await page.reload();
     await page.locator("#map-nodes").getByRole("button", { name: "routes.ts" }).waitFor();
     assert.equal(await caption.isVisible(), false);
-    assert.equal((await protocol()).filter(entry => entry.method === "turn/start").length, 7);
+    assert.equal((await protocol()).filter(entry => entry.method === "turn/start").length, 9);
     t.diagnostic(`Chrome ${browser.version()}에서 앱 및 서버 원문, 실패와 재전송, 작업 화면 왕복, 늦은 결과 정리, 지도 공개본 변경을 확인했습니다.`);
   });
 

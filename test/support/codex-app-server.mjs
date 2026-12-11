@@ -306,10 +306,13 @@ async function handle(line, client) {
               { segments: [3], label: "일시 실패" }, { segments: [3], label: "입력 오류" }, { segments: [4] },
               { segments: [5], label: "기존 전송 재사용" }] };
           }
-          if (scenario === "http-summary-retry") {
+          if (scenario === "http-summary-retry" || scenario === "http-summary-retry-warning") {
             output = { title: "재전송 질문", start: retry, segments: [{ kind: "call", from: retry, to: send }],
               overview: { followUp: true, steps: [{ location: retry, label: "재전송" }, { location: send, label: "사진 전송" }],
                 links: [{ segments: [0], label: "기존 전송 재사용", focus: true }] } };
+            if (scenario === "http-summary-retry-warning") {
+              output.segments.push({ kind: "call", from: send, to: client("missingHandler", 4) });
+            }
           }
         }
         const result = JSON.stringify(output);
