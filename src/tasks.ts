@@ -6,7 +6,7 @@ import { performance } from "node:perf_hooks";
 import { watch } from "chokidar";
 import { commonPlanName, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
 import type { PhasePlan, PhasePreview, PullRequestReference, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
-import { commonPolicyDigest, currentPull, holdView, parseReviewFile, pullKey, pullReviewFile, reviewView } from "./pr-review.js";
+import { currentPull, holdView, parseReviewFile, pullKey, pullReviewFile, reviewView } from "./pr-review.js";
 import type { CurrentPull, ReviewAssessment, ReviewFile, ReviewView } from "./pr-review.js";
 import { isProtected, readSource } from "./sources.js";
 
@@ -288,7 +288,6 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     remoteReading = true;
     try {
       const pulls = new Map<string, CurrentPull | undefined>();
-      let ywypPolicy: Promise<string | undefined> | undefined;
       let updated = false;
       for (const [key, entry] of candidates) {
         const refs = references(entry);
@@ -308,14 +307,12 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
           if (!pulls.has(id)) pulls.set(id, await currentPull(root, ref).catch(() => undefined));
           const remote = pulls.get(id);
           const { assessment } = candidate;
-          const policy = assessment.commonPolicy;
-          const currentPlan = entry.planVersion === (entry.reviewFile as ReviewFile).planVersion &&
-            (policy === undefined || policy === await (ywypPolicy ??= commonPolicyDigest().catch(() => undefined)));
+          const currentPlan = entry.planVersion === (entry.reviewFile as ReviewFile).planVersion;
           const view = remote
             ? reviewView(assessment, remote, currentPlan)
             : holdView(ref, "GitHub에서 PR의 최신 상태를 확인하지 못했습니다.");
           if (view) next.push(view);
-          else if (remote?.open && !remote.draft && policy === undefined && assessment.status === "pass" && approved) {
+          else if (remote?.open && !remote.draft && assessment.status === "pass" && approved) {
             const confirmed = await Promise.resolve().then(() =>
               approved(taskPreparation(entry, join(root, key), entry.plan!.id, reviewPhase(entry, ref)))).catch(() => false);
             if (!confirmed) {

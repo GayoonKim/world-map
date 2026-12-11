@@ -4605,7 +4605,7 @@ test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱�
   t.diagnostic("Chrome " + browser.version() + ". TSX 원문과 TS 검색 결과를 열고 호출 대상의 갱신을 확인했습니다.");
 });
 
-test("YWYP 없이 승인 계획과 통과, 리뷰 대기, 검증 보류를 같은 Chrome 탭에 반영한다", { timeout: 40_000 }, async t => {
+test("별도 정책 파일 없이 승인 계획과 통과, 리뷰 대기, 검증 보류를 같은 Chrome 탭에 반영한다", { timeout: 40_000 }, async t => {
   const { root, project, repository, after } = await makeFixture(t);
   const { environment } = await setupCodexFixture(root, after);
   const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trim();
@@ -4617,8 +4617,6 @@ test("YWYP 없이 승인 계획과 통과, 리뷰 대기, 검증 보류를 같�
   const directory = join(root, "fixture-tools");
   await mkdir(directory);
   const state = join(root, "pulls.json");
-  const policy = join(root, "pr-operations.md");
-  await assert.rejects(access(policy), { code: "ENOENT" });
   const writes = join(root, "remote-writes.log");
   await writeFile(state, JSON.stringify(remote));
   await writeFile(join(directory, "gh"), `#!/usr/bin/env node
@@ -4648,7 +4646,7 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   await writeFile(plan, JSON.stringify(task));
   await writeFile(join(taskFolder, "worldmap-plan-limit.json"), JSON.stringify(phase));
   const server = await startServer(project, { ...environment, PATH: directory + ":" + environment.PATH + ":" + process.env.PATH,
-    WORLDMAP_TEST_PULLS: state, WORLDMAP_TEST_WRITES: writes, WORLDMAP_YWYP_PR_POLICY: policy }, ["--codex-chat", "--tasks-dir", tasks]);
+    WORLDMAP_TEST_PULLS: state, WORLDMAP_TEST_WRITES: writes }, ["--codex-chat", "--tasks-dir", tasks]);
   after.push(() => server.stop());
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   after.unshift(() => browser.close());
@@ -4701,7 +4699,8 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
     source: { path: callerPath, line: callerLine } };
   const hold = { ...basis, number: 13, status: "hold", reason: "실기기 검증 결과가 없습니다.", nextAction: "검사를 실행해 주세요.",
     log: "https://github.com/team/fixture/actions/runs/45/job/67" };
-  const save = reviews => atomicSave(report, JSON.stringify({ schemaVersion: 2, planVersion: preparation.planVersion, reviews }));
+  const save = (reviews, schemaVersion = 2) =>
+    atomicSave(report, JSON.stringify({ schemaVersion, planVersion: preparation.planVersion, reviews }));
   await save([waiting, hold]);
   await prTab.click();
   const panel = page.getByRole("tabpanel", { name: "PR 검토" });
@@ -4737,7 +4736,9 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   await save([{ ...waiting, reason: "다음 검토에서 확인할 동작이 바뀌었습니다." }]);
   await panel.getByText("다음 검토에서 확인할 동작이 바뀌었습니다.").waitFor();
   assert.deepEqual(await page.locator("#task-list .task-row-status").allTextContents(), ["리뷰 대기"]);
-  await save([{ ...basis, number: 12, status: "pass" }]);
+  await save([{ ...basis, number: 12, status: "pass", commonPolicy: "7".repeat(64), risk: "low", planMatched: true,
+    verification: { head: base, author: "작성자", reviewer: "비작성자", evidence: "실행 기록",
+      checks: [{ name: "필수 검사", result: "pass", evidence: "검사 원문" }] } }], 1);
   await panel.getByText("현재 계획의 승인 기록을 확인하지 못했습니다.").waitFor();
   const reviewRoute = "/api/task-pr-review?task=photo&id=photo-size&pullRepository=team%2Ffixture&pull=12";
   const readReview = () => page.request.get(reviewRoute).then(async response => {
@@ -4763,7 +4764,6 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   assert.deepEqual(await page.locator("#task-list .task-row-status").allTextContents(), ["검증 보류"]);
   assert.equal((await page.request.get(reviewRoute)).status(), 409);
   assert.equal(page.url(), server.url + "/");
-  await assert.rejects(access(policy), { code: "ENOENT" });
   await assert.rejects(access(writes), { code: "ENOENT" });
 });
 
@@ -4778,9 +4778,6 @@ test("PR 조회 중 계획과 승인이 바뀌면 이전 판정을 게시용으�
   await mkdir(directory);
   await mkdir(taskFolder, { recursive: true });
   await mkdir(join(project, ".worldmap"));
-  const policy = join(root, "pr-operations.md");
-  const policyText = "합성 검토 정책";
-  await writeFile(policy, policyText);
   const { task, phase } = photoPlan();
   const ref = { repository: "team/fixture", number: 12 };
   task.implementation = [{ workspace: "app", baseCommit: head }];
@@ -4815,7 +4812,7 @@ const delay = require("node:timers/promises").setTimeout;
   console.log(${JSON.stringify(JSON.stringify(remote))});
 })().catch(error => { console.error(error.message); process.exitCode = 1; });
 `, { mode: 0o755 });
-  const server = await startServer(project, { PATH: directory + ":" + process.env.PATH, WORLDMAP_YWYP_PR_POLICY: policy },
+  const server = await startServer(project, { PATH: directory + ":" + process.env.PATH },
     ["--tasks-dir", join(root, "tasks")]);
   after.push(() => server.stop());
   const request = (path, options) => fetch(server.url + path, { ...options, signal: AbortSignal.timeout(8_000) });
@@ -4840,11 +4837,8 @@ const delay = require("node:timers/promises").setTimeout;
     assert.fail("계획 승인 기록이 준비되지 않았습니다.");
   }
   const report = join(taskFolder, "worldmap-pr-review.json");
-  const pass = { ...ref, status: "pass", risk: "low", planMatched: true, head, base: head, baseRef: "main",
-    commonPolicy: createHash("sha256").update(policyText).digest("hex"),
-    verification: { head, author: "작성자", reviewer: "비작성자", evidence: "실행 기록",
-      checks: [{ name: "필수 검사", result: "pass", evidence: "검사 원문" }] } };
-  const publishable = planVersion => atomicSave(report, JSON.stringify({ schemaVersion: 1, planVersion, reviews: [pass] }));
+  const pass = { ...ref, status: "pass", head, base: head, baseRef: "main" };
+  const publishable = planVersion => atomicSave(report, JSON.stringify({ schemaVersion: 2, planVersion, reviews: [pass] }));
   const versionA = (await currentPlan()).planVersion;
   await approve(versionA);
   await publishable(versionA);

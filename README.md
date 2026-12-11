@@ -39,6 +39,8 @@ npx @gy4054/worldmap --codex-chat
 
 ## 작업과 PR 사용 흐름
 
+**진행 중인 작업**에 등록할 계획에는 변경 범위, 구현 방식과 선택 이유, 사용 예시, 완료 기준과 확인 방법을 적습니다. 큰 작업은 함께 검토할 변경을 한 단계로 묶고, 단계별로 선행 작업과 같은 코드를 바꿔 충돌할 수 있는 부분을 적습니다. 간단한 작업은 한 단계로 충분합니다. 계획 작성 방식과 PR 검토 기준은 팀의 방식을 따릅니다.
+
 1. **작업 계획**에서 변경 내용과 완료 기준을 읽고 **테스트 계획**에서 절차와 통과 조건을 확인합니다. 작업 폴더의 기본 위치는 `.worldmap/tasks`입니다.
 2. 검토한 변경을 PR로 연결하려면 작업 대화에서 “커밋하고 푸시해서 PR 열어 줘”라고 요청하세요. **PR 검토**에서 상태를 확인하려면 해당 저장소에 접근할 수 있는 계정으로 GitHub CLI(`gh`)에 로그인하세요.
 3. **리뷰 대기**가 표시되면 사람이 판단할 항목을 확인하세요. **검증 보류**가 표시되면 검사 누락, 선행 PR 대기 또는 계획과 커밋 변경 등 기록된 조건을 확인하세요. **멈춘 이유**와 **다음 조치**에서 해당 PR에 필요한 작업을 확인할 수 있습니다.
@@ -73,7 +75,7 @@ World Map은 마무리 대기 중인 PR을 10초마다 확인합니다. 재실�
 | [주요 설계 결정](https://github.com/GayoonKim/world-map/blob/main/docs/architecture.md) | 계획 입력 계약, 전용 작업 공간, 지도 갱신과 완료 요약 |
 | [로컬 실행과 개발 검사](#개발-검사) | 소스 빌드, 추가 저장소 등록, 로컬 포장과 회귀 검사 |
 | [기여 안내](https://github.com/GayoonKim/world-map/blob/main/CONTRIBUTING.md) | 변경 검증과 PR 제출 방법 |
-| [PR 검토 기록과 YWYP 게시](#pr-검토-기록과-ywyp-게시) | 테스트 및 PR 검토 JSON 형식과 게시 CLI |
+| [PR 검토 기록](https://github.com/GayoonKim/world-map/blob/main/docs/architecture.md#pr-검토-기록) | 테스트 및 PR 검토 입력 형식 |
 
 ## 보안과 데이터
 
@@ -125,35 +127,3 @@ npx --yes --package ../gy4054-worldmap-0.1.0.tgz world-map
 World Map의 자체 코드와 공개용 문서는 **PolyForm Noncommercial 1.0.0**으로 공개합니다. 비상업 목적의 사용과 수정을 허용하며, 재배포할 때는 라이선스의 고지 조건을 따릅니다. [프로젝트 라이선스](LICENSE) [공식 원문](https://polyformproject.org/licenses/noncommercial/1.0.0)
 
 Apache-2.0으로 이미 공개된 버전에는 당시 라이선스가 적용됩니다. [전환 전 라이선스](https://github.com/GayoonKim/world-map/blob/81136bd619f604d9f76cf210e82e3ca0c30413a4/LICENSE) [외부 의존성 고지](https://github.com/GayoonKim/world-map/blob/main/THIRD_PARTY_NOTICES.md)
-
-## PR 검토 기록과 YWYP 게시
-
-<details>
-<summary>테스트 및 PR 검토 JSON, 게시 CLI</summary>
-
-### 테스트 및 PR 검토 JSON
-
-테스트 계획은 공통 계획의 `review.tests`에 기록합니다. 항목마다 이름 `name`, 실행 조건과 절차 `steps`, 통과 기준 `expected`를 넣고, 필요하면 운영 근거 `basis`를 덧붙입니다.
-
-에이전트는 팀의 PR 검토 기준을 적용하고, 공통 계획 옆의 `worldmap-pr-review.json`에 결과를 저장합니다. World Map이 작업 계획과 PR의 현재 상태를 대조해 표시합니다.
-
-- 검토 파일에는 `schemaVersion: 2`, 작업 상세 API에서 확인한 `planVersion`, `reviews` 배열을 지정합니다.
-- 각 판정에는 `repository`, `number`, PR 커밋 `head`, 기준 브랜치 커밋 `base`, 기준 브랜치 이름 `baseRef`를 넣습니다.
-- 통과는 `status: "pass"`로 기록합니다. 최신 승인 계획과 일치하는 통과는 조치할 상태를 숨깁니다. 사람 리뷰는 `"review"`, 검증 보류는 `"hold"`로 기록하고 `reason`과 `nextAction`을 넣습니다.
-- 필요하면 담당 역할 `owner`, 코드 위치 `source: { "path": "...", "line": 1 }`, 같은 저장소의 GitHub Actions 실행 주소 `log`를 연결합니다.
-- PR 자체 검사를 통과해도 선행 PR 때문에 병합을 기다리는 경우에는 영향받는 작업의 검토 기록에서 `"hold"`로 저장합니다. `reason`에 기다리는 PR과 보류 이유를, `nextAction`에 선행 PR을 처리한 뒤 다시 확인할 항목을 적습니다.
-- 계획 버전이나 PR 커밋, 기준 브랜치 커밋이 바뀌면 **검증 보류**를 표시합니다.
-
-### 기존 YWYP 판정과 게시 CLI
-
-`schemaVersion: 1`은 YWYP 호환 형식입니다. `commonPolicy`에 YWYP 기준 파일의 SHA-256을, `projectPolicy`와 선택 항목 `projectPolicyPath`에 적용한 프로젝트 기준을 연결합니다. 통과에는 `risk: "low"`, `planMatched: true`와 `verification`의 `head`, 작성자 `author`, 비작성자 `reviewer`, 실행 근거 `evidence`, 통과한 `checks`가 필요합니다. 검사마다 `name`, `result: "pass"`, `evidence`를 적습니다.
-
-검토 결과를 GitHub에 게시하도록 승인받은 경우, World Map이 실행 중인 프로젝트 폴더에서 다음 명령의 값을 바꿔 실행하세요.
-
-```text
-node "<World Map 설치 위치>/dist/pr-review-cli.js" "<작업 폴더명>" "<작업 ID>" "<owner/repo>" "<PR 번호>"
-```
-
-게시 CLI는 설치된 YWYP의 `references/pr-operations.md`와 대조합니다. 같은 원문을 다른 위치에서 읽으려면 `WORLDMAP_YWYP_PR_POLICY`를 지정하세요. GitHub App으로 게시할 때는 `WORLDMAP_REVIEW_PUBLISHER`에 실제 봇 로그인을 지정합니다. 결과에는 댓글이나 Check의 ID와 링크가 출력됩니다.
-
-</details>

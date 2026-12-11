@@ -11,6 +11,8 @@
 
 ## PR 작성
 
+`main`을 대상으로 PR을 열거나 갱신하면 GitHub Actions가 macOS에서 Node.js 22와 Chrome으로 `npm ci`, `npm test`를 실행합니다. PR의 Checks에서 결과를 확인하세요.
+
 작업 브랜치에서 World Map의 `main`을 대상으로 PR을 열고 다음 내용을 적어 주세요.
 
 - 해결하려는 문제와 기대 동작
