@@ -4098,8 +4098,8 @@ test("단계별 PR은 Chrome에서 다른 작업 공간을 사용하고 병합�
 for (const samePhase of [false, true]) {
   const title = samePhase
     ? "Chrome에서 한 단계의 PR 두 개가 모두 병합된 뒤에만 작업 공간을 정리한다"
-    : "Chrome에서 앱 PR만 병합되면 앱 단계의 작업 공간만 정리한다";
-  test(title, { timeout: 50_000 }, async t => {
+    : "Chrome에서 사진 재전송의 앱과 서버 PR이 모두 반영된 뒤 상위 작업을 정리한다";
+  test(title, { timeout: 70_000 }, async t => {
     const { root, project, repository: app, after } = await makeFixture(t);
     const git = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], {
       env: gitEnvironment, encoding: "utf8", timeout: 12_000,
@@ -4151,10 +4151,16 @@ for (const samePhase of [false, true]) {
     await writeFile(join(config, "repository.json"), JSON.stringify({ repositories: [appRemote.config, backendRemote.config] }));
     const { task, phase } = photoPlan();
     task.delivery = "separate";
+    if (!samePhase) {
+      task.title = "사진 메시지 재전송";
+      task.review.change = "메시지 전송에 실패하면 기존 사진을 재사용합니다.";
+      task.phases[0].title = "앱 재전송";
+      phase.summary = "기존 업로드 ID로 메시지만 다시 보냅니다.";
+    }
     task.workspaces[0].repositoryId = appRemote.config.id;
     task.workspaces.push({ id: "backend", repositoryId: backendRemote.config.id, path: "code/backend" });
     task.implementation = [{ workspace: "app", baseCommit: appBase }, { workspace: "backend", baseCommit: backendBase }];
-    const result = { id: "result", title: "결과 안내", file: "worldmap-plan-result.json", dependsOn: [] };
+    const result = { id: "result", title: samePhase ? "결과 안내" : "서버 메시지 저장", file: "worldmap-plan-result.json", dependsOn: [] };
     task.phases.push(result);
     const appRef = { repository: appRemote.config.remote.repository, number: 1 };
     const backendRef = { repository: backendRemote.config.remote.repository, number: 2 };
@@ -4164,11 +4170,12 @@ for (const samePhase of [false, true]) {
       changes: [{ id: "notice", reason: "결과를 확인합니다.", ...(samePhase ? {} : { pullRequests: [backendRef] }) }] };
     const firstFile = join(folder, task.phases[0].file);
     const secondFile = join(folder, result.file);
-    await writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task));
+    const commonFile = join(folder, "worldmap-task.json");
+    await writeFile(commonFile, JSON.stringify(task));
     await writeFile(firstFile, JSON.stringify(phase));
     await writeFile(secondFile, JSON.stringify(resultPlan));
 
-    const server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+    let server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
     after.push(() => server.stop());
     const browser = await chromium.launch({ executablePath: chrome, headless: true });
     after.unshift(() => browser.close());
@@ -4191,7 +4198,7 @@ for (const samePhase of [false, true]) {
     const firstEndpoint = endpoint + "&phase=" + phase.id;
     const secondEndpoint = endpoint + "&phase=" + result.id;
     const view = async path => {
-      const response = await page.request.get(path);
+      const response = await page.request.get(new URL(path, server.url).href);
       assert.ok(response.ok(), await response.text());
       return response.json();
     };
@@ -4225,9 +4232,15 @@ for (const samePhase of [false, true]) {
     if (!samePhase) await assert.rejects(access(unused), { code: "ENOENT" });
     const draft = join(secondBackend, "local-draft.txt");
     await writeFile(join(appWorktree, "app-change.txt"), "앱 PR 변경\n");
+    if (!samePhase) {
+      await writeFile(join(appWorktree, "PhotoRetry.swift"), "func retryPhotoMessage(uploadedPhotoID: String) -> String { uploadedPhotoID }\n");
+    }
     const appHead = commit(appWorktree, "앱 PR");
     const backendWorktree = firstBackend ?? secondBackend;
     await writeFile(join(backendWorktree, "backend.txt"), "백엔드 PR 변경\n");
+    if (!samePhase) {
+      await writeFile(join(backendWorktree, "photo-message.js"), "export function sendPhotoMessage(photoId) { return { photoId }; }\n");
+    }
     const backendHead = commit(backendWorktree, "백엔드 PR");
     await writeFile(draft, "다른 단계 변경\n");
     const backendBranch = git(secondBackend, "branch", "--show-current");
@@ -4245,13 +4258,13 @@ for (const samePhase of [false, true]) {
     await appFolder.getByRole("button", { name: task.phases[0].title, exact: true }).click();
     const request = await send("단계별 PR 마무리 검증");
     await messages.getByText("단계별 PR의 병합 확인을 요청했습니다.", { exact: true }).waitFor();
-    const completion = "/api/task-completion?" + new URLSearchParams({ task: "photo", id: task.id, request });
-    const waitForCompletion = async expected => {
+    let completion = "/api/task-completion?" + new URLSearchParams({ task: "photo", id: task.id, request });
+    const waitForCompletion = async (expected, allowError = false) => {
       const deadline = Date.now() + 15_000;
       do {
-        const response = await page.request.get(completion);
+        const response = await page.request.get(new URL(completion, server.url).href);
         const state = await response.json();
-        assert.equal(state.error, undefined, JSON.stringify(state));
+        if (!allowError) assert.equal(state.error, undefined, JSON.stringify(state));
         if (response.ok() && await expected(state)) return state;
         await wait(75);
       } while (Date.now() < deadline);
@@ -4273,6 +4286,9 @@ for (const samePhase of [false, true]) {
         return true;
       }));
       assert.equal(git(backendRemote.bare, "rev-parse", "refs/heads/main"), backendBase);
+      await access(commonFile);
+      await appFolder.waitFor();
+      t.diagnostic("Chrome " + browser.version() + "에서 앱 PR만 병합된 뒤 상위 작업이 유지됐습니다.");
     }
     await assert.rejects(access(appWorktree), { code: "ENOENT" });
     assert.equal(await readFile(draft, "utf8"), "다른 단계 변경\n");
@@ -4282,6 +4298,41 @@ for (const samePhase of [false, true]) {
     await appFolder.getByRole("button", { name: result.title, exact: true }).click();
     await page.locator("#chat-main-thread").waitFor();
     t.diagnostic("Chrome " + browser.version() + "에서 병합된 단계의 작업 공간만 제거됐고 다른 단계의 브랜치와 미커밋 파일이 남았습니다.");
+    if (samePhase) return;
+
+    git(secondBackend, "push", "--quiet", backendRemote.bare, "HEAD:refs/heads/main");
+    await recordMerges(true);
+    await waitForCompletion(state => state.error?.includes("미커밋 변경"), true);
+    assert.equal(await readFile(draft, "utf8"), "다른 단계 변경\n");
+    await access(commonFile);
+    await appFolder.waitFor();
+    await server.stop();
+    server = await startServer(project, environment, ["--codex-chat", "--tasks-dir", tasks]);
+    await page.goto(server.url);
+    await showTasks(page);
+    const resumed = page.waitForResponse(response => new URL(response.url()).pathname === "/api/task-completion" &&
+      response.request().method() === "POST" && response.request().postDataJSON()?.action === "resume");
+    await appFolder.locator("summary").click();
+    const resumedResponse = await resumed;
+    assert.ok((await resumedResponse.json()).request, "저장한 작업 마무리를 재개합니다.");
+    const resumedUrl = new URL(resumedResponse.url());
+    completion = resumedUrl.pathname + resumedUrl.search;
+    await waitForCompletion(state => state.error?.includes("미커밋 변경"), true);
+    assert.equal(await readFile(draft, "utf8"), "다른 단계 변경\n");
+    await rm(draft);
+
+    await waitForCompletion(state => state.status === "completed", true);
+    await assert.rejects(access(secondBackend), { code: "ENOENT" });
+    for (const [repository, filename] of [["photos", "PhotoRetry.swift"], ["backend", "photo-message.js"]]) {
+      const search = await view("/api/search?" + new URLSearchParams({ repository, q: filename }));
+      assert.ok(search.matches.some(match => match.path === filename), JSON.stringify(search));
+    }
+    assert.equal(await access(commonFile).then(() => true, () => false), false,
+      "마지막 단계 완료 후 상위 계획이 정리됩니다.");
+    await taskFolders(page, task.title).first().waitFor({ state: "detached" });
+    for (const file of [firstFile, secondFile]) await assert.rejects(access(file), { code: "ENOENT" });
+    await page.locator("#task-completion-summary").getByRole("heading", { name: "완료한 작업: " + task.title }).waitFor();
+    t.diagnostic("Chrome " + browser.version() + "에서 두 병합본이 검색에 반영되고 상위 작업이 목록에서 사라졌습니다.");
   });
 }
 

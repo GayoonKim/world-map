@@ -20,6 +20,7 @@ type Removal = { targets: CleanupTarget[]; files: { name: string; digest: string
 type Record = {
   key: string; id: string; phaseId?: string; request: string; version: string; summary: CompletedTask;
   state: "waiting" | "cleaning" | "files" | "completed"; removal?: Removal; folder: string; dev: number; ino: number;
+  phaseWorktrees?: string[];
 };
 type Job = { record: Record; work?: Promise<void>; error?: string; merged?: number };
 
@@ -163,19 +164,64 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     if (record.phaseId === undefined) await rmdir(record.folder).catch(() => {});
   }
 
+  async function finishPublishedFiles(job: Job) {
+    const record = job.record;
+    const snapshots = await Promise.all(record.removal!.groups.map(async ({ id, merges }) =>
+      ({ id, published: await dependencies.sync(id, merges) })));
+    if (record.phaseWorktrees) {
+      await checkFolder(record);
+      for (const path of record.phaseWorktrees) {
+        if (await lstat(join(record.folder, path)).catch(error => { if (!missing(error)) throw error; })) {
+          throw new Error("정리한 세부 계획의 전용 작업 공간이 다시 생겼습니다. 로컬 변경을 확인해 주세요.");
+        }
+      }
+      const current = await Promise.all(snapshots.map(({ id, published }) => dependencies.current(id, published)));
+      if (!current.every(Boolean)) throw new Error("지도 공개본이 바뀌었습니다. 다음 확인에서 다시 점검합니다.");
+    }
+    if (closed || busy(job)) return;
+    await finishFiles(record);
+    job.error = undefined;
+    dependencies.changed(record.key, record.id);
+  }
+
+  async function finishSeparateTask(job: Job, plan: CompletionPlan) {
+    const record = job.record;
+    const completed = await Promise.all(plan.phases.map(({ id }) => {
+      const phase = active.get(slot(record.key, record.id, id))?.record;
+      return phase ?? load(record.key, record.id, id);
+    }));
+    if (completed.some(phase => phase?.state !== "completed")) return;
+
+    const mergesByRepository = new Map<string, Set<string>>();
+    for (const phase of completed) {
+      if (!phase?.removal) throw new Error("세부 계획의 완료 기록을 확인해 주세요.");
+      await readPlan(phase).catch(() => {
+        throw new Error("완료한 세부 계획의 기록이 현재 계획과 다릅니다. 완료 당시의 세부 계획을 확인해 주세요.");
+      });
+      for (const { id, merges } of phase.removal.groups) {
+        const commits = mergesByRepository.get(id) ?? new Set<string>();
+        for (const merge of merges) commits.add(merge);
+        mergesByRepository.set(id, commits);
+      }
+    }
+    const removal = { targets: [], files: await filesToRemove(plan),
+      groups: [...mergesByRepository].map(([id, merges]) => ({ id, merges: [...merges] })) };
+    await readPlan(record);
+    if (closed || busy(job) || await dependencies.busy(plan)) return;
+    await save({ ...record, state: "files", removal });
+    record.state = "files";
+    record.removal = removal;
+    await finishPublishedFiles(job);
+  }
+
   async function process(job: Job, queries: Map<string, Promise<MergedPull | undefined>>) {
     const record = job.record;
     if (closed || busy(job)) return;
-    if (record.state === "files") {
-      await Promise.all(record.removal!.groups.map(group => dependencies.sync(group.id, group.merges)));
-      if (closed) return;
-      await finishFiles(record);
-      job.error = undefined;
-      dependencies.changed(record.key, record.id);
-      return;
-    }
+    if (record.state === "files") return finishPublishedFiles(job);
     const plan = await readPlan(record);
     if (await dependencies.busy(plan)) return;
+    if (record.phaseWorktrees) return finishSeparateTask(job, plan);
+
     const targets = new Map(plan.targets.map(target => {
       const remote = dependencies.remote(target.repositoryId);
       if (!remote) throw new Error("수정한 저장소의 지도용 폴더와 자동 갱신 기준 브랜치를 지정해 주세요.");
@@ -257,7 +303,14 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         job.error = message;
         dependencies.changed(job.record.key, job.record.id);
       }
-    }).finally(() => { job.work = undefined; });
+    }).finally(() => {
+      job.work = undefined;
+      const { key, id, phaseId, state } = job.record;
+      if (phaseId !== undefined && state === "completed") {
+        const parent = active.get(slot(key, id));
+        if (parent?.record.phaseWorktrees) run(parent, queries);
+      }
+    });
   }
 
   const timer = setInterval(() => {
@@ -322,7 +375,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         const task = catalogNow?.list().tasks.find(item => item.id === id && item.key === key);
         const split = catalogNow?.chatTarget(key, id)?.delivery === "separate";
         if (!task || !catalogNow) throw new RequestError(409, "현재 진행 중인 작업을 다시 선택해 주세요.");
-        const scopes = split ? [...phasesFor(key, id)] : [undefined];
+        const scopes = split ? [...phasesFor(key, id), undefined] : [undefined];
         for (const phaseId of scopes) {
           const scoped = slot(key, id, phaseId);
           const previous = active.get(scoped);
@@ -340,10 +393,11 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
             if (split) continue;
             throw new RequestError(409, "현재 작업 계획과 PR을 다시 확인해 주세요.");
           }
+          const phaseWorktrees = split && phaseId === undefined ? plan.targets.map(({ path }) => path) : undefined;
           const { dev, ino } = await lstat(plan.folder);
           const title = phaseId === undefined ? task.title : task.phases.find(phase => phase.id === phaseId)!.title;
           const record: Record = { key, id, phaseId, request, version: plan.completionVersion,
-            summary: { key, title, summary: plan.summary }, state: "waiting", folder: plan.folder, dev, ino };
+            summary: { key, title, summary: plan.summary }, state: "waiting", folder: plan.folder, dev, ino, phaseWorktrees };
           await save(record);
           const job = { record };
           jobs.push(job);
@@ -392,17 +446,12 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         if (record?.request === request) jobs.push({ record, error: job?.error, merged: job?.merged });
       }
       if (!jobs.length) return;
-      const pending = jobs.find(job => job.record.state !== "completed");
+      const parent = jobs.find(job => job.record.phaseId === undefined);
+      const pending = jobs.find(job => job.record.phaseId !== undefined && job.record.state !== "completed") ??
+        jobs.find(job => job.record.state !== "completed");
       const first = pending ?? jobs[0];
-      const summary = jobs.length === 1 ? first.record.summary : {
-        key, title: catalog()?.list().tasks.find(task => task.key === key && task.id === id)?.title ?? first.record.summary.title,
-        summary: {
-          changes: jobs.flatMap(job => job.record.summary.summary?.changes ?? []),
-          locations: jobs.flatMap(job => job.record.summary.summary?.locations ?? []),
-        },
-      };
-      return { status: pending ? "pending" : "completed",
-        summary: pending ? undefined : summary, error: first.error, merged: first.merged };
+      return { status: pending ? "pending" : "completed", summary: pending ? undefined : parent?.record.summary,
+        error: parent?.error ?? first.error, merged: first.merged };
     },
     async close() {
       closed = true;

@@ -477,7 +477,8 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     async completion(key, id, phaseId) {
       const { entry, prepared } = await preparation(key, id, phaseId);
       const split = entry.plan!.delivery === "separate";
-      if (split !== (phaseId !== undefined)) throw new Error("완료할 PR의 제출 단위를 확인해 주세요.");
+      const scoped = phaseId !== undefined;
+      if (!split && scoped) throw new Error("완료할 PR의 제출 단위를 확인해 주세요.");
       const phases = phaseId === undefined ? [...entry.phases.values()] : [entry.phases.get(phaseId)];
       const changes = phases.flatMap(phase => !phase || typeof phase === "string" ? [] : phase.changes);
       if (!changes.length || changes.some(change => !change.pullRequests?.length)) {
@@ -486,10 +487,10 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const linked = references(entry, phaseId).map(({ repository, number }) => ({ repository: repository.toLowerCase(), number }));
       if (split) for (const ref of linked) reviewPhase(entry, ref);
       const planPhases = entry.plan!.phases.filter(phase => phaseId === undefined || phase.id === phaseId);
-      return { ...prepared, phaseId, completionVersion: split
+      return { ...prepared, phaseId, completionVersion: scoped
         ? createHash("sha256").update(planSource([prepared.planVersion, linked])).digest("hex")
         : entry.completionVersion!,
-        references: linked, summary: split ? { changes: [planPhases[0].title], locations: [] } : entry.item.summary,
+        references: linked, summary: scoped ? { changes: [planPhases[0].title], locations: [] } : entry.item.summary,
         phases: planPhases.map(({ id, file }) => ({ id, file })) };
     },
     async close() {
