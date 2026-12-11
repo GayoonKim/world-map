@@ -15,7 +15,8 @@ export type ReviewAssessment = PullRequestReference & {
   { status: "pass" }
 );
 export type ReviewView = PullRequestReference & {
-  status: HoldStatus; title?: string; reason: string; nextAction: string; owner?: string; head?: string; source?: SourceLocation; log?: string;
+  status: HoldStatus; title?: string; reason: string; nextAction: string; discussion?: string;
+  owner?: string; head?: string; source?: SourceLocation; log?: string;
 };
 export type ReviewFile = { schemaVersion: 1 | 2; planVersion: string; reviews: ReviewAssessment[] };
 export type CurrentPull = { head: string; base: string; baseRef: string; open: boolean; draft: boolean; title?: string };
@@ -119,12 +120,21 @@ export function holdView(ref: PullRequestReference, reason: string): ReviewView 
     nextAction: "작업 대화에서 최신 PR과 검증 결과를 다시 확인해 주세요." };
 }
 
+const changedReviewBasis = "계획이나 PR의 최신 기준이 바뀌어 다시 검증해야 합니다.";
+
+export function stalePlanReview(view: ReviewView): ReviewView {
+  const hold = { ...holdView(view, changedReviewBasis), title: view.title };
+  const discussion = view.status === "review" ? view.nextAction : view.discussion;
+  return discussion ? { ...hold, reason: view.reason, discussion } : hold;
+}
+
 export function reviewView(review: ReviewAssessment, remote: CurrentPull, currentPlan: boolean): ReviewView | undefined {
   if (!remote.open || remote.draft) return;
-  if (!currentPlan || !matchesPull(review, remote)) {
-    return { ...holdView(review, "계획이나 PR의 최신 기준이 바뀌어 다시 검증해야 합니다."), title: remote.title };
+  if (!matchesPull(review, remote) || (review.status === "pass" && !currentPlan)) {
+    return { ...holdView(review, changedReviewBasis), title: remote.title };
   }
   if (review.status === "pass") return;
   const { repository, number, status, reason, nextAction, owner, head, source, log } = review;
-  return { repository, number, status, title: remote.title, reason, nextAction, owner, head, source, log };
+  const view = { repository, number, status, title: remote.title, reason, nextAction, owner, head, source, log };
+  return currentPlan ? view : stalePlanReview(view);
 }

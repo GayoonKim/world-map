@@ -4,7 +4,7 @@ import type { CompletedTask, TaskItem, TaskList, TaskPreview,
 
 import type { ReviewView } from "./pr-review.js";
 
-const statusText = { review: "리뷰 대기", hold: "검증 보류" } as const;
+const statusText = { review: "내 확인 필요", hold: "검증 보류" } as const;
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const taskViewKey = ({ key, id }: Pick<TaskItem, "key" | "id">): string => JSON.stringify([key, id]);
@@ -133,6 +133,7 @@ export function showTaskPreviews(
   const tabs = [planTab, get<HTMLButtonElement>("task-tests-tab"), prTab];
   let activeTab = planTab;
   let renderedPullReviews = "";
+  let highlightedReview: string | undefined;
 
   function showTab(next: HTMLButtonElement): void {
     activeTab = next;
@@ -353,10 +354,15 @@ export function showTaskPreviews(
       showTab(planTab);
       if (focused) planTab.focus();
     }
-    const rendered = JSON.stringify([taskViewKey(task), reviews]);
+    const taskKey = taskViewKey(task);
+    const rendered = JSON.stringify([taskKey, reviews]);
     if (rendered === renderedPullReviews) return;
     renderedPullReviews = rendered;
-    get("task-pr-reviews").replaceChildren(...reviews.map((review, index) => {
+    const list = get("task-pr-reviews");
+    const reviewKeys = reviews.map(({ repository, number }) => JSON.stringify([taskKey, repository, number]));
+    if (highlightedReview && !reviewKeys.includes(highlightedReview)) highlightedReview = undefined;
+    replaceNavigation(list, reviews.map((review, index) => {
+      const key = reviewKeys[index];
       const id = `task-pr-review-${index}`;
       const article = document.createElement("article");
       article.className = "task-tab-entry";
@@ -379,7 +385,30 @@ export function showTaskPreviews(
         number.title = "GitHub PR 변경 파일, 새 탭";
         meta.append(number);
       }
-      const facts: [string, string][] = [["멈춘 이유", review.reason], ["다음 조치", review.nextAction]];
+      const highlight = document.createElement("button");
+      highlight.type = "button";
+      highlight.className = "task-pr-highlight visually-hidden";
+      highlight.dataset.navigationKey = key;
+      highlight.setAttribute("aria-label", `${label} 강조`);
+      highlight.setAttribute("aria-pressed", String(highlightedReview === key));
+      article.toggleAttribute("data-highlighted", highlightedReview === key);
+      highlight.addEventListener("click", () => {
+        const previous = list.querySelector("[data-highlighted]");
+        previous?.removeAttribute("data-highlighted");
+        previous?.querySelector(".task-pr-highlight")?.setAttribute("aria-pressed", "false");
+        const active = highlightedReview !== key;
+        highlightedReview = active ? key : undefined;
+        article.toggleAttribute("data-highlighted", active);
+        highlight.setAttribute("aria-pressed", String(active));
+      });
+      article.addEventListener("click", event => {
+        if (event.target instanceof Element && event.target.closest("a, button")) return;
+        if (window.getSelection()?.isCollapsed === false) return;
+        highlight.click();
+      });
+      const facts: [string, string][] = [["문제", review.reason]];
+      if (review.discussion) facts.push(["논의할 점", review.discussion]);
+      facts.push([review.status === "review" ? "논의할 점" : "다음 조치", review.nextAction]);
       if (review.owner) facts.push(["담당 역할", review.owner]);
       const actions = document.createElement("div");
       actions.className = "task-pr-actions";
@@ -411,7 +440,7 @@ export function showTaskPreviews(
         });
         actions.append(reviewAction(source, "World Map 코드 지도와 원문", `${id}-source`));
       }
-      article.append(meta, heading, reviewFacts(facts), actions, message);
+      article.append(highlight, meta, heading, reviewFacts(facts), actions, message);
       return article;
     }));
   }
