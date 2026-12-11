@@ -302,7 +302,8 @@ async function handle(line, client) {
             output.overview = { steps: [
               { location: send, label: "사진 전송" }, { location: receive, label: "접수 성공" },
               { location: failure, label: "실패" }, { location: retry, label: "재전송" },
-            ], links: [{ segments: [1], label: "POST /images" }, { segments: [3] }, { segments: [4] },
+            ], links: [{ segments: [1], label: "POST /images" },
+              { segments: [3], label: "일시 실패" }, { segments: [3], label: "입력 오류" }, { segments: [4] },
               { segments: [5], label: "기존 전송 재사용" }] };
           }
           if (scenario === "http-summary-retry") {

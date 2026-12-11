@@ -583,9 +583,9 @@ export function showWorldMap(onSelect: (selection?: Selection, manual?: boolean)
       const originDot = origin.querySelector<HTMLElement>(".map-dot");
       const targetDot = target.querySelector<HTMLElement>(".map-dot");
       if (!originDot || !targetDot) continue;
-      const label = kind === "request" && http ? `${http.method} ${http.path}` :
-        labels?.join(", ") ?? (kind === "response" ? "응답" : undefined);
-      const detail = [...new Set([label, ...(labels ?? [])].filter(Boolean))].join(", ");
+      const requestLabel = kind === "request" && http ? `${http.method} ${http.path}` : undefined;
+      const label = requestLabel ?? labels?.join(", ") ?? (kind === "response" ? "응답" : undefined);
+      const detail = requestLabel && labels?.length ? [...new Set([requestLabel, ...labels])].join(", ") : label;
       const description = (point: HTMLButtonElement, repository: string) =>
         [names.get(repository), point.textContent].filter(Boolean).join(" / ");
       accessible.push(`${description(origin, from.repository)} → ${description(target, to.repository)}${detail ? ` (${detail})` : ""}`);
