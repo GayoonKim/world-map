@@ -4,7 +4,7 @@ import type { CompletedTask, TaskItem, TaskList, TaskPreview,
 
 import type { ReviewView } from "./pr-review.js";
 
-const statusText = { review: "내 확인 필요", hold: "검증 보류" } as const;
+const statusText = { review: "리뷰 필요", hold: "검증 보류" } as const;
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const taskViewKey = ({ key, id }: Pick<TaskItem, "key" | "id">): string => JSON.stringify([key, id]);
