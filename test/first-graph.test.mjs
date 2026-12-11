@@ -4605,7 +4605,7 @@ test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱�
   t.diagnostic("Chrome " + browser.version() + ". TSX 원문과 TS 검색 결과를 열고 호출 대상의 갱신을 확인했습니다.");
 });
 
-test("별도 정책 파일 없이 승인 계획과 통과, 내 확인 필요, 검증 보류를 같은 Chrome 탭에 반영한다", { timeout: 40_000 }, async t => {
+test("별도 정책 파일 없이 승인 계획과 통과, 리뷰 필요, 검증 보류를 같은 Chrome 탭에 반영한다", { timeout: 40_000 }, async t => {
   const { root, project, repository, after } = await makeFixture(t);
   const { environment } = await setupCodexFixture(root, after);
   const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trim();
@@ -4717,7 +4717,7 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   assert.deepEqual(await waitingCard.locator("dt").allTextContents(), ["문제", "논의할 점"]);
   assert.deepEqual(await holdCard.locator("dt").allTextContents(), ["문제", "다음 조치"]);
   assert.deepEqual(await waitingCard.locator("dd").allTextContents(), [waiting.reason, waiting.nextAction]);
-  assert.equal(await waitingCard.getByText("내 확인 필요", { exact: true }).isVisible(), true);
+  assert.equal(await waitingCard.getByText("리뷰 필요", { exact: true }).isVisible(), true);
   const highlighted = panel.locator("article[data-highlighted]");
   const holdHighlight = holdCard.getByRole("button", { name: "fixture #13 강조" });
   const input = page.locator("#chat-input");
@@ -4739,7 +4739,7 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   assert.equal(await waitingCard.getByText(waiting.nextAction).isVisible(), true);
   assert.equal(await prTab.getAttribute("aria-selected"), "true");
   await atomicSave(phasePath, JSON.stringify(phase));
-  await waitingCard.getByText("내 확인 필요", { exact: true }).waitFor();
+  await waitingCard.getByText("리뷰 필요", { exact: true }).waitFor();
   const holdFiles = holdCard.getByRole("link", { name: "fixture #13" });
   assert.equal(await holdFiles.getAttribute("href"), "https://github.com/team/fixture/pull/13/files");
   assert.equal(await holdCard.getByRole("link", { name: "GitHub에서 리뷰" }).count(), 0);
@@ -4762,7 +4762,7 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   await prTab.click();
   await save([{ ...waiting, reason: "다음 검토에서 확인할 동작이 바뀌었습니다." }]);
   await panel.getByText("다음 검토에서 확인할 동작이 바뀌었습니다.").waitFor();
-  assert.deepEqual(await page.locator("#task-list .task-row-status").allTextContents(), ["내 확인 필요"]);
+  assert.deepEqual(await page.locator("#task-list .task-row-status").allTextContents(), ["리뷰 필요"]);
   await save([{ ...basis, number: 12, status: "pass", commonPolicy: "7".repeat(64), risk: "low", planMatched: true,
     verification: { head: base, author: "작성자", reviewer: "비작성자", evidence: "실행 기록",
       checks: [{ name: "필수 검사", result: "pass", evidence: "검사 원문" }] } }], 1);
