@@ -1,7 +1,8 @@
-import { publicationDigest, pullKey, reviewCheckName } from "./pr-review.js";
+import { publicationDigest, pullKey } from "./pr-review.js";
 import type { PublicationContext } from "./pr-review.js";
 
-const marker = "<!-- worldmap-ywyp-pr-summary -->";
+const marker = "<!-- worldmap-pr-summary -->";
+const reviewCheckName = "World Map PR 판정";
 const safe = (text: string) => text.replace(/[\\`*_\[\]<>]/g, "\\$&").replace(/@/g, "@\u200b").replace(/\s+/g, " ");
 
 export type ReviewComment = { id: number; body: string; user?: { login?: string }; html_url?: string };
@@ -28,15 +29,14 @@ export async function publishPrReview(load: () => Promise<PublicationContext>, c
       throw new Error("계획이나 PR 검토 기준이 바뀌었습니다. 최신 판정을 다시 확인해 주세요.");
     }
   };
-  const verification = review.status === "pass" ? review.verification : undefined;
-  if (review.status === "pass" && (!context.approved || !verification)) {
-    throw new Error("승인한 계획과 YWYP 검증 근거를 확인해 주세요.");
+  if (review.status === "pass" && !context.approved) {
+    throw new Error("현재 PR과 일치하는 승인 계획을 확인해 주세요.");
   }
 
   const [comments, checks] = await Promise.all([client.comments(), client.checks(review.head)]);
   const owned = comments.filter(comment => comment.body?.startsWith(marker + "\n") &&
     comment.user?.login?.toLowerCase() === author.toLowerCase());
-  const checkKey = "worldmap-ywyp:" + pullKey(review);
+  const checkKey = "worldmap-pr-review:" + pullKey(review);
   const published = checks.filter(check => check.name === reviewCheckName && check.external_id === checkKey);
   if (owned.length > 1 || published.length > 1) throw new Error("중복 게시 기록을 확인한 뒤 다시 시도해 주세요.");
   const output: Publication = { head: review.head };
@@ -75,7 +75,7 @@ export async function publishPrReview(load: () => Promise<PublicationContext>, c
   const reviewed = "검토한 커밋 " + "[" + review.head.slice(0, 7) + "](" + url + "/commit/" + review.head + ")";
   if (review.status !== "pass") {
     if (published[0]?.conclusion === "success") {
-      await check("action_required", { title: "추가 조치 필요", summary: "최신 판정은 PR의 YWYP 검토 요약을 확인해 주세요." });
+      await check("action_required", { title: "추가 조치 필요", summary: "최신 판정은 PR의 World Map 검토 요약을 확인해 주세요." });
     }
     const location = review.source;
     const code = location ? "[관련 코드](" + url + "/blob/" + review.head + "/" +
@@ -84,10 +84,9 @@ export async function publishPrReview(load: () => Promise<PublicationContext>, c
     await comment([marker, review.status === "review" ? "**리뷰 대기**" : "**검증 보류**",
       "", "**멈춘 이유** " + safe(review.reason), "**다음 조치** " + safe(review.nextAction),
       review.owner ? "**담당 역할** " + safe(review.owner) : undefined, "", links].filter(line => line !== undefined).join("\n"));
-  } else if (verification) {
-    await check("success", { title: "YWYP 독립 검증 통과",
-      summary: "승인한 계획과 변경을 대조하고 비작성자 실행 검증 및 필수 검사 " +
-        verification.checks.length + "개를 확인했습니다.\n\n" + reviewed +
+  } else {
+    await check("success", { title: "PR 검토 통과",
+      summary: "현재 승인 계획과 PR 기준에 맞는 검토 기록에 통과가 저장되어 있습니다.\n\n" + reviewed +
         "\n\n<!-- worldmap-review-version:" + initial + " -->" });
     if (owned[0]) await comment([marker, "**조치 완료**", "", "최신 판정에서 요청한 조치가 해소됐습니다. 검증 결과는 Checks를 확인해 주세요.", "", reviewed].join("\n"));
   }

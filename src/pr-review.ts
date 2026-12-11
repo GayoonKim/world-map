@@ -1,24 +1,19 @@
 import { createHash } from "node:crypto";
-import { readFile } from "node:fs/promises";
-import { homedir } from "node:os";
-import { join } from "node:path";
 import type { PullRequestReference } from "./plan.js";
 import { github, validBranch, validRepository } from "./remote-sync.js";
 
 export const pullReviewFile = "worldmap-pr-review.json";
-export const reviewCheckName = "YWYP PR 검증";
 export const pullKey = ({ repository, number }: PullRequestReference) => repository.toLowerCase() + "#" + number;
 const commit = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{40}$/.test(value);
 const digest = (value: unknown): value is string => typeof value === "string" && /^[a-f0-9]{64}$/.test(value);
 
 export type SourceLocation = { path: string; line: number };
 type HoldStatus = "review" | "hold";
-type Verification = { author: string; reviewer: string; evidence: string; checks: { name: string; evidence: string }[] };
 export type ReviewAssessment = PullRequestReference & {
-  head: string; base: string; baseRef: string; commonPolicy?: string; projectPolicy?: string; projectPolicyPath?: string;
+  head: string; base: string; baseRef: string;
 } & (
   { status: HoldStatus; reason: string; nextAction: string; owner?: string; source?: SourceLocation; log?: string } |
-  { status: "pass"; verification?: Verification }
+  { status: "pass" }
 );
 export type ReviewView = PullRequestReference & {
   status: HoldStatus; title?: string; reason: string; nextAction: string; owner?: string; head?: string; source?: SourceLocation; log?: string;
@@ -67,16 +62,7 @@ function checkLog(value: unknown, repository: string): string {
   return url.origin + url.pathname;
 }
 
-function legacyPolicy(input: Record<string, unknown>) {
-  if (!digest(input.commonPolicy) || (input.projectPolicy !== undefined && !digest(input.projectPolicy)) ||
-      (input.projectPolicyPath !== undefined && input.projectPolicy === undefined)) {
-    throw new Error("PR 검토의 정책 버전을 확인해 주세요.");
-  }
-  return { commonPolicy: input.commonPolicy, projectPolicy: input.projectPolicy,
-    projectPolicyPath: input.projectPolicyPath === undefined ? undefined : repositoryPath(input.projectPolicyPath) };
-}
-
-function parseAssessment(value: unknown, schemaVersion: ReviewFile["schemaVersion"]): ReviewAssessment {
+function parseAssessment(value: unknown): ReviewAssessment {
   const input = record(value, "PR 판정");
   if (!validRepository(input.repository) || !positive(input.number) ||
       !commit(input.head) || !commit(input.base) || !validBranch(input.baseRef)) {
@@ -84,7 +70,7 @@ function parseAssessment(value: unknown, schemaVersion: ReviewFile["schemaVersio
   }
   const basis = {
     repository: input.repository.toLowerCase(), number: input.number, head: input.head, base: input.base,
-    baseRef: input.baseRef, ...(schemaVersion === 1 ? legacyPolicy(input) : {}),
+    baseRef: input.baseRef,
   };
   if (input.status === "review" || input.status === "hold") {
     return { ...basis, status: input.status, reason: shortText(input.reason, "멈춘 이유"),
@@ -94,24 +80,7 @@ function parseAssessment(value: unknown, schemaVersion: ReviewFile["schemaVersio
       log: input.log === undefined ? undefined : checkLog(input.log, basis.repository) };
   }
   if (input.status !== "pass") throw new Error("PR 판정 상태를 확인해 주세요.");
-  if (schemaVersion === 2) return { ...basis, status: "pass" };
-  if (input.risk !== "low" || input.planMatched !== true) {
-    throw new Error("통과 판정에는 저위험 확인과 승인된 계획 대조가 필요합니다.");
-  }
-  const evidence = record(input.verification, "독립 실행 검증");
-  const author = shortText(evidence.author, "작성자", 120);
-  const reviewer = shortText(evidence.reviewer, "비작성자 검증 담당", 120);
-  if (author.toLowerCase() === reviewer.toLowerCase() || evidence.head !== input.head ||
-      !Array.isArray(evidence.checks) || !evidence.checks.length || evidence.checks.length > 50) {
-    throw new Error("최신 커밋의 비작성자 검증과 필수 검사 결과를 확인해 주세요.");
-  }
-  const checks = evidence.checks.map(value => {
-    const check = record(value, "필수 검사");
-    if (check.result !== "pass") throw new Error("필수 검사에 실패했거나 실행 근거가 없습니다.");
-    return { name: shortText(check.name, "검사 이름", 120), evidence: shortText(check.evidence, "검사 결과 원문") };
-  });
-  return { ...basis, status: "pass",
-    verification: { author, reviewer, evidence: shortText(evidence.evidence, "독립 실행 기록"), checks } };
+  return { ...basis, status: "pass" };
 }
 
 export function parseReviewFile(value: unknown): ReviewFile {
@@ -120,7 +89,7 @@ export function parseReviewFile(value: unknown): ReviewFile {
   if ((schemaVersion !== 1 && schemaVersion !== 2) || !digest(planVersion) || !Array.isArray(values) || values.length > 100) {
     throw new Error("PR 검토 기록의 버전, 계획 버전과 판정 목록을 확인해 주세요.");
   }
-  const reviews = values.map(value => parseAssessment(value, schemaVersion));
+  const reviews = values.map(parseAssessment);
   if (new Set(reviews.map(pullKey)).size !== reviews.length) throw new Error("같은 PR의 판정은 하나만 기록해 주세요.");
   return { schemaVersion, planVersion, reviews };
 }
@@ -156,11 +125,6 @@ export function reviewView(review: ReviewAssessment, remote: CurrentPull, curren
   if (review.status === "pass") return;
   const { repository, number, status, reason, nextAction, owner, head, source, log } = review;
   return { repository, number, status, title: remote.title, reason, nextAction, owner, head, source, log };
-}
-
-export async function commonPolicyDigest(): Promise<string> {
-  const policy = process.env.WORLDMAP_YWYP_PR_POLICY ?? join(homedir(), ".codex", "skills", "ywyp", "references", "pr-operations.md");
-  return createHash("sha256").update(await readFile(policy)).digest("hex");
 }
 
 export function publicationDigest(context: PublicationContext): string {

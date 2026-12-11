@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { lstat, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { commonPolicyDigest, pullKey } from "./pr-review.js";
+import { pullKey } from "./pr-review.js";
 import type { PublicationContext } from "./pr-review.js";
 import { publishPrReview } from "./pr-review-publisher.js";
 import type { ReviewCheck, ReviewComment } from "./pr-review-publisher.js";
@@ -47,16 +47,6 @@ async function main(): Promise<void> {
     if (!response.ok || response.headers.get("X-World-Map-Project") !== projectId ||
         !result.review || pullKey(result.review) !== pullKey(ref)) {
       throw new Error(result.error ?? "같은 World Map에서 최신 PR 판정을 확인해 주세요.");
-    }
-    if (!result.review.commonPolicy) throw new Error("YWYP 게시는 기존 정책 판정 기록이 필요합니다.");
-    if (await commonPolicyDigest() !== result.review.commonPolicy) throw new Error("YWYP 공통 기준이 달라졌습니다. 최신 기준으로 다시 판정해 주세요.");
-    if (result.review.projectPolicy) {
-      const path = (result.review.projectPolicyPath ?? "REVIEW.md").split("/").map(encodeURIComponent).join("/");
-      const basis = await api([prefix + "/contents/" + path + "?ref=" + result.review.base]) as { content?: string; encoding?: string };
-      if (basis.encoding !== "base64" || !basis.content ||
-          createHash("sha256").update(Buffer.from(basis.content, "base64")).digest("hex") !== result.review.projectPolicy) {
-        throw new Error("대상 브랜치의 REVIEW.md 기준으로 다시 판정해 주세요.");
-      }
     }
     return result;
   }
