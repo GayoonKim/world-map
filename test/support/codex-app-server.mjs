@@ -224,7 +224,12 @@ async function handle(line, client) {
       thread.preparation = preparation && { route: preparation[1], planVersion: preparation[2] };
       const scopeInstructions = text.split("\n").find(line => line.startsWith("이번 요청에서 검토한 범위입니다."));
       thread.scopes = scopeInstructions ? JSON.parse(scopeInstructions.slice(scopeInstructions.indexOf("["))) : [];
-      if (taskPlan && !phaseContext) assert.match(text, /phases에 연결된 세부 계획 파일에서 각 단계 대화가 저장한 합의/);
+      if (taskPlan && !phaseContext) {
+        assert.match(text, /phases에 연결된 최신 세부 계획 파일을 읽고/);
+        assert.match(text, /worldmap-pr-review\.json에서 해당 저장소와 PR 번호/);
+        assert.match(text, /세부 계획 파일의 해당 changes\[\]\.reason에 확정한 동작/);
+        assert.match(text, /확정한 결정들을 한 번에 처리해 달라는 구현 요청/);
+      }
       if (thread.cwd !== project) {
         assert.match(text, /changes 항목에 pullRequests 배열/);
         assert.match(text, / phases에 나열된 모든 세부 계획/);

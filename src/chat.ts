@@ -152,7 +152,7 @@ const answerInstructions = [
 
 function reviewPlanInstructions(project: string, taskRoot?: string, task?: Target): string {
   const location = task
-    ? `이 작업의 공통 계획은 ${JSON.stringify(join(task.folder, commonPlanName))}에 있습니다. 사용자와 합의한 내용은 해당 계획 파일에 갱신하세요.`
+    ? `이 작업의 공통 계획은 ${JSON.stringify(join(task.folder, commonPlanName))}에 있습니다. 작업 전체에 적용하는 합의는 이 파일에 갱신하세요.`
     : taskRoot
       ? `새 계획을 요청받으면 작업 폴더 ${JSON.stringify(taskRoot)} 아래에 고유한 이름의 폴더를 만들고 그 안에 ${commonPlanName}과 세부 계획을 작성하세요.`
       : `작업 폴더가 열려 있으면 그 폴더 안에 ${commonPlanName}과 세부 계획을 작성합니다. 경로를 확인할 수 없으면 사용자에게 알리세요.`;
@@ -167,7 +167,7 @@ function reviewPlanInstructions(project: string, taskRoot?: string, task?: Targe
     "작업 설명에서 기술 이름, 코드 식별자와 중요한 수치는 `Combine`, `debounce`, `500ms`처럼 백틱 한 쌍으로 감싸 강조할 수 있습니다.",
     "phases의 각 항목에는 id, title, file, dependsOn을 적습니다. file은 같은 폴더의 worldmap-plan-이름.json입니다. 세부 파일은 일치하는 id, 변경 범위와 충돌 및 진행 조건을 설명하는 summary, 변경을 추적할 changes 목록을 가집니다. changes 항목은 id와 reason을 사용합니다. 간단한 작업은 세부 파일 하나로 작성할 수 있습니다.",
     "공통 계획의 delivery가 separate이면 각 세부 계획의 workspaces에 해당 단계에서 실제 수정할 작업 공간 ID를 적습니다. ID는 공통 계획의 implementation에 등록된 공간을 사용합니다. 공통 수정 대상이 한 곳이면 workspaces를 생략할 수 있습니다.",
-    "연결된 PR 검토를 요청받으면 대상 저장소와 팀의 PR 검토 규칙을 확인하고, 승인된 계획과 실제 diff 및 최신 검토 결과를 대조하세요. 작업 폴더의 worldmap-pr-review.json에 계획 버전, PR 커밋과 기준 브랜치 커밋, 통과 또는 조치가 필요한 이유와 다음 조치를 기록하세요. 입력 계약은 World Map의 PR 검토 안내를 따릅니다. PR 생성, 검증 결과 게시와 병합은 요청받은 범위에서 팀이 사용하는 절차와 도구를 따르세요.",
+    "연결된 PR 검토를 요청받으면 대상 저장소와 팀의 PR 검토 규칙을 확인하고, 승인된 계획과 실제 diff 및 최신 검토 결과를 대조하세요. 작업 폴더의 worldmap-pr-review.json에 계획 버전, PR 커밋과 기준 브랜치 커밋, 통과 또는 조치가 필요한 이유와 다음 조치를 기록하세요. 사람 판단이 필요한 검토의 reason에는 현재 동작과 문제를, nextAction에는 사용자가 정할 구체적인 질문과 필요한 선택지를 적으세요. 입력 계약은 World Map의 PR 검토 안내를 따릅니다. PR 생성, 검증 결과 게시와 병합은 요청받은 범위에서 팀이 사용하는 절차와 도구를 따르세요.",
     '자체 검사를 통과했더라도 선행 PR 때문에 병합을 기다리면, 영향받는 작업의 worldmap-pr-review.json에서 해당 PR을 status: "hold"로 기록하세요. reason에는 어떤 선행 PR을 기다리는지와 그 이유를, nextAction에는 선행 PR 처리 후 다시 확인할 항목을 적으세요.',
     "수치나 결정이 바뀌면 작업 의도, 구현 방식, 아키텍처 영향, 선택 이유와 대안, 예시와 완료 기준 중 영향을 받는 내용을 함께 맞춘 뒤 공통 JSON을 한 번에 교체합니다. 계획을 작성하거나 갱신하는 요청에서는 계획 파일을 편집합니다.",
   ].join("\n");
@@ -935,7 +935,12 @@ export class ChatService {
       const phase = task?.phase;
       const phaseInstructions = phase
         ? `현재 선택한 세부 계획은 ${JSON.stringify(phase.title)} (${JSON.stringify(phase.id)})입니다. 이번 질문을 해석할 때 작업 폴더의 ${JSON.stringify(phase.file)}을 참고하세요. 이 단계에 관한 변경을 합의하면 같은 세부 계획 파일에 저장하세요.`
-        : "상위 작업 대화입니다. 공통 계획의 phases에 연결된 세부 계획 파일에서 각 단계 대화가 저장한 합의 내용을 읽고 필요한 범위를 조율하세요.";
+        : [
+          "상위 작업 대화입니다. 공통 계획의 phases에 연결된 최신 세부 계획 파일을 읽고 필요한 범위를 조율하세요.",
+          "PR 문제를 논의할 때 작업 폴더의 worldmap-pr-review.json에서 해당 저장소와 PR 번호의 문제와 논의할 점을 확인하세요. 세부 계획의 changes[].pullRequests와 실제 영향을 받는 변경을 대조해 기록할 계획을 찾으세요. PR이나 결정이 불명확하면 먼저 확인하세요.",
+          "사용자가 처리 방법을 확정하면 영향을 받는 각 세부 계획 파일의 해당 changes[].reason에 확정한 동작을 남기고, 필요하면 summary도 맞추세요. 기존 변경 ID와 PR 연결을 유지하세요. 아직 논의 중인 선택지는 확정 사항으로 저장하지 않습니다. 계획에 결정을 반영한 것만으로 PR 검토가 통과한 것으로 기록하지 마세요.",
+          "확정한 결정들을 한 번에 처리해 달라는 구현 요청을 받으면 최신 세부 계획에 기록된 요청 범위의 결정들을 읽고 기존 전체 구현 경로에서 함께 구현하고 검증하세요. 미결정 사항이 막는 변경은 보류하고 이유를 설명하세요.",
+        ].join("\n");
       const instructions = [answerInstructions, planInstructions,
         ...(target ? [phaseInstructions, implementationInstructions(this.project, target, planVersion, completionRequest),
           completionInstructions] : [flowInstructions])].join("\n\n");
