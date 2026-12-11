@@ -1,6 +1,6 @@
 import type { CodeNode, GroupView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
 import type { ChatFlowDelivery } from "./chat-flow.js";
-import { resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
+import { focusFlowOverview, resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
 import { showChat } from "./chat-browser.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
 import { showTaskPreviews } from "./task-browser.js";
@@ -153,7 +153,12 @@ let graphConnected = false;
 let refreshNumber = 0;
 let view: GroupView = { repositories: [], connections: [] };
 let renderedFiles = "";
-let activeFlow: { delivery: ChatFlowDelivery; graph: ResolvedFlowGraph; publications: string } | undefined;
+let activeFlow: {
+  baseDelivery: ChatFlowDelivery;
+  followUpDelivery?: ChatFlowDelivery;
+  graph: ResolvedFlowGraph;
+  publications: string;
+} | undefined;
 
 const clearMap = get<HTMLButtonElement>("clear-map-focus");
 const searchForm = get<HTMLFormElement>("map-search");
@@ -327,7 +332,8 @@ document.addEventListener("keydown", event => {
 
 function revealMapNode(repository: string, node: string): boolean {
   if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
-  if (activeFlow && !activeFlow.graph.nodes.some(item => item.repository === repository && item.node.id === node)) {
+  if (activeFlow && !(activeFlow.graph.presentation ?? activeFlow.graph).nodes.some(item =>
+    item.repository === repository && item.node.id === node)) {
     leaveFlow();
   }
   return worldMap.reveal(repository, node);
@@ -563,7 +569,10 @@ function showView(): void {
   if (activeFlow) {
     const publications = flowPublications();
     if (publications !== activeFlow.publications) {
-      const graph = resolveFlowGraph(view, activeFlow.delivery);
+      const base = resolveFlowGraph(view, activeFlow.baseDelivery);
+      const graph = activeFlow.followUpDelivery
+        ? focusFlowOverview(base, resolveFlowGraph(view, activeFlow.followUpDelivery)) ?? base
+        : base;
       if (graph.nodes.length) activeFlow = { ...activeFlow, graph, publications };
       else {
         activeFlow = undefined;
@@ -681,18 +690,30 @@ const selectChat = showChat(events, graphFetch, () => Object.fromEntries(
 const updateTaskRepositories = showTaskPreviews(events, selectChat, graphFetch, openRelatedCode);
 events.addEventListener("chat-flow-result", event => {
   const delivery = (event as CustomEvent<ChatFlowDelivery>).detail;
-  const flow = resolveFlowGraph(view, delivery);
+  const resolved = resolveFlowGraph(view, delivery);
+  const publications = flowPublications();
+  const previous = activeFlow?.graph;
+  const retained = delivery.result.overview?.followUp && activeFlow?.publications === publications
+    ? focusFlowOverview(activeFlow.followUpDelivery ? resolveFlowGraph(view, activeFlow.baseDelivery) : activeFlow.graph, resolved)
+    : undefined;
+  const flow = retained ?? resolved;
   if (flow.nodes.length) {
-    const previous = activeFlow?.graph;
     const topology = (graph: ResolvedFlowGraph) => JSON.stringify([
-      graph.nodes.map(({ repository, node }) => JSON.stringify([repository, node.id])).sort(),
-      graph.connections.map(({ kind, from, to, http }) =>
+      (graph.presentation ?? graph).nodes.map(({ repository, node }) => JSON.stringify([repository, node.id])).sort(),
+      (graph.presentation ?? graph).connections.map(({ kind, from, to, http }) =>
         JSON.stringify([kind, from, to, http?.method, http?.path])).sort(),
-      graph.boundaries.map(({ reason, from, to }) => JSON.stringify([reason, from, to])).sort(),
     ]);
-    if (!previous || topology(previous) !== topology(flow)) {
-      activeFlow = { delivery, graph: flow, publications: flowPublications() };
-      closeNodeSource(false);
+    const changed = !previous || topology(previous) !== topology(flow);
+    const presentationChanged = flow.presentation?.summarized && JSON.stringify(previous?.presentation) !== JSON.stringify(flow.presentation);
+    const boundariesChanged = JSON.stringify(previous?.boundaries) !== JSON.stringify(flow.boundaries);
+    const displayChanged = changed || presentationChanged || boundariesChanged;
+    if (displayChanged || retained) {
+      activeFlow = retained && activeFlow
+        ? { ...activeFlow, followUpDelivery: delivery, graph: flow }
+        : { baseDelivery: delivery, graph: flow, publications };
+    }
+    if (displayChanged) {
+      if (changed) closeNodeSource(false);
       worldMap.update(view, repositoryNames(), flow);
     }
   }

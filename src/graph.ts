@@ -9,7 +9,7 @@ export interface CodeNode {
 export interface CodeRelation {
   from: string;
   to: string;
-  kind: "contains" | "calls";
+  kind: "contains" | "calls" | "callback";
   path: string;
   line: number;
 }

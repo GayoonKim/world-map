@@ -60,7 +60,8 @@ function location(node: SyntaxNode): number {
 const swiftTypeKinds = new Set(["class", "struct", "enum", "actor"]);
 
 type Declaration = { node: CodeNode; type: CodeNode; staticMember: boolean; filePrivate: boolean };
-type Call = { caller: Declaration; qualifier?: string; signature: string; line: number };
+type Call = { caller: Declaration; qualifier?: string; signature: string; line: number;
+  callback?: { enumName?: string; caseName?: string } };
 type AmbiguousMember = { owner: string; name: string };
 type FoundationShadow = { name: string; fileOnly: boolean };
 type SwiftHttpFact = HttpFact & { requiredNames: string[] };
@@ -188,6 +189,12 @@ function swiftHttpFacts(body: SyntaxNode, declaration: Declaration): SwiftHttpFa
     if (path) return { path: path.path, method: "GET", requiredNames: [...path.requiredNames, call.lookupName, "URLRequest.init"] };
   };
   for (const statement of children(children(body, "statements")[0] ?? body)) {
+    if (statement.type === "do_statement") {
+      const block = children(statement, "statements")[0];
+      if (block) facts.push(...swiftHttpFacts(block, declaration));
+      forgetReferences(statement, forget);
+      continue;
+    }
     if (statement.type === "guard_statement") {
       const [binding, name, value, otherwise, block, ...rest] = children(statement);
       const path = binding?.text === "let" && name?.type === "simple_identifier" && otherwise?.type === "else" &&
@@ -403,15 +410,16 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
         };
         if (!method.hasError) graph.declarations.push(declaration);
         if (methodBody.hasError) continue;
-        const { shadowed, expressions } = callSiteEvidence(method, methodBody, type, body);
+        const { shadowed, expressions } = callSiteEvidence(method, methodBody, type, body, fileMembers);
         if (httpEnabled && methodBody.text.includes("URLSession")) {
           const shadowedFoundationNames = new Set([...shadowed].map(unescapeIdentifier));
           http.push(...swiftHttpFacts(methodBody, declaration).filter(fact =>
             !fact.requiredNames.some(name => shadowedFoundationNames.has(name))));
         }
-        for (const expression of expressions) {
+        for (const { expression, callback } of expressions) {
+          if (callback?.enumName && shadowed.has(callback.enumName)) continue;
           const call = parseCall(expression, declaration, shadowed);
-          if (call) graph.calls.push(call);
+          if (call) graph.calls.push(callback ? { ...call, callback } : call);
           else graph.unresolvedCalls++;
         }
       }
@@ -435,24 +443,63 @@ function swiftMethod(path: string, owner: string, method: SyntaxNode) {
   return { key, modifiers, staticMember, id: JSON.stringify(["function", path, owner, staticMember, key, parameterTypes]) };
 }
 
-function callSiteEvidence(method: SyntaxNode, body: SyntaxNode, owner: SyntaxNode, ownerBody: SyntaxNode) {
+function returnedCallbacks(method: SyntaxNode, statement: SyntaxNode, fileMembers: SyntaxNode[]) {
+  if (!/^return\b/.test(statement.text)) return [];
+  const value = statement.childForFieldName("result");
+  if (!value) return [];
+  if (value.type === "lambda_literal") return [{ node: value, callback: {} }];
+  const call = callSyntax(value);
+  const caseName = call?.callee.type === "prefix_expression" && call.callee.childForFieldName("operation")?.text === "."
+    ? call.callee.childForFieldName("target")?.text : undefined;
+  const enumName = method.childForFieldName("return_type")?.text;
+  if (!call || !caseName || !enumName || !call.args.some(arg => arg.childForFieldName("value")?.type === "lambda_literal")) return [];
+  const declarations = fileMembers.filter(member => member.childForFieldName("declaration_kind")?.type === "enum" &&
+    member.childForFieldName("name")?.text === enumName);
+  const enumBody = declarations.length === 1 && declarations[0].childForFieldName("body");
+  if (!enumBody || children(enumBody, "function_declaration").some(item => item.childForFieldName("name")?.text === caseName)) return [];
+  const cases = children(enumBody, "enum_entry").filter(item => item.childForFieldName("name")?.text === caseName);
+  const parameters = cases.length === 1 ? children(cases[0], "enum_type_parameters") : [];
+  if (parameters.length !== 1 || children(cases[0], "simple_identifier").length !== 1) return [];
+  const fields = children(parameters[0]);
+  const matched = [];
+  for (const arg of call.args) {
+    const label = fields[0]?.type === "simple_identifier" ? fields.shift()!.text : undefined;
+    const type = fields.shift();
+    if (!type || arg.childForFieldName("name")?.text !== label) return [];
+    const node = arg.childForFieldName("value");
+    if (node?.type === "lambda_literal" && type.type === "function_type") matched.push({ node, callback: { enumName, caseName } });
+  }
+  return fields.length ? [] : matched;
+}
+
+function callSiteEvidence(method: SyntaxNode, body: SyntaxNode, owner: SyntaxNode, ownerBody: SyntaxNode, fileMembers: SyntaxNode[]) {
   const shadowed = new Set<string>();
   function remember(name: string | undefined): void {
     if (name) shadowed.add(name);
   }
   for (const parameter of children(method, "parameter")) remember(parameter.childForFieldName("name")?.text);
-  const expressions: SyntaxNode[] = [];
-  function visit(node: SyntaxNode, nested: boolean): void {
+  const expressions: { expression: SyntaxNode; callback?: Call["callback"] }[] = [];
+  const callbacks = new Map<string, NonNullable<Call["callback"]>>();
+  const position = (node: SyntaxNode) => `${node.startPosition.row}:${node.startPosition.column}`;
+  function visit(node: SyntaxNode, nested: boolean, callback?: Call["callback"]): void {
     if (node.type === "call_expression") {
-      if (!nested) expressions.push(node);
+      if (!nested) expressions.push({ expression: node, callback });
     }
     if (["function_declaration", "class_declaration", "typealias_declaration", "type_parameter"].includes(node.type)) {
       remember(node.childForFieldName("name")?.text ?? children(node)[0]?.text);
     }
     const binding = node.childForFieldName("bound_identifier");
     if (binding) shadowed.add(binding.text);
-    const childNested = nested || node.type === "function_declaration" || node.type === "lambda_literal";
-    for (const child of children(node)) visit(child, childNested);
+    if (!nested && !callback && node.type === "control_transfer_statement") {
+      for (const candidate of returnedCallbacks(method, node, fileMembers)) {
+        if (!candidate.node.childForFieldName("captures") && !candidate.node.childForFieldName("type")) {
+          callbacks.set(position(candidate.node), candidate.callback);
+        }
+      }
+    }
+    const deferred = !nested && node.type === "lambda_literal" ? callbacks.get(position(node)) : undefined;
+    const childNested = nested || node.type === "function_declaration" || (node.type === "lambda_literal" && !deferred);
+    for (const child of children(node)) visit(child, childNested, deferred ?? callback);
   }
   for (const parameters of [...children(method, "type_parameters"), ...children(owner, "type_parameters")]) visit(parameters, true);
   for (const member of children(ownerBody)) {
@@ -579,7 +626,8 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph {
 
   for (const call of snapshot.files.flatMap((file) => file.calls)) {
     const name = call.signature.slice(0, call.signature.indexOf("("));
-    if (ambiguousMembers.get(call.qualifier ?? call.caller.type.label)?.has(name)) {
+    if (ambiguousMembers.get(call.qualifier ?? call.caller.type.label)?.has(name) ||
+        (call.callback?.enumName && call.callback.caseName && ambiguousMembers.get(call.callback.enumName)?.has(call.callback.caseName))) {
       graph.unresolvedCalls++;
       continue;
     }
@@ -593,7 +641,8 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph {
       return types?.length === 1 && candidate.type.id === types[0].id && candidate.staticMember;
     });
     if (candidates.length === 1) {
-      graph.relations.push({ from: call.caller.node.id, to: candidates[0].node.id, kind: "calls", path: call.caller.node.path, line: call.line });
+      graph.relations.push({ from: call.caller.node.id, to: candidates[0].node.id,
+        kind: call.callback ? "callback" : "calls", path: call.caller.node.path, line: call.line });
     } else {
       graph.unresolvedCalls++;
     }

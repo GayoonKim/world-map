@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { resolveFlowGraph } from "../dist/flow-graph.js";
+import { focusFlowOverview, resolveFlowGraph } from "../dist/flow-graph.js";
 import { matchHttp } from "../dist/group.js";
 
 const capture = { requestId: "question", title: "사진 첨부와 전송" };
@@ -52,6 +52,52 @@ test("직접 재귀 호출이 확인될 때만 같은 함수로 돌아오는 재
   const missing = run([repository("app", [send])], result);
   assert.deepEqual(pairs(missing), []);
   assert.equal(missing.boundaries[0].reason, "call-unresolved");
+});
+
+test("질문별 지도는 검증한 경로를 대표 단계로 묶고 재시도만 강조한다", () => {
+  const [start, helper, send, ok, fail, retry] =
+    ["start", "helper", "send", "ok", "fail", "retry"].map((id, index) => code(id, index + 1));
+  const app = repository("app", [start, helper, send, ok, fail, retry], [
+    call("start", "helper"), call("helper", "send"), call("send", "ok"), call("send", "fail"),
+    { ...call("fail", "retry"), kind: "callback" }, call("retry", "send"),
+  ]);
+  const segment = (from, to) => ({ kind: "call", from: at("app", from), to: at("app", to) });
+  const step = (node, label) => ({ location: at("app", node), label });
+  const steps = [step(start, "사진 첨부"), step(send, "메시지 전송"), step(ok, "성공"), step(fail, "실패"), step(retry, "재전송")];
+  const previous = run([app], {
+    start: at("app", start),
+    segments: [segment(start, helper), segment(helper, send), segment(send, ok), segment(send, fail),
+      segment(fail, retry), segment(retry, send)],
+    overview: { steps, links: [
+      { segments: [0, 1] }, { segments: [2] }, { segments: [3] }, { segments: [4], label: "재전송 선택 시" },
+      { segments: [5], label: "기존 사진 재사용" }, { segments: [2, 5], label: "이어지지 않는 구간" },
+    ] },
+  });
+  assert.deepEqual(previous.presentation.nodes.map(node => node.label), steps.map(item => item.label));
+  assert.deepEqual(pairs(previous.presentation), [
+    ["start", "send", "call"], ["send", "ok", "call"], ["send", "fail", "call"],
+    ["fail", "retry", "callback"], ["retry", "send", "call"],
+  ]);
+  assert.equal(previous.nodes.some(({ node }) => node.id === "helper"), true);
+  const followUp = run([app], { requestId: "follow-up", start: at("app", fail),
+    segments: [segment(fail, retry), segment(retry, send)],
+    overview: { followUp: true, steps: steps.filter(item => ["fail", "retry", "send"].includes(item.location.symbol)),
+      links: [{ segments: [0], focus: true }, { segments: [1], focus: true }] },
+  });
+  const focused = focusFlowOverview(previous, followUp);
+  assert.equal(focused.requestId, "follow-up");
+  assert.equal(focused.overviewRequestId, previous.requestId);
+  assert.deepEqual(focused.boundaries.map(({ reason }) => reason), ["overview-unresolved"]);
+  assert.deepEqual(focused.presentation.nodes, previous.presentation.nodes);
+  assert.deepEqual(focused.presentation.connections.filter(edge => edge.focus).map(edge => edge.labels), [
+    ["재전송 선택 시"], ["기존 사진 재사용"],
+  ]);
+  const unavailable = { reason: "location-missing", to: { ...at("app", send), symbol: "missing" } };
+  assert.ok(focusFlowOverview(previous, { ...followUp, boundaries: [unavailable] }).boundaries.includes(unavailable));
+  const simple = run([app], { start: at("app", start), segments: [segment(start, send)],
+    overview: { steps: [steps[0], steps[1]], links: [{ segments: [0] }] } });
+  assert.deepEqual(simple.presentation.nodes.map(node => node.label), ["사진 첨부", "메시지 전송"]);
+  assert.deepEqual(pairs(simple.presentation), [["start", "send", "call"]]);
 });
 
 test("공유 함수에 이르는 경로가 여러 개면 공통 호출만 유지하고 확인된 중간점으로 좁힌다", () => {
@@ -117,6 +163,13 @@ test("HTTP 요청과 응답은 양쪽 코드 위치 및 연결 근거가 맞을 
   assert.deepEqual([receive.kind, receive.from.repository, receive.to.repository], ["response", "backend", "app"]);
   assert.deepEqual([send.http.method, send.http.path, send.http.request.line, send.http.route.line], ["POST", "/images", 10, 6]);
   assert.deepEqual(result.boundaries, []);
+  const summary = run([app, backend], { start, segments, overview: {
+    steps: [{ location: start, label: "사진 첨부" }, { location: segments[1].to, label: "서버 처리" },
+      { location: segments[2].to, label: "전송 실패" }],
+    links: [{ segments: [0, 1], label: "POST /images" }, { segments: [2], label: "503 반환" }],
+  } });
+  assert.deepEqual(summary.presentation.connections.map(edge => edge.labels), [undefined, undefined]);
+  assert.equal(summary.connections.filter(edge => edge.http).length, 2);
   const unrelated = run([app, backend], { start, segments: [segments[0], segments[1], { ...segments[2], requestSegment: 0 }] });
   assert.ok(unrelated.connections.some(edge => edge.kind === "request"));
   assert.equal(unrelated.connections.some(edge => edge.kind === "response"), false);
