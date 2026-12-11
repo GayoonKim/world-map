@@ -97,7 +97,7 @@
         <h1 id="task-title"></h1>
         <div class="task-tabs" role="tablist" aria-label="작업 상세">
           <button id="task-plan-tab" type="button" role="tab" aria-selected="true" aria-controls="task-planned-panel">작업 계획</button>
-          <button id="task-tests-tab" type="button" role="tab" aria-selected="false" aria-controls="task-tests-panel" tabindex="-1">테스트 계획</button>
+          <button id="task-tests-tab" type="button" role="tab" aria-selected="false" aria-controls="task-tests-panel" tabindex="-1" hidden>테스트 계획</button>
           <button id="task-pr-tab" type="button" role="tab" aria-selected="false" aria-controls="task-pr-panel" tabindex="-1" hidden>PR 검토</button>
         </div>
         <p id="task-preview-error" class="message task-error" role="status"></p>
@@ -114,47 +114,52 @@
             </section>
           </article>
           <article id="task-review" class="task-plan-copy" hidden>
-            <section class="task-plan-lead" aria-labelledby="task-review-change-heading">
-              <h2 id="task-review-change-heading">변경 내용</h2>
-              <p id="task-review-change" class="task-plan-emphasis"></p>
-              <div id="task-review-intent" class="task-review-note" hidden>
-                <h3>작업 의도</h3>
-                <p></p>
-              </div>
+            <section id="task-review-problem" class="task-plan-lead" aria-labelledby="task-review-problem-heading" hidden>
+              <h2 id="task-review-problem-heading">해결할 문제</h2>
+              <p id="task-review-problem-text" class="task-plan-emphasis"></p>
             </section>
-            <section aria-labelledby="task-review-approach-heading">
-              <h2 id="task-review-approach-heading">구현 방식</h2>
-              <p id="task-review-technology"></p>
-              <p id="task-review-method"></p>
-              <div id="task-review-architecture" class="task-review-note" hidden>
-                <h3>기존 아키텍처에 미치는 영향</h3>
-                <p></p>
-              </div>
-            </section>
-            <section aria-labelledby="task-review-reason-heading">
-              <h2 id="task-review-reason-heading">선택 이유</h2>
-              <p id="task-review-reason"></p>
-              <div id="task-review-alternatives" role="region" aria-labelledby="task-review-alternatives-heading" hidden>
-                <h3 id="task-review-alternatives-heading">검토한 대안</h3>
-                <div id="task-review-alternative-tables"></div>
-              </div>
-            </section>
-            <section aria-labelledby="task-review-examples-heading">
-              <h2 id="task-review-examples-heading">사용 예시</h2>
-              <ul id="task-review-examples" role="list"></ul>
-              <div id="task-review-analogy" hidden>
-                <h3>비유</h3>
-                <p id="task-review-analogy-text"></p>
-              </div>
+            <section aria-labelledby="task-review-change-heading">
+              <h2 id="task-review-change-heading">의도와 바뀌는 동작</h2>
+              <p id="task-review-intent" hidden></p>
+              <p id="task-review-change"></p>
             </section>
             <section aria-labelledby="task-review-acceptance-heading">
               <h2 id="task-review-acceptance-heading">완료 기준</h2>
               <ul id="task-review-acceptance"></ul>
             </section>
+            <details id="task-review-details">
+              <summary>구현 상세</summary>
+              <section aria-labelledby="task-review-approach-heading">
+                <h2 id="task-review-approach-heading">구현 방식</h2>
+                <p id="task-review-technology"></p>
+                <p id="task-review-method"></p>
+                <div id="task-review-architecture" class="task-review-note" hidden>
+                  <h3>기존 아키텍처에 미치는 영향</h3>
+                  <p></p>
+                </div>
+              </section>
+              <section aria-labelledby="task-review-reason-heading">
+                <h2 id="task-review-reason-heading">선택 이유</h2>
+                <p id="task-review-reason"></p>
+                <div id="task-review-alternatives" role="region" aria-labelledby="task-review-alternatives-heading" hidden>
+                  <h3 id="task-review-alternatives-heading">검토한 대안</h3>
+                  <div id="task-review-alternative-tables"></div>
+                </div>
+              </section>
+              <section aria-labelledby="task-review-examples-heading">
+                <h2 id="task-review-examples-heading">사용 예시</h2>
+                <ul id="task-review-examples" role="list"></ul>
+                <div id="task-review-analogy" hidden>
+                  <h3>비유</h3>
+                  <p id="task-review-analogy-text"></p>
+                </div>
+              </section>
+            </details>
           </article>
         </section>
         <section id="task-tests-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-tests-tab" tabindex="0" hidden>
-          <p id="task-tests-empty" class="message" hidden>등록된 테스트 계획이 없습니다.</p>
+          <h2 id="task-tests-title" hidden></h2>
+          <p id="task-tests-empty" class="message" hidden>이 단계에 등록된 테스트 계획이 없습니다.</p>
           <div id="task-tests"></div>
         </section>
         <section id="task-pr-panel" class="task-panel" role="tabpanel" aria-labelledby="task-pr-tab" tabindex="0" hidden>

@@ -1,5 +1,5 @@
 import { showFloatingWindow } from "./source-window-browser.js";
-import type { CompletedTask, TaskItem, TaskList, TaskPreview,
+import type { CompletedTask, PhasePreview, TaskItem, TaskList, TaskPreview,
   TaskReview, TaskReviewAlternative } from "./plan.js";
 
 import type { ReviewView } from "./pr-review.js";
@@ -130,7 +130,8 @@ export function showTaskPreviews(
   const cache = new Map<string, { revision: number; preview: TaskPreview }>();
   const planTab = get<HTMLButtonElement>("task-plan-tab");
   const prTab = get<HTMLButtonElement>("task-pr-tab");
-  const tabs = [planTab, get<HTMLButtonElement>("task-tests-tab"), prTab];
+  const testsTab = get<HTMLButtonElement>("task-tests-tab");
+  const tabs = [planTab, testsTab, prTab];
   let activeTab = planTab;
   let renderedPullReviews = "";
   let highlightedReview: string | undefined;
@@ -145,6 +146,15 @@ export function showTaskPreviews(
       panel.hidden = !active;
       if (active) panel.prepend(notice, spinner);
     }
+  }
+
+  function setTabHidden(tab: HTMLButtonElement, hidden: boolean): void {
+    tab.hidden = hidden;
+    if (!hidden || activeTab !== tab) return;
+    const panel = get(tab.getAttribute("aria-controls")!);
+    const focused = document.activeElement === tab || panel.contains(document.activeElement);
+    showTab(planTab);
+    if (focused) planTab.focus();
   }
 
   for (const tab of tabs) {
@@ -253,22 +263,26 @@ export function showTaskPreviews(
       renderReviewText(item, reason);
       return item;
     }));
-    showTests(preview?.review);
+    setTabHidden(testsTab, selectedPhase === undefined);
+    showTests(phase);
     showPullReviews(task, preview?.pullReviews ?? []);
     const review = preview?.review;
     get("task-review").hidden = selectedPhase !== undefined || !review;
     if (!review) return;
+    const problem = review.problem ?? review.intent;
+    get("task-review-problem").hidden = problem === undefined;
+    renderReviewText(get("task-review-problem-text"), problem ?? "");
+    const intent = get("task-review-intent");
+    const intentText = review.problem === undefined ? undefined : review.intent;
+    intent.hidden = intentText === undefined;
+    renderReviewText(intent, intentText ?? "");
     renderReviewText(get("task-review-change"), review.change);
     renderReviewText(get("task-review-technology"), review.approach.technology, true);
     renderReviewText(get("task-review-method"), review.approach.method);
     renderReviewText(get("task-review-reason"), review.approach.reason);
-    for (const [id, text] of [
-      ["task-review-intent", review.intent], ["task-review-architecture", review.approach.architectureImpact],
-    ] as const) {
-      const note = get(id);
-      note.hidden = text === undefined;
-      renderReviewText(note.querySelector("p")!, text ?? "");
-    }
+    const architecture = get("task-review-architecture");
+    architecture.hidden = review.approach.architectureImpact === undefined;
+    renderReviewText(architecture.querySelector("p")!, review.approach.architectureImpact ?? "");
     showReviewComparisons(review.approach);
     get("task-review-analogy").hidden = !review.analogy;
     renderReviewText(get("task-review-analogy-text"), review.analogy ?? "");
@@ -295,27 +309,22 @@ export function showTaskPreviews(
     return list;
   }
 
-  function showTests(review: TaskReview | undefined): void {
-    const tests = review?.tests ?? [];
-    get("task-tests-empty").hidden = !review || Boolean(tests.length);
-    get("task-tests").replaceChildren(...tests.map(test => {
+  function showTests(phase: PhasePreview | undefined): void {
+    const tests = phase?.tests ?? [];
+    const title = get("task-tests-title");
+    title.hidden = phase === undefined;
+    title.textContent = phase?.title ?? "";
+    get("task-tests-empty").hidden = !phase || Boolean(tests.length);
+    get("task-tests").replaceChildren(...tests.map((test, index) => {
       const article = document.createElement("article");
-      article.className = "task-plan-copy";
-      const fields = [["검증 대상", test.name], ["실행 조건과 절차", test.steps], ["통과 기준", test.expected]];
+      article.className = "task-test-card";
+      const heading = document.createElement("h3");
+      heading.id = `task-test-${index}`;
+      renderReviewText(heading, test.name);
+      article.setAttribute("aria-labelledby", heading.id);
+      const fields: [string, string][] = [["확인 방법", test.steps], ["통과 기준", test.expected]];
       if (test.basis) fields.push(["운영 근거", test.basis]);
-      for (const [index, [label, value]] of fields.entries()) {
-        const section = document.createElement("section");
-        const heading = document.createElement("h2");
-        heading.textContent = label;
-        const body = document.createElement("p");
-        renderReviewText(body, value);
-        if (index === 0) {
-          section.className = "task-plan-lead";
-          body.className = "task-plan-emphasis";
-        }
-        section.append(heading, body);
-        article.append(section);
-      }
+      article.append(heading, reviewFacts(fields));
       return article;
     }));
   }
@@ -348,12 +357,7 @@ export function showTaskPreviews(
   }
 
   function showPullReviews(task: TaskItem, reviews: ReviewView[]): void {
-    prTab.hidden = selectedPhase !== undefined || !task.reviewStatus;
-    if (prTab.hidden && activeTab === prTab) {
-      const focused = document.activeElement === prTab || get("task-pr-panel").contains(document.activeElement);
-      showTab(planTab);
-      if (focused) planTab.focus();
-    }
+    setTabHidden(prTab, selectedPhase !== undefined || !task.reviewStatus);
     const taskKey = taskViewKey(task);
     const rendered = JSON.stringify([taskKey, reviews]);
     if (rendered === renderedPullReviews) return;
@@ -539,6 +543,7 @@ export function showTaskPreviews(
 
   function selectConversation(task: TaskItem, phaseId?: string): void {
     const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
+    if (changedTask) get<HTMLDetailsElement>("task-review-details").open = false;
     showTab(planTab);
     open(task, phaseId);
     if (changedTask) events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
