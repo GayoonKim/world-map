@@ -17,6 +17,7 @@ export interface TaskPlan {
 }
 
 export interface TaskReview {
+  problem?: string;
   change: string;
   intent?: string;
   approach: {
@@ -54,6 +55,7 @@ export interface PhasePlan {
   summary: string;
   workspaces?: string[];
   changes: Change[];
+  tests?: PlannedTest[];
 }
 
 export interface TaskSummary {
@@ -76,7 +78,9 @@ export interface TaskItem {
 }
 
 export interface TaskList { tasks: TaskItem[]; revision: number; error?: string }
-export type PhasePreview = { id: string; title: string; summary: string; changes: { id: string; reason: string }[] };
+export type PhasePreview = {
+  id: string; title: string; summary: string; changes: { id: string; reason: string }[]; tests?: PlannedTest[];
+};
 
 export interface TaskPreview {
   review?: TaskReview;
@@ -161,6 +165,19 @@ function parseReviewAlternative(value: unknown, field: string): TaskReviewAltern
   };
 }
 
+function parsePlannedTests(value: unknown): PlannedTest[] | undefined {
+  if (value === undefined) return;
+  return list(value, "테스트 계획", (value, field) => {
+    const test = object(value, field);
+    return {
+      name: text(test.name, `${field}의 검증 대상`),
+      steps: text(test.steps, `${field}의 실행 조건과 절차`),
+      expected: text(test.expected, `${field}의 기대 결과`),
+      basis: optionalText(test.basis, `${field}의 운영 근거`),
+    };
+  });
+}
+
 function parseReview(value: unknown): TaskReview {
   const review = object(value, "작업 설명");
   const approach = object(review.approach, "구현 방식과 이유");
@@ -169,6 +186,7 @@ function parseReview(value: unknown): TaskReview {
     throw new Error("검토한 대안의 채택안은 한 개만 지정해 주세요.");
   }
   return {
+    problem: optionalText(review.problem, "해결할 문제"),
     change: text(review.change, "변경 내용"),
     intent: optionalText(review.intent, "작업 의도"),
     approach: {
@@ -181,15 +199,7 @@ function parseReview(value: unknown): TaskReview {
     examples: reviewTextList(review.examples, "사용 예시"),
     analogy: optionalText(review.analogy, "비유"),
     acceptance: reviewTextList(review.acceptance, "완료 기준"),
-    tests: review.tests === undefined ? undefined : list(review.tests, "테스트 계획", (value, field) => {
-      const test = object(value, field);
-      return {
-        name: text(test.name, `${field}의 검증 대상`),
-        steps: text(test.steps, `${field}의 실행 조건과 절차`),
-        expected: text(test.expected, `${field}의 기대 결과`),
-        basis: optionalText(test.basis, `${field}의 운영 근거`),
-      };
-    }),
+    tests: parsePlannedTests(review.tests),
   };
 }
 
@@ -259,7 +269,7 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
   if (workspaces && (!workspaces.length || new Set(workspaces).size !== workspaces.length)) {
     throw new Error("세부 계획의 작업 공간을 하나 이상 지정하고 중복을 제거해 주세요.");
   }
-  return { id, summary: text(data.summary, "세부 계획 설명"), workspaces, changes };
+  return { id, summary: text(data.summary, "세부 계획 설명"), workspaces, changes, tests: parsePlannedTests(data.tests) };
 }
 
 export function phaseOrder(task: TaskPlan, id: string): PhaseRef[] {

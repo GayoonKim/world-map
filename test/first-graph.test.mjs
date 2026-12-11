@@ -1193,6 +1193,88 @@ test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 �
     t.diagnostic(`Chrome ${browser.version()}에서 Swift 요청과 응답, 양쪽 원문 및 중복 라우트 보류를 확인했습니다.`);
   });
 
+test("사진 재전송 작업의 개요와 앱 및 서버의 테스트 계획을 Chrome에서 구분한다", { timeout: 25_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t, "photo-message");
+  const tasks = join(root, "tasks");
+  const folder = join(tasks, "photo-retry");
+  await mkdir(folder, { recursive: true });
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "photo-message", path: repository }));
+  const task = {
+    schemaVersion: 2, id: "photo-retry", title: "사진 메시지 전송과 재전송",
+    workspaces: [{ id: "photo", repositoryId: "photo-message", path: "code/photo" }],
+    phases: [
+      { id: "server", title: "서버 메시지 API", file: "worldmap-plan-server.json" },
+      { id: "app", title: "앱 재전송", file: "worldmap-plan-app.json", dependsOn: ["server"] },
+    ],
+    review: {
+      problem: "사진을 이미 올린 메시지가 전송에 실패하면, 같은 사진을 다시 올리는 동안 재전송이 늦어집니다.",
+      intent: "사진 업로드를 한 번으로 줄입니다.",
+      change: "첫 업로드에서 받은 사진 식별자를 보관하고, 재전송에서 기존 사진으로 메시지만 다시 보냅니다.",
+      approach: { technology: "Swift, Express", method: "메시지 요청에서 기존 사진 식별자를 전달합니다.", reason: "업로드 결과를 재사용합니다." },
+      examples: ["사진을 첨부한 메시지의 첫 전송이 실패한 뒤 다시 보냅니다."],
+      acceptance: ["사진이 유효하면 한 번만 업로드하고 재전송에 성공합니다.", "사진이 만료되면 새 사진 선택을 안내합니다."],
+      tests: [{ name: "단계가 지정되지 않은 기존 검사", steps: "공통 저장본의 검사입니다.", expected: "단계에 배정하기 전까지 보류합니다." }],
+    },
+  };
+  const serverPhase = {
+    id: "server", summary: "사진 식별자를 확인한 뒤 메시지를 저장합니다.",
+    changes: [{ id: "server-photo", reason: "만료된 사진에는 전용 응답을 반환합니다." }],
+    tests: [
+      { name: "기존 사진 식별자 연결", steps: "발급된 유효한 사진 식별자로 메시지를 보냅니다.", expected: "기존 사진이 연결된 메시지가 한 건 저장됩니다." },
+      { name: "만료된 사진 식별자 응답", steps: "만료된 사진 식별자로 메시지를 보냅니다.", expected: "`PHOTO_EXPIRED`를 반환하고 메시지를 저장하지 않습니다." },
+    ],
+  };
+  const appPhase = {
+    id: "app", summary: "실패한 메시지와 사진 식별자를 보관합니다.",
+    changes: [{ id: "app-resend", reason: "기존 사진 식별자로 메시지만 다시 보냅니다." }],
+    tests: [
+      { name: "기존 사진으로 메시지만 재전송", steps: "사진을 한 번 올리고 첫 전송을 실패시킨 뒤 재전송을 누릅니다.", expected: "사진을 추가 업로드하지 않고 같은 식별자로 전송에 성공합니다." },
+      { name: "사진 만료 안내", steps: "재전송 요청에 서버가 `PHOTO_EXPIRED`를 응답하게 합니다.", expected: "앱이 새 사진 선택을 안내합니다." },
+    ],
+  };
+  const serverPath = join(folder, task.phases[0].file);
+  await Promise.all([
+    writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task)),
+    writeFile(serverPath, JSON.stringify(serverPhase)),
+    writeFile(join(folder, task.phases[1].file), JSON.stringify(appPhase)),
+  ]);
+  const server = await startServer(project, undefined, ["--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1280, height: 620 } });
+  page.setDefaultTimeout(8000);
+  await page.goto("/");
+  await showTasks(page);
+  await openTask(page, task.title);
+  const work = page.getByRole("tabpanel", { name: "작업 계획", exact: true });
+  const testsTab = page.getByRole("tab", { name: "테스트 계획", exact: true });
+  const testsPanel = page.getByRole("tabpanel", { name: "테스트 계획", exact: true });
+  await work.getByText(task.review.problem, { exact: true }).waitFor();
+  assert.deepEqual(await work.getByRole("heading", { level: 2 }).allTextContents(),
+    ["해결할 문제", "의도와 바뀌는 동작", "완료 기준"]);
+  assert.ok(await work.getByText(task.review.intent, { exact: true }).isVisible());
+  assert.ok(await work.getByText(task.review.change, { exact: true }).isVisible());
+  assert.equal(await testsTab.count(), 0);
+
+  for (const phase of [appPhase, serverPhase]) {
+    const reference = task.phases.find(item => item.id === phase.id);
+    await page.getByRole("button", { name: reference.title, exact: true }).click();
+    await work.getByText(phase.summary, { exact: true }).waitFor();
+    await testsTab.click();
+    await testsPanel.getByRole("heading", { name: reference.title, exact: true }).waitFor();
+    assert.deepEqual(await testsPanel.getByRole("article").getByRole("heading").allTextContents(), phase.tests.map(test => test.name));
+  }
+  const { tests, ...serverWithoutTests } = serverPhase;
+  await atomicSave(serverPath, JSON.stringify(serverWithoutTests));
+  await testsPanel.getByText("이 단계에 등록된 테스트 계획이 없습니다.", { exact: true }).waitFor();
+  assert.equal(await testsPanel.getByText(task.review.tests[0].name).count(), 0);
+  await openTask(page, task.title);
+  assert.equal(await testsTab.count(), 0);
+  t.diagnostic("Chrome " + browser.version() + "에서 사진 재전송의 최상위와 두 세부 계획 테스트를 확인했습니다.");
+});
+
 test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 계획만 승인한다", { timeout: 45_000 }, async t => {
   const { root, project, repository, after } = await makeFixture(t);
   const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trimEnd();
@@ -1237,12 +1319,12 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
   const path = join(tasks, "search", "worldmap-task.json");
   holdReview = false;
   await atomicSave(path, await readFile(path, "utf8"));
-  await review.getByText("마지막 입력 뒤 300ms를 기다립니다.", { exact: true }).waitFor();
+  const problem = review.getByRole("region", { name: "해결할 문제", exact: true });
+  await problem.getByText("입력할 때마다 발생하는 검색 요청을 줄입니다.", { exact: true }).waitFor();
   assert.deepEqual(await review.getByRole("heading", { level: 2 }).allTextContents(),
-    ["변경 내용", "구현 방식", "선택 이유", "사용 예시", "완료 기준"]);
-  const change = review.getByRole("region", { name: "변경 내용", exact: true });
-  assert.ok(await change.getByRole("heading", { name: "작업 의도", exact: true }).isVisible());
-  assert.ok(await change.getByText("입력할 때마다 발생하는 검색 요청을 줄입니다.", { exact: true }).isVisible());
+    ["해결할 문제", "의도와 바뀌는 동작", "완료 기준"]);
+  await review.getByText("구현 상세", { exact: true }).click();
+  await review.getByText("마지막 입력 뒤 300ms를 기다립니다.", { exact: true }).waitFor();
   const method = review.getByRole("region", { name: "구현 방식", exact: true });
   assert.deepEqual(await method.locator("code").allTextContents(), ["Swift", "Combine", "debounce", "300ms"]);
   assert.ok(await method.getByRole("heading", { name: "기존 아키텍처에 미치는 영향", exact: true }).isVisible());
@@ -1346,7 +1428,7 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
   delete legacyPlan.review.approach.alternatives;
   await atomicSave(path, JSON.stringify(legacyPlan));
   await alternatives.waitFor({ state: "hidden" });
-  assert.equal(await change.getByRole("heading", { name: "작업 의도", exact: true }).count(), 0);
+  assert.equal(await problem.count(), 0);
   assert.equal(await method.getByRole("heading", { name: "기존 아키텍처에 미치는 영향", exact: true }).count(), 0);
   assert.ok(await review.getByText("마지막 입력 뒤 500ms를 기다립니다.", { exact: true }).isVisible());
 
@@ -4665,17 +4747,12 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   await planPanel.getByText(task.review.change, { exact: true }).waitFor();
   const layout = panel => panel.evaluate(element => {
     const frame = getComputedStyle(element);
-    const lead = getComputedStyle(element.querySelector("section"));
-    const heading = getComputedStyle(element.querySelector("h2"));
-    return {
-      padding: frame.padding,
-      background: frame.backgroundColor,
-      leadBackground: lead.backgroundColor,
-      leadBorder: lead.borderInlineStartWidth,
-      headingColor: heading.color,
-    };
+    return { padding: frame.padding, background: frame.backgroundColor };
   });
   const workLayout = await layout(planPanel);
+  assert.equal(await testTab.count(), 0);
+  const phaseButton = page.getByRole("button", { name: task.phases[0].title, exact: true });
+  await phaseButton.click();
   await testTab.click();
   await page.getByText("UP-01").waitFor();
   assert.deepEqual({
@@ -4702,12 +4779,14 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   const save = (reviews, schemaVersion = 2) =>
     atomicSave(report, JSON.stringify({ schemaVersion, planVersion: preparation.planVersion, reviews }));
   await save([waiting, hold]);
+  await openTask(page, task.title);
   await prTab.click();
   const panel = page.getByRole("tabpanel", { name: "PR 검토" });
   await panel.getByText(waiting.reason).waitFor();
   await panel.getByText(hold.reason).waitFor();
 
-  await page.getByRole("button", { name: task.phases[0].title, exact: true }).click();
+  if (!await phaseButton.isVisible()) await openTask(page, task.title);
+  await phaseButton.click();
   await planPanel.getByRole("heading", { name: task.phases[0].title, exact: true }).waitFor();
   await planPanel.getByText(phase.changes[0].reason, { exact: true }).waitFor();
   assert.equal(await prTab.count(), 0);

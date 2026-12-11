@@ -325,8 +325,10 @@ button:disabled { opacity: .65; cursor: default; }
 }
 #task-map .task-plan-panel { padding: 0; border: 0; background: transparent; }
 .task-plan-copy { color: #c2cacf; font-size: 15px; line-height: 1.72; word-break: keep-all; overflow-wrap: anywhere; }
-.task-plan-copy > section { padding-block: 15px; }
-.task-plan-copy > section + section { border-top: 1px solid var(--border); }
+.task-plan-copy > section, #task-review-details > section { padding-block: 15px; }
+.task-plan-copy > section + section, #task-review-details > section + section { border-top: 1px solid var(--border); }
+#task-review-details { border-top: 1px solid var(--border); }
+#task-review-details > summary { padding-block: 10px; color: #eef1f1; font-size: 13px; cursor: pointer; }
 .task-plan-copy > .task-plan-lead {
   margin-bottom: 6px; padding: 14px 17px 14px 15px;
   border-inline-start: 2px solid var(--accent); border-radius: 5px; background: #18211f;
@@ -369,8 +371,16 @@ button:disabled { opacity: .65; cursor: default; }
 #task-review-analogy h3 { color: #eef1f1; font-size: 14px; }
 #task-review-acceptance { padding-inline-start: 17px; list-style: square; }
 #task-review-acceptance li::marker { color: var(--accent); }
-#task-tests > article + article { margin-top: 12px; }
-#task-tests p { white-space: pre-wrap; }
+#task-tests-title { margin: 14px 0 11px; }
+#task-tests { display: grid; gap: 11px; }
+.task-test-card { border: 1px solid var(--border); border-radius: 8px; background: var(--panel); padding: 13px 15px; }
+.task-test-card h3 { margin: 0 0 9px; color: #eef1f1; font-size: 15px; }
+.task-test-card dl {
+  display: grid; grid-template-columns: 66px minmax(0, 1fr); gap: 6px 10px;
+  margin: 0; font-size: 13px; line-height: 1.6;
+}
+.task-test-card dt { color: var(--muted); font-size: 12px; }
+.task-test-card dd { margin: 0; white-space: pre-wrap; overflow-wrap: anywhere; word-break: keep-all; }
 .task-spinner { display: inline-block; width: 15px; height: 15px; margin-top: 13px; border: 2px solid var(--accent); border-right-color: transparent; border-radius: 50%; animation: turn .8s linear infinite; }
 .task-error { color: #f8cd91; }
 .map-notice { position: absolute; z-index: 2; inset: 0; display: grid; align-content: center; justify-items: center; text-align: center; color: var(--muted); pointer-events: none; }
