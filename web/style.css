@@ -266,6 +266,7 @@ button:disabled { opacity: .65; cursor: default; }
 .map-point.map-position:hover, .map-point.map-position:focus-visible, .map-point.map-position[aria-pressed="true"] { z-index: 1; color: #f0f5ff; }
 .map-point.map-position[data-dimmed="true"]:not(:hover, :focus-visible) { color: #a1aec8; }
 .map-point.map-position[data-dimmed="true"]:not(:hover, :focus-visible) .map-dot { opacity: .5; }
+.map-point.map-position[data-flow-focus="true"] .map-dot { outline: 1px solid #dbeaff; outline-offset: 4px; }
 .map-point.map-position:is(:hover, :focus-visible, [aria-pressed="true"]) .map-label { max-width: min(270px, 45vw); }
 .node-source {
   position: absolute; z-index: 4; display: flex; flex-direction: column; padding-inline-end: 10px;

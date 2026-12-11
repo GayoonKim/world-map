@@ -291,12 +291,25 @@ async function handle(line, client) {
             { kind: "request", from: send, to: receive, request: client("fetch", 6), route: backend("app.post", 4) },
             { kind: "response", from: receive, to: send, requestSegment: 1, label: "202 Accepted" },
           ];
-          if (scenario === "http-full") segments.push(
+          if (scenario === "http-full" || scenario === "http-summary") segments.push(
             { kind: "call", from: send, to: failure, label: "전송 실패" },
             { kind: "call", from: failure, to: retry, label: "재전송" },
             { kind: "call", from: retry, to: send, label: "기존 전송 재사용" },
           );
           output = { title: scenario === "http-full" ? "사진 전송과 재전송" : "사진 전송 성공", start: attach, segments };
+          if (scenario === "http-summary") {
+            output.title = "사진 전송 요약";
+            output.overview = { steps: [
+              { location: send, label: "사진 전송" }, { location: receive, label: "접수 성공" },
+              { location: failure, label: "실패" }, { location: retry, label: "재전송" },
+            ], links: [{ segments: [1], label: "POST /images" }, { segments: [3] }, { segments: [4] },
+              { segments: [5], label: "기존 전송 재사용" }] };
+          }
+          if (scenario === "http-summary-retry") {
+            output = { title: "재전송 질문", start: retry, segments: [{ kind: "call", from: retry, to: send }],
+              overview: { followUp: true, steps: [{ location: retry, label: "재전송" }, { location: send, label: "사진 전송" }],
+                links: [{ segments: [0], label: "기존 전송 재사용", focus: true }] } };
+          }
         }
         const result = JSON.stringify(output);
         const item = { id: turn.id + "-answer", type: "agentMessage", phase: "final_answer",

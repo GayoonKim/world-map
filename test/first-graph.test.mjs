@@ -234,6 +234,59 @@ test("Swift URLSession은 확인한 메서드와 경로를 소속 함수에 연�
   assert.equal(reads, 2);
 });
 
+test("Swift do 본문의 요청과 반환 콜백을 검증하고 모호한 관계는 제외한다", async () => {
+  const file = "PhotoSender.swift";
+  const text = `import Foundation
+enum Delivery {
+  case failed(retry: () async -> Void)
+}
+struct PhotoSender {
+  func send() async {
+    do {
+      var request = URLRequest(url: URL(string: "https://photos.example.invalid/messages")!)
+      request.httpMethod = "POST"
+      let (body, _) = try await URLSession.shared.data(for: request)
+      _ = body
+    } catch {}
+  }
+  func sharedRequest(_ method: String) async throws {
+    var request = URLRequest(url: URL(string: "https://photos.example.invalid/ambiguous")!)
+    do { request.httpMethod = method }
+    let (body, _) = try await URLSession.shared.data(for: request)
+    _ = body
+  }
+  func failure() -> Delivery {
+    return .failed(retry: { await retry() })
+  }
+  func failureShadowed() -> Delivery {
+    return .failed(retry: {
+      let retry = {}
+      retry()
+    })
+  }
+  func invokesImmediately(_ callback: () async -> Void) -> Delivery { fatalError() }
+  func forwarding() -> Delivery {
+    return invokesImmediately({ await retry() })
+  }
+  func retry() async { await send() }
+}`;
+  const sources = { files: new Map([[file, file]]), rulePaths: [], read: async () => text };
+  const { snapshot } = await collectSwiftFacts("", sources);
+  const graph = resolveSwiftGraph(snapshot);
+  const names = new Map(graph.nodes.map(node => [node.id, node.label]));
+  assert.equal(graph.syntaxIssues, 0);
+  assert.deepEqual(graph.http.map(({ method, path, anchor, line }) => [method, path, names.get(anchor.node), line]), [
+    ["POST", "/messages", "send()", 10],
+  ]);
+  assert.deepEqual(graph.relations.filter(edge => edge.kind === "callback").map(edge => [names.get(edge.from), names.get(edge.to)]), [
+    ["failure()", "retry()"],
+  ]);
+  assert.equal(graph.relations.some(edge => edge.kind === "calls" && names.get(edge.from) === "failure()"), false);
+  const unchanged = await collectSwiftFacts("", sources, { previous: snapshot, changedPaths: [] });
+  assert.equal(unchanged.parsedFiles, 0);
+  assert.deepEqual(resolveSwiftGraph(unchanged.snapshot), graph);
+});
+
 test("Swift HTTP 연결은 같은 모듈의 이름 가림을 증분 분석과 캐시 복원에서 반영한다", async () => {
   const main = "PhotoSender.swift";
   const shadow = "MockSession.swift";
@@ -961,6 +1014,19 @@ test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 �
       await page.waitForFunction(snippet => document.getElementById("node-source-code").textContent.includes(snippet), text);
       assert.match(await page.locator("#node-source-location").innerText(), path);
     };
+    await send("http-summary");
+    await title("사진 전송 요약").waitFor();
+    assert.deepEqual(await labels(), ["사진 전송", "실패", "재전송", "접수 성공"]);
+    assert.equal(await relations.filter({ hasText: /202|POST \/images|attachPhoto/ }).count(), 0);
+    await expectSource("접수 성공", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
+    await send("http-summary-retry");
+    const emphasized = page.locator('#map-relations li[data-flow-focus="true"]');
+    await emphasized.filter({ hasText: "기존 전송 재사용" }).waitFor({ state: "attached" });
+    assert.deepEqual(await labels(), ["사진 전송", "실패", "재전송", "접수 성공"]);
+    assert.deepEqual(await emphasized.allTextContents(), ["photo-client / 재전송 → photo-client / 사진 전송 (기존 전송 재사용)"]);
+    assert.equal(await source.isVisible(), true);
+    assert.equal(await page.locator('#map-nodes [aria-pressed="true"]').innerText(), "접수 성공");
+    await page.getByRole("button", { name: "코드 창 닫기" }).click();
     await send("http-full");
     await title("사진 전송과 재전송").waitFor();
     assert.deepEqual(await labels(), ["attachPhoto", "handleFailure", "receivePhoto", "retryPhoto", "sendPhoto"]);
@@ -1017,7 +1083,7 @@ test("Chrome에서 질문별 앱과 서버 흐름, 실패와 재전송, 원문 �
     await page.reload();
     await page.locator("#map-nodes").getByRole("button", { name: "routes.ts" }).waitFor();
     assert.equal(await caption.isVisible(), false);
-    assert.equal((await protocol()).filter(entry => entry.method === "turn/start").length, 5);
+    assert.equal((await protocol()).filter(entry => entry.method === "turn/start").length, 7);
     t.diagnostic(`Chrome ${browser.version()}에서 앱 및 서버 원문, 실패와 재전송, 작업 화면 왕복, 늦은 결과 정리, 지도 공개본 변경을 확인했습니다.`);
   });
 

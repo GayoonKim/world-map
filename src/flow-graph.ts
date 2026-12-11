@@ -1,10 +1,11 @@
-import type { ChatFlowDelivery, FlowLocation, FlowSegment } from "./chat-flow.js";
+import type { ChatFlowDelivery, FlowLocation, FlowOverview, FlowSegment } from "./chat-flow.js";
 import type { CodeNode, Graph, GroupView, HttpFact } from "./graph.js";
 
 export interface FlowNode {
   repository: string;
   publication: string;
   node: CodeNode;
+  label?: string;
 }
 
 interface FlowEndpoint {
@@ -13,16 +14,18 @@ interface FlowEndpoint {
 }
 
 export interface FlowConnection {
-  kind: "call" | "request" | "response";
+  kind: "call" | "callback" | "request" | "response";
   from: FlowEndpoint;
   to: FlowEndpoint;
   labels?: string[];
+  focus?: boolean;
   http?: { method: string; path: string; request: FlowLocation; route: FlowLocation };
 }
 
 type BoundaryReason = "repository-missing" | "repository-ambiguous" | "map-unavailable" |
   "location-missing" | "location-ambiguous" | "publication-changed" | "disconnected" |
-  "call-unresolved" | "call-ambiguous" | "search-limit" | "http-unresolved" | "http-ambiguous" | "response-unresolved";
+  "call-unresolved" | "call-ambiguous" | "search-limit" | "http-unresolved" | "http-ambiguous" | "response-unresolved" |
+  "overview-unresolved";
 
 export interface FlowBoundary {
   reason: BoundaryReason;
@@ -33,10 +36,12 @@ export interface FlowBoundary {
 
 export interface ResolvedFlowGraph {
   requestId: string;
+  overviewRequestId?: string;
   title: string;
   nodes: FlowNode[];
   connections: FlowConnection[];
   boundaries: FlowBoundary[];
+  presentation?: { nodes: FlowNode[]; connections: FlowConnection[]; summarized: boolean };
 }
 
 type RepositoryView = GroupView["repositories"][number];
@@ -46,6 +51,7 @@ type RepositoryIndex = {
   callsAt: Map<string, Set<string>>;
   outgoing: Map<string, Set<string>>;
   incoming: Map<string, Set<string>>;
+  callbacks: Map<string, Set<string>>;
 };
 type SearchResult = { nodes: string[]; reason?: BoundaryReason };
 
@@ -54,6 +60,8 @@ const maxScannedCalls = 8192;
 const key = (...parts: (string | number)[]) => JSON.stringify(parts);
 const endpoint = (value: FlowNode): FlowEndpoint => ({ repository: value.repository, node: value.node.id });
 const nodeKey = (value: FlowNode) => key(value.repository, value.node.id);
+const endpointKey = ({ repository, node }: FlowEndpoint) => key(repository, node);
+const linkKey = ({ from, to }: FlowConnection) => key(endpointKey(from), endpointKey(to));
 const repositoryName = (path: string) => path.split(/[/\\]/).filter(Boolean).at(-1) ?? path;
 
 function include(map: Map<string, Set<string>>, from: string, to: string): void {
@@ -73,13 +81,19 @@ function indexGraph(graph: Graph): RepositoryIndex {
   const callsAt = new Map<string, Set<string>>();
   const outgoing = new Map<string, Set<string>>();
   const incoming = new Map<string, Set<string>>();
+  const callbacks = new Map<string, Set<string>>();
   for (const call of graph.relations) {
-    if (call.kind !== "calls" || !nodes.has(call.from) || !nodes.has(call.to)) continue;
+    if (!nodes.has(call.from) || !nodes.has(call.to)) continue;
+    if (call.kind === "callback") {
+      include(callbacks, call.from, call.to);
+      continue;
+    }
+    if (call.kind !== "calls") continue;
     include(outgoing, call.from, call.to);
     include(incoming, call.to, call.from);
     include(callsAt, key(call.path, call.line), call.from);
   }
-  return { nodes, files, callsAt, outgoing, incoming };
+  return { nodes, files, callsAt, outgoing, incoming, callbacks };
 }
 
 function localRoute(graph: RepositoryIndex, start: string, end: string): SearchResult {
@@ -119,6 +133,75 @@ function matchingRepositories(view: GroupView, identity: string): RepositoryView
     entry => repositoryName(entry.repository.path) === identity || entry.repository.path === identity);
 }
 
+function describeFlow(
+  start: FlowNode, nodes: Map<string, FlowNode>, verified: Map<number, FlowConnection>,
+  overview: FlowOverview | undefined, resolve: (location: FlowLocation) => FlowNode | BoundaryReason,
+  boundaries: FlowBoundary[],
+): NonNullable<ResolvedFlowGraph["presentation"]> {
+  if (!overview) {
+    const endpoints = new Set([nodeKey(start)]);
+    const connections = new Map<string, FlowConnection>();
+    for (const link of verified.values()) {
+      endpoints.add(endpointKey(link.from));
+      endpoints.add(endpointKey(link.to));
+      const id = key(link.kind, linkKey(link), link.http?.method ?? "", link.http?.path ?? "");
+      const existing = connections.get(id);
+      if (!existing) connections.set(id, link);
+      else if (link.labels) existing.labels = [...new Set([...(existing.labels ?? []), ...link.labels])];
+    }
+    return { nodes: [...endpoints].map(id => nodes.get(id)!), connections: [...connections.values()], summarized: false };
+  }
+  const steps = new Map<string, FlowNode>();
+  for (const { location, label } of overview.steps) {
+    const found = resolve(location);
+    if (typeof found !== "string" && nodes.has(nodeKey(found))) steps.set(nodeKey(found), { ...found, label });
+  }
+  const connections = new Map<string, FlowConnection>();
+  let missingLink = false;
+  for (const { segments, label, focus } of overview.links) {
+    const path = segments.map(number => verified.get(number));
+    const first = path[0], last = path.at(-1);
+    if (!first || !last || !steps.has(endpointKey(first.from)) || !steps.has(endpointKey(last.to)) ||
+        path.some((edge, index) => !edge || (index > 0 &&
+          endpointKey(path[index - 1]!.to) !== endpointKey(edge.from)))) {
+      missingLink = true;
+      continue;
+    }
+    const callback = path.some(edge => edge?.kind === "callback");
+    const transportDetail = label && path.some(edge => edge?.http &&
+      (label.includes(`${edge.http.method} ${edge.http.path}`) || /\b(?:HTTP|[1-5]\d{2})\b/i.test(label)));
+    const caption = (transportDetail ? undefined : label) ?? (callback ? "콜백 실행 시" : undefined);
+    const edge: FlowConnection = { kind: callback ? "callback" : "call", from: first.from, to: last.to,
+      ...(caption ? { labels: [caption] } : {}), ...(focus ? { focus: true } : {}) };
+    const id = linkKey(edge);
+    const duplicate = connections.get(id);
+    if (duplicate) {
+      if (edge.labels) duplicate.labels = [...new Set([...(duplicate.labels ?? []), ...edge.labels])];
+      if (focus) duplicate.focus = true;
+    } else connections.set(id, edge);
+  }
+  const endpoints = new Set([...connections.values()].flatMap(link => [endpointKey(link.from), endpointKey(link.to)]));
+  const visible = [...steps.values()].filter(step => endpoints.has(nodeKey(step)) || nodeKey(step) === nodeKey(start));
+  if (missingLink && !boundaries.length) boundaries.push({ reason: "overview-unresolved" });
+  return { nodes: visible.length ? visible : [start], connections: [...connections.values()], summarized: true };
+}
+
+export function focusFlowOverview(previous: ResolvedFlowGraph, current: ResolvedFlowGraph): ResolvedFlowGraph | undefined {
+  if (!previous.presentation?.summarized || !current.presentation?.summarized) return;
+  const focus = new Set(current.presentation.connections.filter(link => link.focus).map(linkKey));
+  const oldLinks = new Set(previous.presentation.connections.map(linkKey));
+  if (!focus.size || current.presentation.connections.some(link => !oldLinks.has(linkKey(link)))) return;
+  const boundaries = new Map([...previous.boundaries, ...current.boundaries].map(boundary =>
+    [JSON.stringify([boundary.reason, boundary.from, boundary.to]), boundary]));
+  return { ...previous, requestId: current.requestId, overviewRequestId: previous.overviewRequestId ?? previous.requestId,
+    boundaries: [...boundaries.values()],
+    presentation: { ...previous.presentation,
+      connections: previous.presentation.connections.map(({ focus: _previousFocus, ...link }) =>
+        focus.has(linkKey(link)) ? { ...link, focus: true } : link),
+    },
+  };
+}
+
 export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): ResolvedFlowGraph {
   const { result, publications } = delivery;
   const nodes = new Map<string, FlowNode>();
@@ -126,6 +209,7 @@ export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): R
   const boundaries: FlowBoundary[] = [];
   const indexes = new Map<string, RepositoryIndex>();
   const verifiedRequests = new Map<number, { from: FlowNode; to: FlowNode; http: NonNullable<FlowConnection["http"]> }>();
+  const verified = new Map<number, FlowConnection>();
 
   function index(id: string, graph: Graph): RepositoryIndex {
     let indexed = indexes.get(id);
@@ -187,6 +271,11 @@ export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): R
       return;
     }
     connections.set(id, { kind, from: endpoint(from), to: endpoint(to), ...(label ? { labels: [label] } : {}), ...(http ? { http } : {}) });
+  }
+
+  function verify(index: number, from: FlowNode, to: FlowNode, kind: FlowConnection["kind"],
+    label?: string, http?: FlowConnection["http"]): void {
+    verified.set(index, { kind, from: endpoint(from), to: endpoint(to), ...(label ? { labels: [label] } : {}), ...(http ? { http } : {}) });
   }
 
   function appendCalls(from: FlowNode, route: SearchResult, label?: string): void {
@@ -254,20 +343,29 @@ export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): R
         continue;
       }
       const indexed = indexes.get(from.repository)!;
-      if (from.node.id === to.node.id) {
-        if (indexed.outgoing.get(from.node.id)?.has(to.node.id)) connect(from, to, "call", part.label);
+      if (indexed.callbacks.get(from.node.id)?.has(to.node.id) && !indexed.outgoing.get(from.node.id)?.has(to.node.id)) {
+        nodes.set(nodeKey(to), to);
+        connect(from, to, "callback", part.label);
+        verify(segment, from, to, "callback", part.label);
+      } else if (from.node.id === to.node.id) {
+        if (indexed.outgoing.get(from.node.id)?.has(to.node.id)) {
+          connect(from, to, "call", part.label);
+          verify(segment, from, to, "call", part.label);
+        }
         else boundaries.push({ ...boundary, reason: "call-unresolved" });
-        continue;
+      } else {
+        const route = localRoute(indexed, from.node.id, to.node.id);
+        appendCalls(from, route, part.label);
+        if (route.reason) boundaries.push({ ...boundary, reason: route.reason });
+        else verify(segment, from, to, "call", part.label);
       }
-      const route = localRoute(indexed, from.node.id, to.node.id);
-      appendCalls(from, route, part.label);
-      if (route.reason) boundaries.push({ ...boundary, reason: route.reason });
     } else if (part.kind === "request") {
       const http = verifyRequest(part, from, to);
       if (typeof http === "string") boundaries.push({ ...boundary, reason: http });
       else {
         nodes.set(nodeKey(to), to);
         connect(from, to, "request", part.label, http);
+        verify(segment, from, to, "request", part.label, http);
         verifiedRequests.set(segment, { from, to, http });
       }
     } else {
@@ -283,7 +381,9 @@ export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): R
       }
       appendCalls(request.from, route);
       connect(from, to, "response", part.label, request.http);
+      verify(segment, from, to, "response", part.label, request.http);
     }
   }
-  return { ...detail, nodes: [...nodes.values()], connections: [...connections.values()], boundaries };
+  const presentation = describeFlow(start, nodes, verified, result.overview, resolve, boundaries);
+  return { ...detail, nodes: [...nodes.values()], connections: [...connections.values()], boundaries, presentation };
 }
