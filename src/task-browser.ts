@@ -348,7 +348,7 @@ export function showTaskPreviews(
   }
 
   function showPullReviews(task: TaskItem, reviews: ReviewView[]): void {
-    prTab.hidden = !task.reviewStatus;
+    prTab.hidden = selectedPhase !== undefined || !task.reviewStatus;
     if (prTab.hidden && activeTab === prTab) {
       const focused = document.activeElement === prTab || get("task-pr-panel").contains(document.activeElement);
       showTab(planTab);

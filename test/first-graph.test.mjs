@@ -4706,6 +4706,22 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   const panel = page.getByRole("tabpanel", { name: "PR 검토" });
   await panel.getByText(waiting.reason).waitFor();
   await panel.getByText(hold.reason).waitFor();
+
+  await page.getByRole("button", { name: task.phases[0].title, exact: true }).click();
+  await planPanel.getByRole("heading", { name: task.phases[0].title, exact: true }).waitFor();
+  await planPanel.getByText(phase.changes[0].reason, { exact: true }).waitFor();
+  assert.equal(await prTab.count(), 0);
+  await testTab.click();
+  await page.getByRole("tabpanel", { name: "테스트 계획", exact: true }).getByText(tests[0].steps).waitFor();
+  assert.equal(await prTab.count(), 0);
+  await testTab.press("ArrowRight");
+  assert.equal(await planTab.getAttribute("aria-selected"), "true");
+  const savedPhase = JSON.parse(await readFile(join(taskFolder, task.phases[0].file), "utf8"));
+  assert.deepEqual(savedPhase.changes[0].pullRequests, phase.changes[0].pullRequests);
+
+  await openTask(page, task.title);
+  await prTab.click();
+  await panel.getByText(hold.reason).waitFor();
   await page.locator("#chat").getByRole("heading", { name: "작업 대화" }).waitFor();
   assert.deepEqual(await page.locator("#workspace").evaluate(workspace =>
     ["#sidebar", ".map", "#chat"].map(selector => workspace.querySelector(selector).getBoundingClientRect().width)), [202, 572, 246]);
