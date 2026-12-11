@@ -75,7 +75,7 @@ World Map은 마무리 대기 중인 PR을 10초마다 확인합니다. 재실�
 | [주요 설계 결정](https://github.com/GayoonKim/world-map/blob/main/docs/architecture.md) | 계획 입력 계약, 전용 작업 공간, 지도 갱신과 완료 요약 |
 | [로컬 실행과 개발 검사](#개발-검사) | 소스 빌드, 추가 저장소 등록, 로컬 포장과 회귀 검사 |
 | [기여 안내](https://github.com/GayoonKim/world-map/blob/main/CONTRIBUTING.md) | 변경 검증과 PR 제출 방법 |
-| [PR 검토 기록과 게시](https://github.com/GayoonKim/world-map/blob/main/docs/architecture.md#pr-검토-기록과-게시) | 테스트 및 PR 검토 입력 형식과 수동 게시 |
+| [PR 검토 기록](https://github.com/GayoonKim/world-map/blob/main/docs/architecture.md#pr-검토-기록) | 테스트 및 PR 검토 입력 형식 |
 
 ## 보안과 데이터
 

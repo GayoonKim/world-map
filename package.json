@@ -9,6 +9,8 @@
   },
   "files": [
     "dist/**/*.js",
+    "!dist/pr-review-cli.js",
+    "!dist/pr-review-publisher.js",
     "web/index.html",
     "web/style.css",
     "scripts/add-repository.mjs",
@@ -25,7 +27,6 @@
     "build": "tsc -p tsconfig.json && node scripts/build-source-prism.mjs",
     "prepack": "npm run build",
     "start": "node dist/server.js",
-    "pr:publish": "node dist/pr-review-cli.js",
     "repo:add": "node scripts/add-repository.mjs",
     "test": "npm run build && node --test test/check-staged.test.mjs test/flow-graph.test.mjs test/first-graph.test.mjs test/pr-review.test.mjs test/npm-pack.test.mjs"
   },

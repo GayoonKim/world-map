@@ -10,6 +10,9 @@ test("npm 포장에 실행 파일과 공개 문서만 포함한다", () => {
   const packed = Array.isArray(report) ? report[0] : Object.values(report)[0];
   const files = packed.files.map(({ path }) => path);
 
+  assert.ok(files.every(path => !/^dist\/pr-review-(cli|publisher)\.js$/.test(path)),
+    "이전에 빌드한 게시 명령은 포장에 포함하지 않는다");
+
   assert.deepEqual(files.filter((path) => /^HANDOFF\.md$|^docs\/(?:design|research)\//.test(path)), [],
     "내부 인계와 설계 및 조사 문서가 포함되면 안 된다");
   assert.deepEqual(files.filter((path) => /^node_modules\/|\.(?:node|wasm|dylib|so|dll)$/i.test(path)), [],

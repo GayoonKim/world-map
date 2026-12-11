@@ -1,4 +1,3 @@
-import { createHash } from "node:crypto";
 import type { PullRequestReference } from "./plan.js";
 import { github, validBranch, validRepository } from "./remote-sync.js";
 
@@ -20,10 +19,6 @@ export type ReviewView = PullRequestReference & {
 };
 export type ReviewFile = { schemaVersion: 1 | 2; planVersion: string; reviews: ReviewAssessment[] };
 export type CurrentPull = { head: string; base: string; baseRef: string; open: boolean; draft: boolean; title?: string };
-export type PublicationContext = {
-  review: ReviewAssessment; planVersion: string; approved: boolean;
-};
-
 function record(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(label + " 형식을 확인해 주세요.");
   return value as Record<string, unknown>;
@@ -62,7 +57,7 @@ function checkLog(value: unknown, repository: string): string {
   return url.origin + url.pathname;
 }
 
-function parseAssessment(value: unknown): ReviewAssessment {
+function parseAssessment(value: unknown, schemaVersion: ReviewFile["schemaVersion"]): ReviewAssessment {
   const input = record(value, "PR 판정");
   if (!validRepository(input.repository) || !positive(input.number) ||
       !commit(input.head) || !commit(input.base) || !validBranch(input.baseRef)) {
@@ -80,6 +75,12 @@ function parseAssessment(value: unknown): ReviewAssessment {
       log: input.log === undefined ? undefined : checkLog(input.log, basis.repository) };
   }
   if (input.status !== "pass") throw new Error("PR 판정 상태를 확인해 주세요.");
+  const verification = input.verification;
+  if (schemaVersion === 1 && (!verification || typeof verification !== "object" ||
+      !("head" in verification) || verification.head !== basis.head)) {
+    return { ...basis, status: "hold", reason: "이전 검증 기록의 검사 대상 커밋이 PR과 일치하지 않습니다.",
+      nextAction: "최신 PR 커밋의 검증 결과를 기록해 주세요." };
+  }
   return { ...basis, status: "pass" };
 }
 
@@ -89,7 +90,7 @@ export function parseReviewFile(value: unknown): ReviewFile {
   if ((schemaVersion !== 1 && schemaVersion !== 2) || !digest(planVersion) || !Array.isArray(values) || values.length > 100) {
     throw new Error("PR 검토 기록의 버전, 계획 버전과 판정 목록을 확인해 주세요.");
   }
-  const reviews = values.map(parseAssessment);
+  const reviews = values.map(value => parseAssessment(value, schemaVersion));
   if (new Set(reviews.map(pullKey)).size !== reviews.length) throw new Error("같은 PR의 판정은 하나만 기록해 주세요.");
   return { schemaVersion, planVersion, reviews };
 }
@@ -125,8 +126,4 @@ export function reviewView(review: ReviewAssessment, remote: CurrentPull, curren
   if (review.status === "pass") return;
   const { repository, number, status, reason, nextAction, owner, head, source, log } = review;
   return { repository, number, status, title: remote.title, reason, nextAction, owner, head, source, log };
-}
-
-export function publicationDigest(context: PublicationContext): string {
-  return createHash("sha256").update(JSON.stringify(context)).digest("hex");
 }
