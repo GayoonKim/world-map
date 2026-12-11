@@ -31,10 +31,11 @@ test("PR 검토 원문의 버전과 증거, 코드 위치 및 검사 로그 주�
   assert.equal(reviewView(file(passed).reviews[0], { ...base, open: true, draft: false }, false).status, "hold");
 });
 
-test("이전 기록의 검사 커밋이 다르거나 누락되면 통과를 표시하지 않는다", () => {
-  for (const verification of [{ head: base.base }, undefined]) {
-    const [result] = file({ ...passed, verification }, 1).reviews;
+test("검사 커밋이 다르거나 이전 기록에 검사 커밋이 누락되면 통과를 표시하지 않는다", () => {
+  for (const [schemaVersion, verification] of [[1, { head: base.base }], [1, undefined], [2, { head: base.base }]]) {
+    const [result] = file({ ...passed, verification }, schemaVersion).reviews;
     assert.equal(result.status, "hold");
     assert.match(result.reason, /검사 대상 커밋/);
   }
+  assert.equal(file({ ...passed, verification: { head: base.head } }).reviews[0].status, "pass");
 });

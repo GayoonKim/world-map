@@ -76,9 +76,10 @@ function parseAssessment(value: unknown, schemaVersion: ReviewFile["schemaVersio
   }
   if (input.status !== "pass") throw new Error("PR 판정 상태를 확인해 주세요.");
   const verification = input.verification;
-  if (schemaVersion === 1 && (!verification || typeof verification !== "object" ||
-      !("head" in verification) || verification.head !== basis.head)) {
-    return { ...basis, status: "hold", reason: "이전 검증 기록의 검사 대상 커밋이 PR과 일치하지 않습니다.",
+  if ((schemaVersion === 1 || verification !== undefined) &&
+      (!verification || typeof verification !== "object" ||
+        !("head" in verification) || verification.head !== basis.head)) {
+    return { ...basis, status: "hold", reason: "검증 기록의 검사 대상 커밋이 PR과 일치하지 않습니다.",
       nextAction: "최신 PR 커밋의 검증 결과를 기록해 주세요." };
   }
   return { ...basis, status: "pass" };
