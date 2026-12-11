@@ -406,9 +406,9 @@ export function showTaskPreviews(
         if (window.getSelection()?.isCollapsed === false) return;
         highlight.click();
       });
-      const facts: [string, string][] = [
-        ["문제", review.reason], [review.status === "review" ? "논의할 점" : "다음 조치", review.nextAction],
-      ];
+      const facts: [string, string][] = [["문제", review.reason]];
+      if (review.discussion) facts.push(["논의할 점", review.discussion]);
+      facts.push([review.status === "review" ? "논의할 점" : "다음 조치", review.nextAction]);
       if (review.owner) facts.push(["담당 역할", review.owner]);
       const actions = document.createElement("div");
       actions.className = "task-pr-actions";

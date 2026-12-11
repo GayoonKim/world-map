@@ -6,7 +6,7 @@ import { performance } from "node:perf_hooks";
 import { watch } from "chokidar";
 import { commonPlanName, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
 import type { PhasePlan, PhasePreview, PullRequestReference, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
-import { currentPull, holdView, parseReviewFile, pullKey, pullReviewFile, reviewView } from "./pr-review.js";
+import { currentPull, holdView, parseReviewFile, pullKey, pullReviewFile, reviewView, stalePlanReview } from "./pr-review.js";
 import type { CurrentPull, ReviewAssessment, ReviewFile, ReviewView } from "./pr-review.js";
 import { isProtected, readSource } from "./sources.js";
 
@@ -207,9 +207,15 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
     hasImplementation, summary: { changes: [plan.review.change], locations: [] },
   } } satisfies TaskEntry;
-  if (before && reviewFile !== undefined && before.planVersion === planVersion &&
+  if (before && before.item.id === entry.item.id && reviewFile !== undefined &&
       JSON.stringify(references(before)) === JSON.stringify(references(entry))) {
-    return { ...entry, pullReviews: before.pullReviews, item: { ...entry.item, reviewStatus: before.item.reviewStatus } };
+    if (before.planVersion === planVersion) {
+      return { ...entry, pullReviews: before.pullReviews, item: { ...entry.item, reviewStatus: before.item.reviewStatus } };
+    }
+    if (before.pullReviews?.length) {
+      return { ...entry, pullReviews: before.pullReviews.map(stalePlanReview),
+        item: { ...entry.item, reviewStatus: "hold" } };
+    }
   }
   return entry;
 }

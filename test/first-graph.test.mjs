@@ -4732,6 +4732,14 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   assert.equal(await holdHighlight.getAttribute("aria-pressed"), "false");
   assert.equal(await input.inputValue(), "PR #12에 대한 작업 대화 초안");
   assert.equal(await prTab.getAttribute("aria-selected"), "true");
+  const phasePath = join(taskFolder, "worldmap-plan-limit.json");
+  await atomicSave(phasePath, JSON.stringify({ ...phase, summary: "첫 PR에서 정한 내용을 세부 계획에 반영합니다." }));
+  await waitingCard.getByText("검증 보류", { exact: true }).waitFor();
+  assert.deepEqual(await waitingCard.locator("dt").allTextContents(), ["문제", "논의할 점", "다음 조치"]);
+  assert.equal(await waitingCard.getByText(waiting.nextAction).isVisible(), true);
+  assert.equal(await prTab.getAttribute("aria-selected"), "true");
+  await atomicSave(phasePath, JSON.stringify(phase));
+  await waitingCard.getByText("내 확인 필요", { exact: true }).waitFor();
   const holdFiles = holdCard.getByRole("link", { name: "fixture #13" });
   assert.equal(await holdFiles.getAttribute("href"), "https://github.com/team/fixture/pull/13/files");
   assert.equal(await holdCard.getByRole("link", { name: "GitHub에서 리뷰" }).count(), 0);

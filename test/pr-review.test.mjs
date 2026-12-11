@@ -25,7 +25,14 @@ test("PR 검토 원문의 버전과 증거, 코드 위치 및 검사 로그 주�
   assert.throws(() => file({ ...passed, head: "잘못된 커밋" }), /최신 커밋/);
   assert.throws(() => file({ ...passed, status: "unknown" }), /판정 상태/);
   assert.throws(() => parseReviewFile({ schemaVersion: 2, planVersion, reviews: [waiting, waiting] }), /하나만/);
-  assert.equal(reviewView(file(waiting).reviews[0], { ...base, open: true, draft: false }, true).status, "review");
+  const remote = { ...base, open: true, draft: false };
+  const review = file(waiting).reviews[0];
+  assert.equal(reviewView(review, remote, true).status, "review");
+  const pendingPlan = reviewView(review, remote, false);
+  assert.equal(pendingPlan.status, "hold");
+  assert.equal(pendingPlan.reason, waiting.reason);
+  assert.equal(pendingPlan.discussion, waiting.nextAction);
+  assert.equal(reviewView(review, { ...remote, head: base.base }, false).discussion, undefined);
   assert.equal(reviewView(file(passed).reviews[0], { ...base, open: true, draft: true }, true), undefined);
   assert.equal(reviewView(file(passed).reviews[0], { ...base, open: true, draft: false, head: base.base }, true).status, "hold");
   assert.equal(reviewView(file(passed).reviews[0], { ...base, open: true, draft: false }, false).status, "hold");
