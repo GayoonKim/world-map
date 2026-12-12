@@ -28,7 +28,7 @@
     "prepack": "npm run build",
     "start": "node dist/server.js",
     "repo:add": "node scripts/add-repository.mjs",
-    "test": "npm run build && node --test test/check-staged.test.mjs test/flow-graph.test.mjs test/first-graph.test.mjs test/pr-review.test.mjs test/npm-pack.test.mjs"
+    "test": "npm run build && node --test test/check-staged.test.mjs test/flow-graph.test.mjs test/first-graph.test.mjs test/pr-review.test.mjs test/npm-pack.test.mjs test/pull-query-queue.test.mjs"
   },
   "dependencies": {
     "chokidar": "4.0.3",
