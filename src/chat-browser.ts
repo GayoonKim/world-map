@@ -551,10 +551,10 @@ export function showChat(
       const state = await response.json() as { status: string; summary?: CompletedTask; error?: string };
       if (remoteRequests.get(request) !== entry) return;
       entry.error = state.error;
-      if (state.status === "completed" && state.summary) {
+      if (state.status === "completed") {
         remoteRequests.delete(request);
         saveRemoteRequests();
-        graphEvents.dispatchEvent(new CustomEvent<CompletedTask>("task-completed", { detail: state.summary }));
+        if (state.summary) graphEvents.dispatchEvent(new CustomEvent<CompletedTask>("task-completed", { detail: state.summary }));
       }
       showRemoteFailure();
     } catch {}

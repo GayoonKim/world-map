@@ -1,11 +1,11 @@
 import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
-import { lstat, mkdir, open, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
+import { link, lstat, mkdir, open, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
 import { validCompletionRequest } from "./chat.js";
 import { RequestError } from "./local-http.js";
 import { commonPlanName, isPhaseFile, type CompletedTask } from "./plan.js";
-import { mergedPull, type MergedPull, type RemoteBranch } from "./remote-sync.js";
+import { mergedPull, type MergedPull, type PullReference, type RemoteBranch } from "./remote-sync.js";
 import { readSource } from "./sources.js";
 import { taskThreadFileName, type CompletionPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
 import type { CleanupTarget } from "./workspace-preparation.js";
@@ -14,17 +14,41 @@ const digest = (value: string) => createHash("sha256").update(value).digest("hex
 type Ticket = { key: string; id: string; planVersion: string; phaseVersions?: ReadonlyMap<string, string>;
   expires?: number };
 type Published = { tip: string; publication: string };
-type Removal = { targets: CleanupTarget[]; files: { name: string; digest: string; phaseId?: string }[];
+type FileReceipt = { name: string; digest: string };
+type Removal = { targets: CleanupTarget[]; files: (FileReceipt & { phaseId?: string })[];
   groups: { id: string; merges: string[] }[];
 };
 type Record = {
   key: string; id: string; phaseId?: string; request: string; version: string; summary: CompletedTask;
   state: "waiting" | "cleaning" | "files" | "completed"; removal?: Removal; folder: string; dev: number; ino: number;
+  phaseWorktrees?: string[];
+  pulls?: FileReceipt[];
 };
 type Job = { record: Record; work?: Promise<void>; error?: string; merged?: number };
 
 const missing = (error: unknown) => (error as NodeJS.ErrnoException).code === "ENOENT";
 const pollingMilliseconds = 10_000;
+const isPullReceiptName = (value: unknown): value is string =>
+  typeof value === "string" && /^worldmap-merged-pr-[a-f0-9]{64}\.json$/.test(value);
+const pullSaveError = "PR 병합 확인 기록을 저장하지 못했습니다. 작업 폴더와 World Map의 저장 경로를 확인해 주세요.";
+
+async function saveFile(path: string, content: string, replace = true, recheck?: () => Promise<void>) {
+  const temporary = join(dirname(path), randomUUID() + ".tmp");
+  try {
+    await writeFile(temporary, content, { flag: "wx", mode: 0o600 });
+    if (replace) {
+      await recheck?.();
+      await rename(temporary, path);
+    } else await link(temporary, path);
+  } finally { await rm(temporary, { force: true }); }
+}
+
+function describesPull(content: string, ref: PullReference, branch: string) {
+  try {
+    const pull = JSON.parse(content) as Partial<MergedPull> | null;
+    return pull?.repository === ref.repository && pull.number === ref.number && pull.base === branch;
+  } catch { return false; }
+}
 
 export function remoteCompletion(config: string, catalog: () => TaskCatalog | undefined, dependencies: {
   busy(plan: CompletionPlan): Promise<boolean>;
@@ -72,7 +96,10 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       if (!info.isFile() || info.size > 1_048_576) throw new Error("마무리 기록을 확인해 주세요.");
       const record = JSON.parse(await handle.readFile("utf8")) as Record;
       if (record.key !== key || record.id !== id || record.phaseId !== phaseId || !validCompletionRequest(record.request) ||
-          !["waiting", "cleaning", "files", "completed"].includes(record.state)) {
+          !["waiting", "cleaning", "files", "completed"].includes(record.state) ||
+          (record.pulls !== undefined && (!Array.isArray(record.pulls) ||
+            record.pulls.some(item => !isPullReceiptName(item?.name) || typeof item.digest !== "string" ||
+              !/^[a-f0-9]{64}$/.test(item.digest))))) {
         throw new Error("마무리 기록을 확인해 주세요.");
       }
       // 공통 계획이 남아 있으면 임시 종료 전 저장된 완료 기록에서 정리를 재개한다.
@@ -84,11 +111,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
 
   async function save(record: Record) {
     await folder(true);
-    const temporary = join(directory, randomUUID() + ".tmp");
-    try {
-      await writeFile(temporary, JSON.stringify(record) + "\n", { flag: "wx", mode: 0o600 });
-      await rename(temporary, path(record.key, record.id, record.phaseId));
-    } finally { await rm(temporary, { force: true }); }
+    await saveFile(path(record.key, record.id, record.phaseId), JSON.stringify(record) + "\n");
   }
 
   async function sameFolder(record: Record) {
@@ -121,7 +144,41 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     return content === undefined ? undefined : digest(content);
   }
 
-  async function filesToRemove(plan: CompletionPlan) {
+  async function confirmedPull(record: Record, receipts: ReadonlyMap<string, FileReceipt>, ref: PullReference, branch: string,
+    queries: Map<string, Promise<MergedPull | undefined>>): Promise<{ pull: MergedPull; receipt?: FileReceipt } | undefined> {
+    const key = JSON.stringify([ref.repository, ref.number, branch]);
+    const name = "worldmap-merged-pr-" + digest(key) + ".json";
+    const file = join(record.folder, name);
+    const stored = receipts.get(name);
+    const read = () => readSource(record.folder, file).catch(() => undefined);
+    const cached = stored ? await read() : undefined;
+    if (stored && cached !== undefined && digest(cached) === stored.digest) {
+      return { pull: JSON.parse(cached) as MergedPull };
+    }
+    let query = queries.get(key);
+    if (!query) {
+      query = mergedPull(record.folder, ref, branch);
+      queries.set(key, query);
+    }
+    const pull = await query;
+    if (!pull) return;
+    // 이미 정리 중인 작업은 저장된 파일 목록으로 이어가므로 새 병합 확인 파일을 만들지 않는다.
+    if (record.removal) return { pull };
+    await checkFolder(record);
+    const content = JSON.stringify(pull) + "\n";
+    const existing = await read();
+    if (existing !== content) {
+      if (existing !== undefined && (!stored || existing !== cached || !describesPull(existing, ref, branch))) {
+        throw new Error("PR 병합 확인 파일과 같은 이름의 작업 파일이 있습니다. 기존 파일을 다른 위치로 옮긴 뒤 다시 확인해 주세요.");
+      }
+      await saveFile(file, content, existing !== undefined, async () => {
+        if (await read() !== existing) throw new Error(pullSaveError);
+      }).catch(() => { throw new Error(pullSaveError); });
+    }
+    return { pull, receipt: { name, digest: digest(content) } };
+  }
+
+  async function filesToRemove(plan: CompletionPlan, pulls: readonly FileReceipt[]) {
     if (plan.phaseId !== undefined) return [];
     const files: Removal["files"] = [];
     const bindings = [
@@ -131,6 +188,9 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     for (const binding of bindings) {
       const value = await fileDigest(plan.folder, binding.name);
       if (value) files.push({ ...binding, digest: value });
+    }
+    for (const receipt of new Map(pulls.map(item => [item.name, item])).values()) {
+      if (await fileDigest(plan.folder, receipt.name).catch(() => undefined) === receipt.digest) files.push(receipt);
     }
     for (const name of new Set([...plan.phases.map(({ file }) => file), commonPlanName])) {
       const value = await fileDigest(plan.folder, name);
@@ -144,7 +204,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     await checkFolder(record);
     for (const item of record.removal!.files) {
       if (item.name !== commonPlanName && item.name !== taskThreadFileName(record.id, item.phaseId) &&
-          !isPhaseFile(item.name)) throw new Error("정리할 계획 파일을 확인해 주세요.");
+          !isPhaseFile(item.name) && !isPullReceiptName(item.name)) throw new Error("정리할 작업 기록을 확인해 주세요.");
       const now = await fileDigest(record.folder, item.name);
       if (now && now !== item.digest) throw new Error("정리 중 작업 기록이 바뀌었습니다. 현재 작업의 계획과 대화를 확인해 주세요.");
     }
@@ -163,19 +223,65 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     if (record.phaseId === undefined) await rmdir(record.folder).catch(() => {});
   }
 
+  async function finishPublishedFiles(job: Job) {
+    const record = job.record;
+    const snapshots = await Promise.all(record.removal!.groups.map(async ({ id, merges }) =>
+      ({ id, published: await dependencies.sync(id, merges) })));
+    if (record.phaseWorktrees) {
+      await checkFolder(record);
+      for (const path of record.phaseWorktrees) {
+        if (await lstat(join(record.folder, path)).catch(error => { if (!missing(error)) throw error; })) {
+          throw new Error("정리한 세부 계획의 전용 작업 공간이 다시 생겼습니다. 로컬 변경을 확인해 주세요.");
+        }
+      }
+      const current = await Promise.all(snapshots.map(({ id, published }) => dependencies.current(id, published)));
+      if (!current.every(Boolean)) throw new Error("지도 공개본이 바뀌었습니다. 다음 확인에서 다시 점검합니다.");
+    }
+    if (closed || busy(job)) return;
+    await finishFiles(record);
+    job.error = undefined;
+    dependencies.changed(record.key, record.id);
+  }
+
+  async function finishSeparateTask(job: Job, plan: CompletionPlan) {
+    const record = job.record;
+    const completed = await Promise.all(plan.phases.map(({ id }) => {
+      const phase = active.get(slot(record.key, record.id, id))?.record;
+      return phase ?? load(record.key, record.id, id);
+    }));
+    if (completed.some(phase => phase?.state !== "completed")) return;
+
+    const mergesByRepository = new Map<string, Set<string>>();
+    for (const phase of completed) {
+      if (!phase?.removal) throw new Error("세부 계획의 완료 기록을 확인해 주세요.");
+      await readPlan(phase).catch(() => {
+        throw new Error("완료한 세부 계획의 기록이 현재 계획과 다릅니다. 완료 당시의 세부 계획을 확인해 주세요.");
+      });
+      for (const { id, merges } of phase.removal.groups) {
+        const commits = mergesByRepository.get(id) ?? new Set<string>();
+        for (const merge of merges) commits.add(merge);
+        mergesByRepository.set(id, commits);
+      }
+    }
+    const pulls = completed.flatMap(phase => phase?.pulls ?? []);
+    const removal = { targets: [], files: await filesToRemove(plan, pulls),
+      groups: [...mergesByRepository].map(([id, merges]) => ({ id, merges: [...merges] })) };
+    await readPlan(record);
+    if (closed || busy(job) || await dependencies.busy(plan)) return;
+    await save({ ...record, state: "files", removal });
+    record.state = "files";
+    record.removal = removal;
+    await finishPublishedFiles(job);
+  }
+
   async function process(job: Job, queries: Map<string, Promise<MergedPull | undefined>>) {
     const record = job.record;
     if (closed || busy(job)) return;
-    if (record.state === "files") {
-      await Promise.all(record.removal!.groups.map(group => dependencies.sync(group.id, group.merges)));
-      if (closed) return;
-      await finishFiles(record);
-      job.error = undefined;
-      dependencies.changed(record.key, record.id);
-      return;
-    }
+    if (record.state === "files") return finishPublishedFiles(job);
     const plan = await readPlan(record);
     if (await dependencies.busy(plan)) return;
+    if (record.phaseWorktrees) return finishSeparateTask(job, plan);
+
     const targets = new Map(plan.targets.map(target => {
       const remote = dependencies.remote(target.repositoryId);
       if (!remote) throw new Error("수정한 저장소의 지도용 폴더와 자동 갱신 기준 브랜치를 지정해 주세요.");
@@ -185,19 +291,30 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         [...targets.keys()].some(repository => !plan.references.some(ref => ref.repository === repository))) {
       throw new Error("계획의 수정 저장소와 연결된 PR의 저장소를 대조해 주세요.");
     }
-    const prs = await Promise.all(plan.references.map(ref => {
-      const branch = targets.get(ref.repository)!.remote.branch;
-      const key = JSON.stringify([ref.repository, ref.number, branch]);
-      let query = queries.get(key);
-      if (!query) {
-        query = mergedPull(record.folder, ref, branch);
-        queries.set(key, query);
-      }
-      return query;
-    }));
+    const receipts = new Map(record.pulls?.map(item => [item.name, item]));
+    const results = await Promise.allSettled(plan.references.map(ref =>
+      confirmedPull(record, receipts, ref, targets.get(ref.repository)!.remote.branch, queries)));
+    let changed = false;
+    for (const result of results) {
+      const receipt = result.status === "fulfilled" ? result.value?.receipt : undefined;
+      if (!receipt || receipt.digest === receipts.get(receipt.name)?.digest) continue;
+      receipts.set(receipt.name, receipt);
+      changed = true;
+    }
+    if (changed) {
+      const pulls = [...receipts.values()];
+      await save({ ...record, pulls }).catch(() => { throw new Error(pullSaveError); });
+      record.pulls = pulls;
+    }
+    const prs = results.map(result => result.status === "fulfilled" ? result.value?.pull : undefined);
     const merged = prs.filter(Boolean).length;
-    if (merged !== job.merged || job.error) {
+    if (merged !== job.merged) {
       job.merged = merged;
+      dependencies.changed(record.key, record.id);
+    }
+    const failed = results.find(result => result.status === "rejected");
+    if (failed) throw failed.reason;
+    if (job.error) {
       job.error = undefined;
       dependencies.changed(record.key, record.id);
     }
@@ -211,7 +328,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     const published = new Map<string, Published>();
     const prepare = record.removal ? Promise.resolve(record.removal) : Promise.all([
       dependencies.cleanup(plan),
-      filesToRemove(plan),
+      filesToRemove(plan, record.pulls ?? []),
     ]).then(([targets, files]) => ({ targets, files, groups: groups.map(({ id, merges }) => ({ id, merges })) }));
     const syncing = Promise.all(groups.map(async group => {
       published.set(group.id, await dependencies.sync(group.id, group.merges));
@@ -249,7 +366,8 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   }
 
   function run(job: Job, queries = new Map<string, Promise<MergedPull | undefined>>()) {
-    if (closed || job.work || job.record.state === "completed") return;
+    if (closed || job.work || job.record.state === "completed" ||
+        arming.has(slot(job.record.key, job.record.id))) return;
     job.work = process(job, queries).catch(error => {
       const message = error instanceof RequestError || error instanceof Error && !("code" in error)
         ? error.message : "작업 마무리를 이어가지 못했습니다. 작업 폴더와 접근 권한을 확인해 주세요.";
@@ -257,7 +375,14 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         job.error = message;
         dependencies.changed(job.record.key, job.record.id);
       }
-    }).finally(() => { job.work = undefined; });
+    }).finally(() => {
+      job.work = undefined;
+      const { key, id, phaseId, state } = job.record;
+      if (phaseId !== undefined && state === "completed") {
+        const parent = active.get(slot(key, id));
+        if (parent?.record.phaseWorktrees) run(parent, queries);
+      }
+    });
   }
 
   const timer = setInterval(() => {
@@ -322,7 +447,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         const task = catalogNow?.list().tasks.find(item => item.id === id && item.key === key);
         const split = catalogNow?.chatTarget(key, id)?.delivery === "separate";
         if (!task || !catalogNow) throw new RequestError(409, "현재 진행 중인 작업을 다시 선택해 주세요.");
-        const scopes = split ? [...phasesFor(key, id)] : [undefined];
+        const scopes = split ? [...phasesFor(key, id), undefined] : [undefined];
         for (const phaseId of scopes) {
           const scoped = slot(key, id, phaseId);
           const previous = active.get(scoped);
@@ -340,10 +465,13 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
             if (split) continue;
             throw new RequestError(409, "현재 작업 계획과 PR을 다시 확인해 주세요.");
           }
+          const phaseWorktrees = split && phaseId === undefined ? plan.targets.map(({ path }) => path) : undefined;
           const { dev, ino } = await lstat(plan.folder);
           const title = phaseId === undefined ? task.title : task.phases.find(phase => phase.id === phaseId)!.title;
+          const pulls = priorRecord?.folder === plan.folder && priorRecord.dev === dev && priorRecord.ino === ino
+            ? priorRecord.pulls : undefined;
           const record: Record = { key, id, phaseId, request, version: plan.completionVersion,
-            summary: { key, title, summary: plan.summary }, state: "waiting", folder: plan.folder, dev, ino };
+            summary: { key, title, summary: plan.summary }, state: "waiting", folder: plan.folder, dev, ino, phaseWorktrees, pulls };
           await save(record);
           const job = { record };
           jobs.push(job);
@@ -392,17 +520,12 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         if (record?.request === request) jobs.push({ record, error: job?.error, merged: job?.merged });
       }
       if (!jobs.length) return;
-      const pending = jobs.find(job => job.record.state !== "completed");
+      const parent = jobs.find(job => job.record.phaseId === undefined);
+      const pending = jobs.find(job => job.record.phaseId !== undefined && job.record.state !== "completed") ??
+        jobs.find(job => job.record.state !== "completed");
       const first = pending ?? jobs[0];
-      const summary = jobs.length === 1 ? first.record.summary : {
-        key, title: catalog()?.list().tasks.find(task => task.key === key && task.id === id)?.title ?? first.record.summary.title,
-        summary: {
-          changes: jobs.flatMap(job => job.record.summary.summary?.changes ?? []),
-          locations: jobs.flatMap(job => job.record.summary.summary?.locations ?? []),
-        },
-      };
-      return { status: pending ? "pending" : "completed",
-        summary: pending ? undefined : summary, error: first.error, merged: first.merged };
+      return { status: pending ? "pending" : "completed", summary: pending ? undefined : parent?.record.summary,
+        error: parent?.error ?? first.error, merged: first.merged };
     },
     async close() {
       closed = true;

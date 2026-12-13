@@ -103,13 +103,20 @@ if (remoteTick && process.argv[1]?.endsWith("/server.js")) {
 }
 
 const receiptGate = process.env.WORLDMAP_TEST_RECEIPT_GATE;
-if (receiptGate && process.argv[1]?.endsWith("/server.js")) {
+const pullDigestGate = process.env.WORLDMAP_TEST_PULL_DIGEST_GATE;
+if ((receiptGate || pullDigestGate) && process.argv[1]?.endsWith("/server.js")) {
   const module = `export * from "node:fs/promises";
     import { access, readFile, rename as move } from "node:fs/promises";
     export async function rename(from, to) {
-      const state = JSON.parse(await readFile(from, "utf8")).state;
-      if (state === "completed" && await access(${JSON.stringify(receiptGate)}).then(() => true, () => false)) {
+      const record = JSON.parse(await readFile(from, "utf8"));
+      const blockedState = ${JSON.stringify(receiptGate)}
+        ? await readFile(${JSON.stringify(receiptGate)}, "utf8").catch(() => undefined) : undefined;
+      if (blockedState && record.state === blockedState) {
         throw new Error("검증용 완료 기록 저장 실패");
+      }
+      if (record.state === "waiting" && record.pulls?.length === 2 && ${JSON.stringify(pullDigestGate)} &&
+          await access(${JSON.stringify(pullDigestGate)}).then(() => true, () => false)) {
+        throw new Error("검증용 PR 확인 해시 저장 실패");
       }
       return move(from, to);
     }`;
