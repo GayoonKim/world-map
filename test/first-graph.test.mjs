@@ -4335,14 +4335,15 @@ for (const scenario of ["separate", "same", "replacement"]) {
       await access(firstBackend);
 
       await atomicSave(firstFile, JSON.stringify(phase));
-      await waitForCompletion(async state => state.status === "pending" && access(firstBackend).then(() => false, error => {
-        assert.equal(error.code, "ENOENT");
-        return true;
-      }), true);
+      const finished = await waitForCompletion(state => state.status === "completed" && !state.error && state.merged === 3, true);
+      assert.equal(finished.summary, undefined);
+      await assert.rejects(access(firstBackend), { code: "ENOENT" });
       assert.equal(await readsFor(backendRef), oldReadsAtReplacement, "교체한 PR은 늦은 응답 뒤에 다시 조회하지 않습니다.");
       assert.equal(await readsFor(appRef), 1);
       assert.equal(await readsFor(extraRef), 1);
       await assert.rejects(access(appWorktree), { code: "ENOENT" });
+      await access(commonFile);
+      assert.equal(await readFile(draft, "utf8"), "다른 단계 변경\n");
       await appFolder.waitFor();
       return;
     }
