@@ -32,6 +32,14 @@ const targetLine = 4;
 const chrome = process.env.WORLDMAP_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const serverPath = fileURLToPath(new URL("../dist/server.js", import.meta.url));
 const controls = new URL("./support/replication-controls.mjs", import.meta.url).href;
+const pullCli = fileURLToPath(new URL("./support/remote-pull-cli.mjs", import.meta.url));
+
+async function installPullCli(root, logging = "none") {
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  await writeFile(join(root, "bin", "gh"), "#!/bin/sh\nexec " + [process.execPath, pullCli, logging].map(quote).join(" ") +
+    ' "$@"\n', { mode: 0o700 });
+}
+
 const gitEnvironment = { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 
 function addRepository(url, path) {
@@ -3985,16 +3993,7 @@ test("단계별 PR은 Chrome에서 다른 작업 공간을 사용하고 병합�
   const { environment } = await setupCodexFixture(root, after);
   environment.WORLDMAP_TEST_REMOTE_TICK = join(root, "remote-tick");
   const pulls = join(root, "pulls.json");
-  const ghProgram = join(root, "read-pull.mjs");
-  await writeFile(ghProgram, [
-    'import { readFileSync } from "node:fs";',
-    'import { join } from "node:path";',
-    'const root = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;',
-    'const result = JSON.parse(readFileSync(join(root, "pulls.json"), "utf8"))[process.argv[4]];',
-    'if (!result || process.argv[2] !== "pr" || process.argv[3] !== "view") process.exit(2);',
-    'console.log(JSON.stringify(result));',
-  ].join("\n"));
-  await writeFile(join(root, "bin", "gh"), '#!/bin/sh\nexec "' + process.execPath + '" "' + ghProgram + '" "$@"\n', { mode: 0o700 });
+  await installPullCli(root);
 
   const tasks = join(root, "tasks");
   const folder = join(tasks, "photo");
@@ -4143,24 +4142,7 @@ for (const scenario of ["separate", "same", "replacement"]) {
     if (samePhase) environment.WORLDMAP_TEST_PULL_DIGEST_GATE = digestGate;
     const readsFor = async ({ number }) =>
       (await readFile(pullReads, "utf8")).split("\n").filter(line => line === String(number)).length;
-    const ghProgram = join(root, "read-pull.mjs");
-    await writeFile(ghProgram, [
-      'import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";',
-      'import { join } from "node:path";',
-      'import { setTimeout as wait } from "node:timers/promises";',
-      'const root = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;',
-      'const result = JSON.parse(readFileSync(join(root, "pulls.json"), "utf8"))[process.argv[4]];',
-      'if (!result || process.argv[2] !== "pr" || process.argv[3] !== "view" || !result.url.startsWith("https://" + process.argv[6] + "/pull/")) process.exit(2);',
-      'appendFileSync(join(root, "pull-reads.jsonl"), result.number + "\\n");',
-      'const responseGate = join(root, "pull-response-gate");',
-      'if (result.number === 2 && existsSync(responseGate)) {',
-      '  writeFileSync(join(root, "pull-requested"), "");',
-      '  const deadline = Date.now() + 6500;',
-      '  while (existsSync(responseGate) && Date.now() < deadline) await wait(20);',
-      '}',
-      'console.log(JSON.stringify(result));',
-    ].join("\n"));
-    await writeFile(join(root, "bin", "gh"), '#!/bin/sh\nexec "' + process.execPath + '" "' + ghProgram + '" "$@"\n', { mode: 0o700 });
+    await installPullCli(root, "number");
     const config = join(project, ".worldmap");
     const tasks = join(root, "tasks");
     const folder = join(tasks, "photo");
@@ -4275,12 +4257,12 @@ for (const scenario of ["separate", "same", "replacement"]) {
       state: merged ? "MERGED" : "OPEN", mergedAt: merged ? "2026-12-10T00:00:00Z" : null,
       baseRefName: "main", headRefOid: head, mergeCommit: merged ? { oid: head } : null, reviewDecision: "APPROVED",
     });
-    const recordMerges = backendMerged => atomicSave(pulls, JSON.stringify({
-      1: pull(appRef, appHead, true), 2: pull(backendRef, backendHead, backendMerged),
+    const recordMerges = (backendMerged, backendPresent = true) => atomicSave(pulls, JSON.stringify({
+      1: pull(appRef, appHead, true), ...(backendPresent ? { 2: pull(backendRef, backendHead, backendMerged) } : {}),
       ...(replacement ? { 4: pull(extraRef, backendHead, true) } : {}),
     }));
     git(appWorktree, "push", "--quiet", appRemote.bare, "HEAD:refs/heads/main");
-    await recordMerges(false);
+    await recordMerges(false, !samePhase || replacement);
     await writeFile(environment.WORLDMAP_TEST_REMOTE_TICK, "");
     await appFolder.getByRole("button", { name: task.phases[0].title, exact: true }).click();
     const request = await send("단계별 PR 마무리 검증");
@@ -4365,7 +4347,12 @@ for (const scenario of ["separate", "same", "replacement"]) {
       return;
     }
     if (samePhase) {
-      await waitForCompletion(state => state.status === "pending" && state.merged === 1);
+      await waitForCompletion(state => state.status === "pending" && state.merged === 1 &&
+        state.error?.includes("GitHub PR 상태를 확인하지 못했습니다"), true);
+      await access(pullFile(appRef));
+      await access(firstBackend);
+      await recordMerges(false);
+      await waitForCompletion(state => state.status === "pending" && state.merged === 1 && !state.error, true);
       const backendReads = await readsFor(backendRef);
       assert.ok(backendReads > 0);
       await waitForCompletion(async state => state.status === "pending" && state.merged === 1 &&
@@ -4513,18 +4500,7 @@ for (const restart of [false, true]) {
       environment.WORLDMAP_TEST_REMOTE_TICK = remoteTick;
       environment.WORLDMAP_TEST_REMOTE_CLOCK = clock;
     }
-    const ghProgram = join(root, "read-pull.mjs");
-    await writeFile(ghProgram, [
-      'import { appendFileSync, readFileSync } from "node:fs";',
-      'import { join } from "node:path";',
-      'const root = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;',
-      'const number = Number(process.argv[4]);',
-      'const result = JSON.parse(readFileSync(join(root, "pulls.json"), "utf8"))[number];',
-      'if (!result || process.argv[2] !== "pr" || process.argv[3] !== "view") process.exit(2);',
-      'appendFileSync(join(root, "pull-reads.jsonl"), JSON.stringify({ number, state: result.state }) + "\\n");',
-      'console.log(JSON.stringify(result));',
-    ].join("\n"));
-    await writeFile(join(root, "bin", "gh"), '#!/bin/sh\nexec "' + process.execPath + '" "' + ghProgram + '" "$@"\n', { mode: 0o700 });
+    await installPullCli(root, "json");
     const tasks = join(root, "tasks");
     const config = join(project, ".worldmap");
     await mkdir(config);
