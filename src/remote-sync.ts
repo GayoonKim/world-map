@@ -7,7 +7,12 @@ export type RemoteBranch = { repository: string; branch: string };
 export type PullReference = { repository: string; number: number };
 export type MergedPull = PullReference & { base: string; head: string; merge: string };
 export type PullLookup = { ref: PullReference; branch: string };
-export type PullReadControl = { blocked(): boolean; pause(until?: number): void };
+export type GraphqlQuota = { remaining: number; resetAt: number };
+export type PullReadControl = {
+  blocked(): boolean;
+  pause(until?: number): void;
+  observeGraphqlQuota?(quota: GraphqlQuota): void;
+};
 export class PullQueryError extends Error {
   constructor(readonly kind: "timeout" | "rate" | "unavailable") {
     super(kind === "timeout" ? "GitHub PR 조회 시간이 초과됐습니다." :
@@ -158,16 +163,25 @@ async function githubResponse(folder: string, endpoint: string[], control: PullR
   let body: GraphEnvelope | undefined;
   try { body = JSON.parse(output.slice(separator.index + separator[0].length)); } catch {}
   const errors = Array.isArray(body?.errors) ? body.errors : [];
-  const exhausted = headers.get("x-ratelimit-remaining") === "0";
+  const remaining = headers.get("x-ratelimit-remaining");
+  const reset = headers.get("x-ratelimit-reset");
+  if (endpoint[0] === "graphql" && remaining !== null && /^\d+$/.test(remaining) && reset !== null && /^\d+$/.test(reset)) {
+    const quota = { remaining: Number(remaining), resetAt: Number(reset) * 1_000 };
+    if (Number.isSafeInteger(quota.remaining) && Number.isSafeInteger(quota.resetAt)) control.observeGraphqlQuota?.(quota);
+  }
+  const exhausted = remaining === "0";
   const retry = headers.get("retry-after");
   const limited = status === 429 || retry !== null ||
     errors.some(error => error?.type === "RATE_LIMITED" || /rate limit/i.test(error?.message ?? "")) ||
     (status === 403 && (exhausted || /rate limit/i.test(body?.message ?? "")));
-  if (exhausted || limited) {
-    const now = Date.now();
-    const reset = exhausted ? Number(headers.get("x-ratelimit-reset")) * 1_000 : 0;
+  const now = Date.now();
+  const resetAt = exhausted ? Number(reset) * 1_000 : 0;
+  const expiredPrimary = resetAt > 0 && resetAt <= now;
+  const secondary = status === 429 || retry !== null ||
+    [body?.message, ...errors.map(error => error?.message)].some(message => /secondary rate limit/i.test(message ?? ""));
+  if (secondary || (!expiredPrimary && (exhausted || limited))) {
     const retryAt = retry && /^\d+$/.test(retry) ? now + Number(retry) * 1_000 : retry ? Date.parse(retry) : 0;
-    const until = Math.max(reset, retryAt || 0);
+    const until = Math.max(resetAt, retryAt || 0);
     control.pause(Number.isFinite(until) && until > now ? until : undefined);
   }
   if (limited && !(status === 200 && body?.data)) throw new PullQueryError("rate");

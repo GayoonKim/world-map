@@ -1,3 +1,4 @@
+import { pullQueryBudget } from "./pull-query-budget.js";
 import { PullQueryError, type MergedPull, type PullLookup, type PullReadControl } from "./remote-sync.js";
 
 type PullResult = MergedPull | undefined;
@@ -17,6 +18,7 @@ type Lookup = {
 };
 
 export function pullQueryQueue(limit: number, readBatch: ReadBatch, now = Date.now) {
+  const budget = pullQueryBudget(now);
   const collecting = new Map<string, Lookup>();
   const ready = new Map<string, Lookup>();
   const pending = new Map<string, { lookup: Lookup; result: Promise<PullResult> }>();
@@ -51,12 +53,23 @@ export function pullQueryQueue(limit: number, readBatch: ReadBatch, now = Date.n
     lookup.reject(new PullRetryError(error, { failures, timeouts, batch }));
   }
 
-  async function read(batch: [string, Lookup][]) {
+  async function read(batch: [string, Lookup][], reservation: NonNullable<ReturnType<typeof budget.reserve>>) {
     const revision = pauseRevision;
     const original = { size: batch.length };
     const smaller = { size: Math.min(25, Math.ceil(batch.length / 2)) };
     try {
-      const results = await readBatch(batch.map(([, lookup]) => lookup.target), control);
+      let results: Awaited<ReturnType<ReadBatch>>;
+      try {
+        results = await readBatch(batch.map(([, lookup]) => lookup.target), {
+          ...control,
+          observeGraphqlQuota(quota) {
+            reservation.observe(quota);
+            queueMicrotask(drain);
+          },
+        });
+      } finally {
+        reservation.finish();
+      }
       await Promise.all(batch.map(async ([key, lookup], index) => {
         try {
           const result = await results[index];
@@ -78,6 +91,8 @@ export function pullQueryQueue(limit: number, readBatch: ReadBatch, now = Date.n
 
   function drain() {
     while (!closed && !control.blocked() && running < limit && ready.size) {
+      const reservation = budget.reserve();
+      if (!reservation) return;
       const batch: [string, Lookup][] = [];
       const retryBatch = ready.values().next().value?.retry?.batch;
       const size = retryBatch?.size ?? 50;
@@ -88,7 +103,7 @@ export function pullQueryQueue(limit: number, readBatch: ReadBatch, now = Date.n
         ready.delete(entry[0]);
       }
       running++;
-      void read(batch).finally(() => {
+      void read(batch, reservation).finally(() => {
         running--;
         drain();
       });
@@ -111,6 +126,7 @@ export function pullQueryQueue(limit: number, readBatch: ReadBatch, now = Date.n
       return result;
     },
     poll() {
+      budget.poll();
       for (const [key, lookup] of collecting) ready.set(key, lookup);
       collecting.clear();
       drain();

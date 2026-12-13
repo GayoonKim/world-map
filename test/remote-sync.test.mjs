@@ -39,7 +39,7 @@ async function fixture(t, setup) {
     'const payload = graph ? setup.graph : setup.branch;',
     'if (args.includes("--include")) {',
     '  process.stdout.write("HTTP/2 " + (graph ? (setup.status ?? 200) : 200) + "\\r\\n" +',
-    '    Object.entries(graph ? (setup.headers ?? {}) : {}).map(([k,v]) => k + ": " + v + "\\r\\n").join("") + "\\r\\n");',
+    '    Object.entries(graph ? (setup.headers ?? {}) : (setup.branchHeaders ?? {})).map(([k,v]) => k + ": " + v + "\\r\\n").join("") + "\\r\\n");',
     '}',
     'console.log(JSON.stringify(payload));',
     'if (graph && setup.exit) process.exitCode = setup.exit;',
@@ -49,7 +49,9 @@ async function fixture(t, setup) {
 }
 function captureLimit() {
   const pauses = [];
-  return { pauses, control: { blocked: () => pauses.length > 0, pause: timestamp => pauses.push(timestamp) } };
+  const quotas = [];
+  return { pauses, quotas, control: { blocked: () => pauses.length > 0, pause: timestamp => pauses.push(timestamp),
+    observeGraphqlQuota: quota => quotas.push(quota) } };
 }
 const results = async (root, refs, control) => Promise.allSettled(await mergedPullBatch(root, refs, control));
 
@@ -119,4 +121,31 @@ test("서버 시간 초과와 GitHub 호출 제한을 구분한다", async t => 
     assert.equal(pauses.length, 1);
     assert.ok(pauses[0] >= at + 30_000 && pauses[0] <= Date.now() + 30_000);
   });
+});
+
+test("GraphQL 응답의 한도 정보만 대기열 예산으로 전달한다", async t => {
+  const reset = Math.floor(Date.now() / 1000) + 65;
+  const { root } = await fixture(t, {
+    headers: { "x-ratelimit-remaining": "21", "x-ratelimit-reset": String(reset) },
+    branchHeaders: { "x-ratelimit-remaining": "5", "x-ratelimit-reset": String(reset - 1) },
+    branch: { name: "main", protected: false },
+    graph: { data: { r0: { p0: { ...response(first), reviewDecision: null } } } },
+  });
+  const { control, quotas } = captureLimit();
+  const [valid] = await results(root, [first], control);
+  assert.deepEqual(valid.value, confirmed(first));
+  assert.deepEqual(quotas, [{ remaining: 21, resetAt: reset * 1000 }]);
+});
+
+test("이전 구간의 늦은 한도 소진 응답이 다음 구간의 조회를 막지 않는다", async t => {
+  const reset = Math.floor(Date.now() / 1000) - 1;
+  const { root } = await fixture(t, {
+    headers: { "x-ratelimit-remaining": "0", "x-ratelimit-reset": String(reset) },
+    graph: { data: { r0: { p0: { ...response(first), state: "OPEN", mergedAt: null } } } },
+  });
+  const { control, pauses } = captureLimit();
+  const [valid] = await results(root, [first], control);
+  assert.equal(valid.status, "fulfilled");
+  assert.equal(valid.value, undefined);
+  assert.deepEqual(pauses, []);
 });
