@@ -39,7 +39,9 @@ if (command === "pr" && args[0] === "view") {
       if (!group[alias]) errors.push({ path: [name, alias], message: "PR 조회 실패" });
     });
   }));
-  process.stdout.write("HTTP/2 200 OK\r\nContent-Type: application/json\r\n\r\n");
+  const resetAt = (Math.floor(Date.now() / 3_600_000) + 1) * 3600;
+  process.stdout.write("HTTP/2 200 OK\r\nContent-Type: application/json\r\n" +
+    "X-RateLimit-Remaining: 4999\r\nX-RateLimit-Reset: " + resetAt + "\r\n\r\n");
   console.log(JSON.stringify(errors.length ? { data, errors } : { data }));
   if (errors.length) process.exitCode = 1;
 } else {

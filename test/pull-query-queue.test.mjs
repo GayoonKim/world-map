@@ -1,8 +1,23 @@
+import { pullQueryBudget } from "../dist/pull-query-budget.js";
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { fileURLToPath } from "node:url";
+import { setTimeout as wait } from "node:timers/promises";
+import { remoteCompletion } from "../dist/remote-completion.js";
 import { setImmediate as turn } from "node:timers/promises";
 import { test } from "node:test";
-import { pullQueryQueue, PullRetryError } from "../dist/pull-query-queue.js";
+import { pullQueryQueue as scheduledQueue, PullRetryError } from "../dist/pull-query-queue.js";
 import { PullQueryError } from "../dist/remote-sync.js";
+
+function pullQueryQueue(limit, readBatch, now = Date.now) {
+  return scheduledQueue(limit, (targets, control) => {
+    control.observeGraphqlQuota({ remaining: 4999, resetAt: (Math.floor(now() / 3_600_000) + 1) * 3_600_000 });
+    return readBatch(targets, control);
+  }, now);
+}
 
 const target = number => ({ ref: { repository: "worldmap/photos", number }, branch: "main" });
 const indexes = (start, count) => Array.from({ length: count }, (_, i) => start + i);
@@ -184,3 +199,244 @@ test("같은 PR의 조회를 먼저 등록한 새 작업이 재시도 횟수를 
   assert.deepEqual(batches, [[1], [2]]);
   queue.close();
 });
+
+test("첫 실제 묶음의 응답을 기다렸다가 같은 주기에 최대 12묶음을 보낸다", async () => {
+  let now = 0;
+  const starts = [];
+  const queue = scheduledQueue(8, async (targets, control) => {
+    const gate = Promise.withResolvers();
+    const batch = { first: targets[0].ref.number, gate, control };
+    starts.push(batch);
+    await gate.promise;
+    return targets.map(() => Promise.resolve(undefined));
+  }, () => now);
+  const requests = indexes(1, 1000).map(number => register(queue, number));
+  queue.poll();
+  assert.deepEqual(starts.map(batch => batch.first), [1]);
+  starts[0].control.observeGraphqlQuota({ remaining: 4999, resetAt: 3_600_000 });
+  await turn();
+  assert.equal(starts.length, 8);
+  for (const batch of starts.slice()) batch.gate.resolve();
+  await turn();
+  assert.deepEqual(starts.map(batch => batch.first), indexes(0, 12).map(i => 1 + i * 50));
+  for (const batch of starts) batch.gate.resolve();
+  await turn();
+  assert.equal(starts.length, 12);
+  const next = indexes(1, 50).map(number => register(queue, number));
+  now += 10_000;
+  queue.poll();
+  assert.deepEqual(starts.slice(12).map(batch => batch.first), indexes(12, 8).map(i => 1 + i * 50));
+  for (const batch of starts) batch.gate.resolve();
+  await turn();
+  assert.equal(starts.at(-1).first, 1);
+  starts.at(-1).gate.resolve();
+  await Promise.all([...requests, ...next]);
+  await queue.close();
+});
+
+test("한 주기에 1점 미만이면 다음 주기로 이월해 가장 오래 기다린 PR을 먼저 확인한다", async () => {
+  let now = 0;
+  const starts = [];
+  const queue = scheduledQueue(8, async (targets, control) => {
+    starts.push([now, targets[0].ref.number]);
+    control.observeGraphqlQuota({ remaining: 16 - starts.length, resetAt: 310_000 });
+    return targets.map(() => Promise.resolve(undefined));
+  }, () => now);
+  const requests = indexes(1, 150).map(number => register(queue, number));
+  queue.poll();
+  await turn();
+  now = 10_000;
+  queue.poll();
+  await turn();
+  assert.deepEqual(starts, [[0, 1]]);
+  now = 20_000;
+  queue.poll();
+  await turn();
+  assert.deepEqual(starts, [[0, 1], [20_000, 51]]);
+  await queue.close();
+  await Promise.all(requests);
+});
+
+test("동시 요청을 예약하고 늦게 온 큰 잔액으로 대기열을 다시 열지 않는다", async () => {
+  let now = 0;
+  const batches = [];
+  const queue = scheduledQueue(8, async (targets, control) => {
+    const gate = Promise.withResolvers();
+    batches.push({ first: targets[0].ref.number, gate, control });
+    await gate.promise;
+    return targets.map(() => Promise.resolve(undefined));
+  }, () => now);
+  const requests = indexes(1, 300).map(number => register(queue, number));
+  queue.poll();
+  batches[0].control.observeGraphqlQuota({ remaining: 2, resetAt: 10_000 });
+  batches[0].gate.resolve();
+  await turn();
+  assert.deepEqual(batches.map(batch => batch.first), [1, 51, 101]);
+  batches[2].control.observeGraphqlQuota({ remaining: 0, resetAt: 10_000 });
+  batches[1].control.observeGraphqlQuota({ remaining: 1, resetAt: 10_000 });
+  for (const batch of batches) batch.gate.resolve();
+  await turn();
+  now = 9_999;
+  queue.poll();
+  assert.equal(batches.length, 3);
+  now = 10_000;
+  queue.poll();
+  assert.deepEqual(batches.map(batch => batch.first), [1, 51, 101, 151]);
+  for (const batch of batches) batch.gate.resolve();
+  await queue.close();
+  await Promise.all(requests);
+});
+
+test("시간 초과로 한도를 모르면 같은 주기의 추가 요청을 보류하고 다음 주기에 가장 오래된 PR부터 보낸다", async () => {
+  let now = 0;
+  const starts = [];
+  const queue = scheduledQueue(8, async (targets, control) => {
+    starts.push([now, targets[0].ref.number]);
+    if (starts.length === 1) throw new PullQueryError("timeout");
+    control.observeGraphqlQuota({ remaining: 2, resetAt: 20_000 });
+    return targets.map(() => Promise.resolve(undefined));
+  }, () => now);
+  const requests = indexes(1, 150).map(number => register(queue, number));
+  const results = Promise.allSettled(requests);
+  queue.poll();
+  await turn();
+  assert.deepEqual(starts, [[0, 1]]);
+  now = 10_000;
+  queue.poll();
+  await turn();
+  assert.deepEqual(starts, [[0, 1], [10_000, 51], [10_000, 101]]);
+  assert.equal((await results).filter(result => result.status === "rejected").length, 50);
+  await queue.close();
+});
+
+test("다른 초기화 시각의 응답도 각 구간이 유효한 동안 작은 잔액을 적용한다", async () => {
+  let now = 0;
+  const batches = [];
+  const queue = scheduledQueue(8, async (targets, control) => {
+    const gate = Promise.withResolvers();
+    batches.push({ first: targets[0].ref.number, gate, control });
+    await gate.promise;
+    return targets.map(() => Promise.resolve(undefined));
+  }, () => now);
+  const requests = indexes(1, 300).map(number => register(queue, number));
+  queue.poll();
+  batches[0].control.observeGraphqlQuota({ remaining: 5, resetAt: 20_000 });
+  batches[0].gate.resolve();
+  await turn();
+  assert.deepEqual(batches.map(batch => batch.first), [1, 51, 101]);
+  batches[2].control.observeGraphqlQuota({ remaining: 9, resetAt: 30_000 });
+  batches[1].control.observeGraphqlQuota({ remaining: 0, resetAt: 20_000 });
+  for (const batch of batches) batch.gate.resolve();
+  await turn();
+  now = 10_000;
+  queue.poll();
+  assert.equal(batches.length, 3);
+  now = 20_000;
+  queue.poll();
+  assert.equal(batches.at(-1).first, 151);
+  for (const batch of batches) batch.gate.resolve();
+  await queue.close();
+  await Promise.all(requests);
+});
+
+test("15점을 30주기에 배분하면 이월을 포함해 정확히 두 주기마다 보낸다", () => {
+  let now = -10_000;
+  const resetAt = 300_000;
+  const budget = pullQueryBudget(() => now);
+  let remaining = 15;
+  budget.poll();
+  budget.reserve().observe({ remaining, resetAt });
+  const starts = [];
+  for (let tick = 0; tick < 30; tick++) {
+    now = tick * 10_000;
+    budget.poll();
+    const reservation = budget.reserve();
+    if (reservation) {
+      starts.push(tick + 1);
+      reservation.observe({ remaining: --remaining, resetAt });
+    }
+    assert.equal(budget.reserve(), undefined);
+  }
+  assert.deepEqual(starts, indexes(1, 15).map(tick => tick * 2));
+  assert.equal(remaining, 0);
+});
+
+test("한 단계의 나머지 PR을 기다리면서도 먼저 응답한 미병합 PR은 다음 주기에 등록한다",
+  { timeout: 20_000 }, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-budget-job-")));
+    const log = join(root, "pull-reads.jsonl");
+    const oldPath = process.env.PATH;
+    const oldFixtureRoot = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;
+    const [config, tasks, bin] = ["config", "tasks", "bin"].map(name => join(root, name));
+    const folder = join(tasks, "photos");
+    await Promise.all([mkdir(config), mkdir(folder, { recursive: true }), mkdir(bin)]);
+    t.after(async () => {
+      process.env.PATH = oldPath;
+      if (oldFixtureRoot === undefined) delete process.env.WORLDMAP_CHAT_FIXTURE_ROOT;
+      else process.env.WORLDMAP_CHAT_FIXTURE_ROOT = oldFixtureRoot;
+      await rm(root, { recursive: true, force: true });
+    });
+    const cli = fileURLToPath(new URL("./support/remote-pull-cli.mjs", import.meta.url));
+    const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+    await writeFile(join(bin, "gh"), "#!/bin/sh\nexec " + [process.execPath, cli, "number"].map(quote).join(" ") + ' "$@"\n', { mode: 0o700 });
+    process.env.PATH = bin + ":" + oldPath;
+    process.env.WORLDMAP_CHAT_FIXTURE_ROOT = root;
+    const entries = Object.fromEntries(indexes(1, 620).map(number => [number, { number, state: "OPEN",
+      baseRefName: "main", url: "https://github.com/worldmap/photos/pull/" + number }]));
+    await writeFile(join(root, "pulls.json"), JSON.stringify(entries));
+    const version = "a".repeat(64);
+    const plan = { key: "photos", id: "photos", folder, title: "사진 검증", phases: [],
+      planVersion: version, completionVersion: version, relinkVersion: version, summary: { changes: [], locations: [] },
+      targets: [{ id: "photos", repositoryId: "photos", path: "photos" }],
+      references: indexes(1, 620).map(number => target(number).ref) };
+    const catalog = { root: tasks, list: () => ({ tasks: [plan] }), chatTarget: () => plan, completion: async () => plan };
+    let tick;
+    const setInterval = globalThis.setInterval;
+    globalThis.setInterval = callback => {
+      tick = callback;
+      return { unref() {} };
+    };
+    let completion;
+    const registered = Promise.withResolvers();
+    try {
+      completion = remoteCompletion(config, () => catalog, {
+        busy: async () => { registered.resolve(); return false; }, remote: () => ({ repository: "worldmap/photos", branch: "main" }), changed: () => {},
+        sync: async () => assert.fail("아직 병합된 PR이 없습니다."),
+        current: async () => false, cleanup: async () => [], remove: async () => assert.fail("작업을 유지해야 합니다."),
+      });
+    } finally {
+      globalThis.setInterval = setInterval;
+    }
+    try {
+      const request = randomUUID();
+      completion.prepare(plan.key, plan.id, request);
+      completion.start(plan.key, plan.id, request);
+      await completion.arm(plan.key, plan.id, request, true);
+      await registered.promise;
+      await turn();
+      const batches = async atLeast => {
+        const until = Date.now() + 7500;
+        while (Date.now() < until) {
+          const lines = await readFile(log, "utf8").catch(error => {
+            if (error.code === "ENOENT") return "";
+            throw error;
+          });
+          const found = lines.trim().split("\n").filter(Boolean).map(JSON.parse);
+          if (found.length >= atLeast) return found;
+          await wait(20);
+        }
+        const calls = await readFile(log, "utf8").catch(() => "");
+        assert.fail("예상한 조회 건수에 도달하지 못했습니다. " + calls.trim().split("\n").filter(Boolean).length +
+          " " + JSON.stringify(await completion.view(plan.key, plan.id, request)));
+      };
+      tick();
+      assert.equal((await batches(600)).length, 600);
+      await wait(80);
+      tick();
+      const secondTick = (await batches(1200)).slice(600);
+      assert.ok(secondTick.includes(1), "첫 묶음의 미병합 PR을 다음 주기에 다시 조회합니다.");
+      assert.ok(secondTick.includes(620), "첫 주기에 차례가 오지 않은 PR을 확인합니다.");
+    } finally {
+      await completion.close();
+    }
+  });
