@@ -32,6 +32,14 @@ const targetLine = 4;
 const chrome = process.env.WORLDMAP_CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const serverPath = fileURLToPath(new URL("../dist/server.js", import.meta.url));
 const controls = new URL("./support/replication-controls.mjs", import.meta.url).href;
+const pullCli = fileURLToPath(new URL("./support/remote-pull-cli.mjs", import.meta.url));
+
+async function installPullCli(root, logging = "none") {
+  const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
+  await writeFile(join(root, "bin", "gh"), "#!/bin/sh\nexec " + [process.execPath, pullCli, logging].map(quote).join(" ") +
+    ' "$@"\n', { mode: 0o700 });
+}
+
 const gitEnvironment = { PATH: process.env.PATH, GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 
 function addRepository(url, path) {
@@ -3985,16 +3993,7 @@ test("단계별 PR은 Chrome에서 다른 작업 공간을 사용하고 병합�
   const { environment } = await setupCodexFixture(root, after);
   environment.WORLDMAP_TEST_REMOTE_TICK = join(root, "remote-tick");
   const pulls = join(root, "pulls.json");
-  const ghProgram = join(root, "read-pull.mjs");
-  await writeFile(ghProgram, [
-    'import { readFileSync } from "node:fs";',
-    'import { join } from "node:path";',
-    'const root = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;',
-    'const result = JSON.parse(readFileSync(join(root, "pulls.json"), "utf8"))[process.argv[4]];',
-    'if (!result || process.argv[2] !== "pr" || process.argv[3] !== "view") process.exit(2);',
-    'console.log(JSON.stringify(result));',
-  ].join("\n"));
-  await writeFile(join(root, "bin", "gh"), '#!/bin/sh\nexec "' + process.execPath + '" "' + ghProgram + '" "$@"\n', { mode: 0o700 });
+  await installPullCli(root);
 
   const tasks = join(root, "tasks");
   const folder = join(tasks, "photo");
@@ -4095,8 +4094,10 @@ test("단계별 PR은 Chrome에서 다른 작업 공간을 사용하고 병합�
   t.diagnostic("두 단계의 작업 폴더와 브랜치가 분리됐고, 첫 PR 병합 후 둘째 작업 폴더와 미커밋 변경이 보존됐습니다.");
 });
 
-for (const samePhase of [false, true]) {
-  const title = samePhase
+for (const scenario of ["separate", "same", "replacement"]) {
+  const samePhase = scenario !== "separate";
+  const replacement = scenario === "replacement";
+  const title = replacement ? "Chrome에서 대기 중 교체한 PR이 병합된 뒤에만 단계 정리를 시작한다" : samePhase
     ? "Chrome에서 한 단계의 PR 두 개가 모두 병합된 뒤에만 작업 공간을 정리한다"
     : "Chrome에서 사진 재전송의 앱과 서버 PR이 모두 반영된 뒤 상위 작업을 정리한다";
   test(title, { timeout: 90_000 }, async t => {
@@ -4132,6 +4133,7 @@ for (const samePhase of [false, true]) {
 
     const { environment } = await setupCodexFixture(root, after);
     environment.WORLDMAP_TEST_REMOTE_TICK = join(root, "remote-tick");
+    environment.WORLDMAP_TEST_COMPLETION_TICK = "1";
     const pulls = join(root, "pulls.json");
     const pullReads = join(root, "pull-reads.jsonl");
     const digestGate = join(root, "pull-digest-gate");
@@ -4140,24 +4142,7 @@ for (const samePhase of [false, true]) {
     if (samePhase) environment.WORLDMAP_TEST_PULL_DIGEST_GATE = digestGate;
     const readsFor = async ({ number }) =>
       (await readFile(pullReads, "utf8")).split("\n").filter(line => line === String(number)).length;
-    const ghProgram = join(root, "read-pull.mjs");
-    await writeFile(ghProgram, [
-      'import { appendFileSync, existsSync, readFileSync, writeFileSync } from "node:fs";',
-      'import { join } from "node:path";',
-      'import { setTimeout as wait } from "node:timers/promises";',
-      'const root = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;',
-      'const result = JSON.parse(readFileSync(join(root, "pulls.json"), "utf8"))[process.argv[4]];',
-      'if (!result || process.argv[2] !== "pr" || process.argv[3] !== "view" || !result.url.startsWith("https://" + process.argv[6] + "/pull/")) process.exit(2);',
-      'appendFileSync(join(root, "pull-reads.jsonl"), result.number + "\\n");',
-      'const responseGate = join(root, "pull-response-gate");',
-      'if (result.number === 2 && existsSync(responseGate)) {',
-      '  writeFileSync(join(root, "pull-requested"), "");',
-      '  const deadline = Date.now() + 6500;',
-      '  while (existsSync(responseGate) && Date.now() < deadline) await wait(20);',
-      '}',
-      'console.log(JSON.stringify(result));',
-    ].join("\n"));
-    await writeFile(join(root, "bin", "gh"), '#!/bin/sh\nexec "' + process.execPath + '" "' + ghProgram + '" "$@"\n', { mode: 0o700 });
+    await installPullCli(root, "number");
     const config = join(project, ".worldmap");
     const tasks = join(root, "tasks");
     const folder = join(tasks, "photo");
@@ -4179,10 +4164,16 @@ for (const samePhase of [false, true]) {
     task.phases.push(result);
     const appRef = { repository: appRemote.config.remote.repository, number: 1 };
     const backendRef = { repository: backendRemote.config.remote.repository, number: 2 };
+    const replacementRef = { ...backendRef, number: 3 };
+    const extraRef = { ...backendRef, number: 4 };
     const pullFile = ({ repository, number }) => join(folder, "worldmap-merged-pr-" +
       createHash("sha256").update(JSON.stringify([repository, number, "main"])).digest("hex") + ".json");
     phase.workspaces = samePhase ? ["app", "backend"] : ["app"];
     phase.changes[0].pullRequests = samePhase ? [appRef, backendRef] : [appRef];
+    if (replacement) {
+      phase.changes[0].pullRequests.push(extraRef);
+      phase.changes.push({ id: "server-result", reason: "서버 결과를 확인합니다.", pullRequests: [extraRef] });
+    }
     const resultPlan = { id: result.id, summary: "전송 결과를 표시합니다.", workspaces: ["backend"],
       changes: [{ id: "notice", reason: "결과를 확인합니다.", ...(samePhase ? {} : { pullRequests: [backendRef] }) }] };
     const firstFile = join(folder, task.phases[0].file);
@@ -4266,11 +4257,12 @@ for (const samePhase of [false, true]) {
       state: merged ? "MERGED" : "OPEN", mergedAt: merged ? "2026-12-10T00:00:00Z" : null,
       baseRefName: "main", headRefOid: head, mergeCommit: merged ? { oid: head } : null, reviewDecision: "APPROVED",
     });
-    const recordMerges = backendMerged => atomicSave(pulls, JSON.stringify({
-      1: pull(appRef, appHead, true), 2: pull(backendRef, backendHead, backendMerged),
+    const recordMerges = (backendMerged, backendPresent = true) => atomicSave(pulls, JSON.stringify({
+      1: pull(appRef, appHead, true), ...(backendPresent ? { 2: pull(backendRef, backendHead, backendMerged) } : {}),
+      ...(replacement ? { 4: pull(extraRef, backendHead, true) } : {}),
     }));
     git(appWorktree, "push", "--quiet", appRemote.bare, "HEAD:refs/heads/main");
-    await recordMerges(false);
+    await recordMerges(false, !samePhase || replacement);
     await writeFile(environment.WORLDMAP_TEST_REMOTE_TICK, "");
     await appFolder.getByRole("button", { name: task.phases[0].title, exact: true }).click();
     const request = await send("단계별 PR 마무리 검증");
@@ -4299,8 +4291,69 @@ for (const samePhase of [false, true]) {
       const url = new URL(response.url());
       completion = url.pathname + url.search;
     };
+    if (replacement) {
+      await waitForCompletion(state => state.status === "pending" && state.merged === 2);
+      git(firstBackend, "push", "--quiet", backendRemote.bare, "HEAD:refs/heads/main");
+      const previousLinks = phase.changes[0].pullRequests;
+      phase.changes[0].pullRequests = [appRef, backendRef];
+      await atomicSave(firstFile, JSON.stringify(phase));
+      await waitForCompletion(state => state.error?.includes("마무리 요청 이후 계획이 바뀌었습니다"), true);
+      phase.changes[0].pullRequests = previousLinks;
+      await atomicSave(firstFile, JSON.stringify(phase));
+      await waitForCompletion(state => state.status === "pending" && !state.error && state.merged === 2, true);
+
+      phase.changes[0].pullRequests = [appRef, extraRef];
+      await atomicSave(firstFile, JSON.stringify(phase));
+      await waitForCompletion(state => state.error?.includes("마무리 요청 이후 계획이 바뀌었습니다"), true);
+      await access(firstBackend);
+
+      await writeFile(responseGate, "");
+      phase.changes[0].pullRequests = previousLinks;
+      await atomicSave(firstFile, JSON.stringify(phase));
+      const savedPulls = {
+        1: pull(appRef, appHead, true), 2: pull(backendRef, backendHead, true),
+        3: pull(replacementRef, backendHead, false), 4: pull(extraRef, backendHead, true),
+      };
+      await atomicSave(pulls, JSON.stringify(savedPulls));
+      await waitForCompletion(() => access(pullRequested).then(() => true, () => false), true);
+      const oldReadsAtReplacement = await readsFor(backendRef);
+      phase.changes[0].pullRequests = [appRef, replacementRef, extraRef];
+      await atomicSave(firstFile, JSON.stringify(phase));
+      await rm(responseGate);
+      await waitForCompletion(async state => state.status === "pending" && !state.error && state.merged === 2 &&
+        await readsFor(replacementRef) > 0, true);
+      await access(appWorktree);
+      await access(firstBackend);
+      await appFolder.waitFor();
+      assert.equal(await readsFor(appRef), 1, "교체하지 않은 앱 PR의 병합 확인을 재사용합니다.");
+
+      await atomicSave(firstFile, JSON.stringify({ ...phase, summary: "승인 이후 바뀐 구현 계획입니다." }));
+      savedPulls[3] = pull(replacementRef, backendHead, true);
+      await atomicSave(pulls, JSON.stringify(savedPulls));
+      await waitForCompletion(state => state.error?.includes("마무리 요청 이후 계획이 바뀌었습니다"), true);
+      await access(appWorktree);
+      await access(firstBackend);
+
+      await atomicSave(firstFile, JSON.stringify(phase));
+      const finished = await waitForCompletion(state => state.status === "completed" && !state.error && state.merged === 3, true);
+      assert.equal(finished.summary, undefined);
+      await assert.rejects(access(firstBackend), { code: "ENOENT" });
+      assert.equal(await readsFor(backendRef), oldReadsAtReplacement, "교체한 PR은 늦은 응답 뒤에 다시 조회하지 않습니다.");
+      assert.equal(await readsFor(appRef), 1);
+      assert.equal(await readsFor(extraRef), 1);
+      await assert.rejects(access(appWorktree), { code: "ENOENT" });
+      await access(commonFile);
+      assert.equal(await readFile(draft, "utf8"), "다른 단계 변경\n");
+      await appFolder.waitFor();
+      return;
+    }
     if (samePhase) {
-      await waitForCompletion(state => state.status === "pending" && state.merged === 1);
+      await waitForCompletion(state => state.status === "pending" && state.merged === 1 &&
+        state.error?.includes("GitHub PR 상태를 확인하지 못했습니다"), true);
+      await access(pullFile(appRef));
+      await access(firstBackend);
+      await recordMerges(false);
+      await waitForCompletion(state => state.status === "pending" && state.merged === 1 && !state.error, true);
       const backendReads = await readsFor(backendRef);
       assert.ok(backendReads > 0);
       await waitForCompletion(async state => state.status === "pending" && state.merged === 1 &&
@@ -4448,18 +4501,7 @@ for (const restart of [false, true]) {
       environment.WORLDMAP_TEST_REMOTE_TICK = remoteTick;
       environment.WORLDMAP_TEST_REMOTE_CLOCK = clock;
     }
-    const ghProgram = join(root, "read-pull.mjs");
-    await writeFile(ghProgram, [
-      'import { appendFileSync, readFileSync } from "node:fs";',
-      'import { join } from "node:path";',
-      'const root = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;',
-      'const number = Number(process.argv[4]);',
-      'const result = JSON.parse(readFileSync(join(root, "pulls.json"), "utf8"))[number];',
-      'if (!result || process.argv[2] !== "pr" || process.argv[3] !== "view") process.exit(2);',
-      'appendFileSync(join(root, "pull-reads.jsonl"), JSON.stringify({ number, state: result.state }) + "\\n");',
-      'console.log(JSON.stringify(result));',
-    ].join("\n"));
-    await writeFile(join(root, "bin", "gh"), '#!/bin/sh\nexec "' + process.execPath + '" "' + ghProgram + '" "$@"\n', { mode: 0o700 });
+    await installPullCli(root, "json");
     const tasks = join(root, "tasks");
     const config = join(project, ".worldmap");
     await mkdir(config);

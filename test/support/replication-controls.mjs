@@ -92,10 +92,12 @@ if ((recoveryBarriers || updateBarriers || initialBarriers) && process.argv[1]?.
 }
 
 const remoteTick = process.env.WORLDMAP_TEST_REMOTE_TICK;
-if (remoteTick && process.argv[1]?.endsWith("/server.js")) {
+const completionTick = process.env.WORLDMAP_TEST_COMPLETION_TICK;
+if ((remoteTick || completionTick) && process.argv[1]?.endsWith("/server.js")) {
   const interval = globalThis.setInterval;
   globalThis.setInterval = (callback, delay, ...args) => {
-    if (delay !== 10 * 60_000) return interval(callback, delay, ...args);
+    if (completionTick && delay === 10_000) return interval(callback, 650, ...args);
+    if (!remoteTick || delay !== 10 * 60_000) return interval(callback, delay, ...args);
     return interval(() => {
       if (existsSync(remoteTick)) callback(...args);
     }, 250);

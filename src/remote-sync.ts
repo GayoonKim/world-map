@@ -6,6 +6,23 @@ const noHooks = process.platform === "win32" ? "NUL" : "/dev/null";
 export type RemoteBranch = { repository: string; branch: string };
 export type PullReference = { repository: string; number: number };
 export type MergedPull = PullReference & { base: string; head: string; merge: string };
+export type PullLookup = { ref: PullReference; branch: string };
+export type PullReadControl = { blocked(): boolean; pause(until?: number): void };
+export class PullQueryError extends Error {
+  constructor(readonly kind: "timeout" | "rate" | "unavailable") {
+    super(kind === "timeout" ? "GitHub PR 조회 시간이 초과됐습니다." :
+      kind === "rate" ? "GitHub 호출 제한이 해제되면 PR 확인을 이어갑니다." :
+        "GitHub PR 상태를 확인하지 못했습니다. GitHub CLI 로그인과 저장소 권한을 확인해 주세요.");
+  }
+}
+const githubOptions = (cwd: string) => ({
+  cwd, timeout: 8_000, maxBuffer: 256 * 1024,
+  env: { ...process.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1" },
+});
+const pullFields = "number url state mergedAt baseRefName headRefOid mergeCommit { oid } reviewDecision";
+const validPull = ({ ref, branch }: PullLookup) => validRepository(ref.repository) &&
+  Number.isSafeInteger(ref.number) && ref.number > 0 && validBranch(branch);
+const branchEndpoint = ({ ref, branch }: PullLookup) => "repos/" + ref.repository + "/branches/" + encodeURIComponent(branch);
 
 export const validRepository = (value: unknown): value is string =>
   typeof value === "string" && /^[a-z\d-]+\/(?!\.{1,2}$)[a-z\d_.-]+$/i.test(value);
@@ -76,32 +93,139 @@ export async function syncRemote(folder: string, remote: RemoteBranch): Promise<
 
 export async function github(folder: string, args: string[]): Promise<unknown> {
   try {
-    const { stdout } = await exec("gh", args, { cwd: folder, timeout: 8_000, maxBuffer: 256 * 1024,
-      env: { ...process.env, GH_HOST: "github.com", GH_PROMPT_DISABLED: "1" } });
+    const { stdout } = await exec("gh", args, githubOptions(folder));
     return JSON.parse(stdout);
   } catch {
-    throw new Error("GitHub PR 상태를 확인하지 못했습니다. GitHub CLI 로그인과 저장소 권한을 확인해 주세요.");
+    throw new PullQueryError("unavailable");
   }
 }
 
-export async function mergedPull(folder: string, ref: PullReference, branch: string): Promise<MergedPull | undefined> {
-  if (!validRepository(ref.repository) || !Number.isSafeInteger(ref.number) || ref.number < 1 || !validBranch(branch)) return;
-  const result = await github(folder, ["pr", "view", String(ref.number), "--repo", "github.com/" + ref.repository, "--json",
-    "number,url,state,mergedAt,baseRefName,headRefOid,mergeCommit,reviewDecision"]) as {
+async function confirmPull({ ref, branch }: PullLookup, response: unknown,
+  readBranch: () => Promise<unknown>): Promise<MergedPull | undefined> {
+  const result = response as {
     number?: number; url?: string; state?: string; mergedAt?: string; baseRefName?: string; headRefOid?: string;
     mergeCommit?: { oid?: string }; reviewDecision?: string | null;
-  };
-  if (!result || result.number !== ref.number ||
-      result.url?.toLowerCase() !== "https://github.com/" + ref.repository.toLowerCase() + "/pull/" + ref.number ||
+  } | null | undefined;
+  if (!result || result.number !== ref.number || typeof result.url !== "string" ||
+      result.url.toLowerCase() !== "https://github.com/" + ref.repository.toLowerCase() + "/pull/" + ref.number ||
       result.baseRefName !== branch) throw new Error("계획에 연결된 PR과 지도용 목표 브랜치를 확인해 주세요.");
   if (result.state !== "MERGED" || !result.mergedAt || !revision(result.headRefOid) || !revision(result.mergeCommit?.oid)) return;
   if (result.reviewDecision !== "APPROVED") {
     if (result.reviewDecision) throw new Error("연결된 PR의 필요한 리뷰 승인을 확인해 주세요.");
-    const settings = await github(folder, ["api", "--hostname", "github.com", "repos/" + ref.repository +
-      "/branches/" + encodeURIComponent(branch)]) as { protected?: boolean; name?: string };
+    const settings = await readBranch() as { protected?: boolean; name?: string };
     if (settings?.name !== branch || settings.protected !== false) {
       throw new Error("목표 브랜치의 리뷰 요건이 충족됐는지 확인해 주세요.");
     }
   }
   return { ...ref, base: branch, head: result.headRefOid, merge: result.mergeCommit!.oid! };
+}
+
+export async function mergedPull(folder: string, ref: PullReference, branch: string): Promise<MergedPull | undefined> {
+  const target = { ref, branch };
+  if (!validPull(target)) return;
+  const result = await github(folder, ["pr", "view", String(ref.number), "--repo", "github.com/" + ref.repository, "--json",
+    "number,url,state,mergedAt,baseRefName,headRefOid,mergeCommit,reviewDecision"]);
+  return confirmPull(target, result, () => github(folder, ["api", "--hostname", "github.com", branchEndpoint(target)]));
+}
+
+type GraphEnvelope = {
+  data?: Record<string, Record<string, unknown> | null> | null;
+  errors?: { path?: unknown; type?: string; message?: string }[];
+  message?: string;
+};
+
+async function githubResponse(folder: string, endpoint: string[], control: PullReadControl) {
+  if (control.blocked()) throw new PullQueryError("rate");
+  let output: string;
+  try {
+    ({ stdout: output } = await exec("gh", ["api", "--hostname", "github.com", "--include", ...endpoint], githubOptions(folder)));
+  } catch (error) {
+    const failure = error as { stdout?: string; killed?: boolean; code?: number };
+    if (failure.killed) throw new PullQueryError("timeout");
+    if (failure.code !== 1 || !failure.stdout) throw new PullQueryError("unavailable");
+    output = failure.stdout;
+  }
+  const separator = /\r?\n\r?\n/.exec(output);
+  if (!separator) throw new PullQueryError("unavailable");
+  const [line, ...raw] = output.slice(0, separator.index).split(/\r?\n/);
+  const status = Number(/^HTTP\/\S+\s+(\d{3})\b/.exec(line)?.[1]);
+  if (!status) throw new PullQueryError("unavailable");
+  const headers = new Headers();
+  for (const value of raw) {
+    const at = value.indexOf(":");
+    if (at > 0) headers.append(value.slice(0, at), value.slice(at + 1).trim());
+  }
+  let body: GraphEnvelope | undefined;
+  try { body = JSON.parse(output.slice(separator.index + separator[0].length)); } catch {}
+  const errors = Array.isArray(body?.errors) ? body.errors : [];
+  const exhausted = headers.get("x-ratelimit-remaining") === "0";
+  const retry = headers.get("retry-after");
+  const limited = status === 429 || retry !== null ||
+    errors.some(error => error?.type === "RATE_LIMITED" || /rate limit/i.test(error?.message ?? "")) ||
+    (status === 403 && (exhausted || /rate limit/i.test(body?.message ?? "")));
+  if (exhausted || limited) {
+    const now = Date.now();
+    const reset = exhausted ? Number(headers.get("x-ratelimit-reset")) * 1_000 : 0;
+    const retryAt = retry && /^\d+$/.test(retry) ? now + Number(retry) * 1_000 : retry ? Date.parse(retry) : 0;
+    const until = Math.max(reset, retryAt || 0);
+    control.pause(Number.isFinite(until) && until > now ? until : undefined);
+  }
+  if (limited && !(status === 200 && body?.data)) throw new PullQueryError("rate");
+  if (status === 502 || status === 504 || (!body?.data && errors.some(error => /timed? out|timeout|respond to your request in time/i.test(error?.message ?? "")))) {
+    throw new PullQueryError("timeout");
+  }
+  if (status < 200 || status >= 300 || !body) throw new PullQueryError("unavailable");
+  return { body, errors, limited };
+}
+
+export async function mergedPullBatch(folder: string, targets: readonly PullLookup[], control: PullReadControl) {
+  const repositories = new Map<string, { alias: string; pulls: string[] }>();
+  const selections = targets.map((target, index) => {
+    const { ref } = target;
+    if (!validPull(target) || ref.number > 2_147_483_647) return;
+    const name = ref.repository.toLowerCase();
+    let group = repositories.get(name);
+    if (!group) {
+      group = { alias: "r" + repositories.size, pulls: [] };
+      repositories.set(name, group);
+    }
+    const pull = "p" + index;
+    group.pulls.push(pull + ":pullRequest(number:" + ref.number + "){...PullFields}");
+    return { repository: group.alias, pull };
+  });
+  if (!repositories.size) return targets.map(() => Promise.resolve(undefined));
+  const groups = [...repositories].map(([repository, group]) => {
+    const [owner, name] = repository.split("/");
+    return group.alias + ":repository(owner:" + JSON.stringify(owner) + ",name:" + JSON.stringify(name) +
+      "){" + group.pulls.join(" ") + "}";
+  });
+  const query = "query{" + groups.join(" ") + "} fragment PullFields on PullRequest{" + pullFields + "}";
+  const { body, errors, limited } = await githubResponse(folder, ["graphql", "-f", "query=" + query], control);
+  const rate = new PullQueryError(limited ? "rate" : "unavailable");
+  if (!body.data || errors.some(error => {
+    const path = error?.path;
+    return !Array.isArray(path) || !selections.some(entry =>
+      entry && entry.repository === path[0] && (path.length === 1 || entry.pull === path[1]));
+  })) throw rate;
+
+  const branches = new Map<string, Promise<unknown>>();
+  let previous: Promise<unknown> = Promise.resolve();
+  function readBranch(target: PullLookup) {
+    const endpoint = branchEndpoint(target);
+    let result = branches.get(endpoint);
+    if (!result) {
+      result = previous.catch(() => {}).then(async () => (await githubResponse(folder, [endpoint], control)).body);
+      previous = result;
+      branches.set(endpoint, result);
+    }
+    return result;
+  }
+  return targets.map(async (target, index) => {
+    const entry = selections[index];
+    if (!entry) return;
+    const item = body.data?.[entry.repository]?.[entry.pull];
+    if (!item || errors.some(({ path }) => Array.isArray(path) && path[0] === entry.repository &&
+      (path.length === 1 || path[1] === entry.pull))) throw rate;
+    return confirmPull(target, item, () => readBranch(target));
+  });
 }

@@ -36,6 +36,7 @@ export interface PreparationPlan {
 export interface CompletionPlan extends PreparationPlan {
   phaseId?: string;
   completionVersion: string;
+  relinkVersion: string;
   summary: TaskItem["summary"];
   references: { repository: string; number: number }[];
   phases: { id: string; file: string }[];
@@ -486,8 +487,20 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       }
       const linked = references(entry, phaseId).map(({ repository, number }) => ({ repository: repository.toLowerCase(), number }));
       if (split) for (const ref of linked) reviewPhase(entry, ref);
+      // PR 번호를 제외하고 어떤 변경들이 같은 저장소의 하나의 PR을 기다리는지 보존한다.
+      const pullSlots = new Map<string, [string, number[]]>();
+      for (const [index, change] of changes.entries()) {
+        for (const ref of change.pullRequests ?? []) {
+          const key = pullKey(ref);
+          const slot: [string, number[]] = pullSlots.get(key) ?? [ref.repository.toLowerCase(), []];
+          if (slot[1].at(-1) !== index) slot[1].push(index);
+          pullSlots.set(key, slot);
+        }
+      }
+      const requiredPulls = [...pullSlots.values()].map(planSource).sort();
+      const relinkVersion = createHash("sha256").update(planSource([prepared.planVersion, requiredPulls])).digest("hex");
       const planPhases = entry.plan!.phases.filter(phase => phaseId === undefined || phase.id === phaseId);
-      return { ...prepared, phaseId, completionVersion: scoped
+      return { ...prepared, phaseId, relinkVersion, completionVersion: scoped
         ? createHash("sha256").update(planSource([prepared.planVersion, linked])).digest("hex")
         : entry.completionVersion!,
         references: linked, summary: scoped ? { changes: [planPhases[0].title], locations: [] } : entry.item.summary,
