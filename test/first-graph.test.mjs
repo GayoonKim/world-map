@@ -2925,6 +2925,14 @@ test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 �
   const alternateResult = results.getByRole("button").filter({ hasText: "validate.js:2" }).filter({ hasText: "validateAlternate" });
   await search.fill("validate");
   await search.press("Enter");
+  await primaryResult.waitFor();
+  const resultFrame = await results.boundingBox();
+  assert.ok(resultFrame);
+  await map.locator("#map-stage").focus();
+  assert.equal(await results.isVisible(), false);
+  assert.equal(await page.evaluate(({ x, y, width, height }) =>
+    Boolean(document.elementFromPoint(x + width / 2, y + height / 2)?.closest("#map-search")), resultFrame), false);
+  await search.focus();
   await primaryResult.click();
   await code.getByText(primary, { exact: true }).waitFor();
   await code.locator(".token.keyword").getByText("return", { exact: true }).waitFor();
@@ -2937,6 +2945,7 @@ test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 �
   await code.getByText("export function checkoutOrder() { sanity(); return validate(); }", { exact: true }).waitFor();
   await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
   if (screenshots) await page.screenshot({ path: join(screenshots, "js-map-before.png") });
+  await search.focus();
   const changed = caller.replace("validatePrimary as validate, validateAlternate", "validateAlternate").replace("return validate()", "return validateAlternate()");
   await atomicSave(join(repository, "main.js"), changed);
   const updatedLink = links.getByText("checkoutOrder → validateAlternate (main.js:5)", { exact: true });
@@ -3207,6 +3216,14 @@ test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에�
   });
   await close.click({ trial: true });
 
+  await page.setViewportSize({ width: 520, height: 600 });
+  await page.waitForFunction(() => {
+    const frame = document.getElementById("node-source").getBoundingClientRect();
+    const chat = document.getElementById("chat").getBoundingClientRect();
+    return frame.width >= 320 && frame.bottom <= chat.top;
+  });
+  await close.click({ trial: true });
+
   await page.setViewportSize({ width: 800, height: 600 });
   await sidebarToggle.click();
   await page.waitForFunction(() => document.getElementById("node-source").getBoundingClientRect().left >=
@@ -3221,6 +3238,13 @@ test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에�
   }, adjusted);
   await close.click();
   await dialog.waitFor({ state: "hidden" });
+  await page.setViewportSize({ width: 900, height: 800 });
+  await sidebarToggle.click();
+  assert.equal(await sidebarToggle.getAttribute("aria-expanded"), "true");
+  await page.getByRole("searchbox", { name: "기능 검색" }).click({ trial: true, timeout: 2000 });
+  for (const name of ["확대", "축소", "초기화"]) {
+    await map.getByRole("button", { name, exact: true }).click({ trial: true, timeout: 2000 });
+  }
   t.diagnostic("검색과 확대 컨트롤 사이를 채우고 너비 조절 중에도 원문 창의 위치와 높이 및 카메라를 유지하며, 좁은 화면에서 닫기와 너비 복원 확인");
 });
 
@@ -5026,6 +5050,20 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   const holdHighlight = holdCard.getByRole("button", { name: "fixture #13 강조" });
   const input = page.locator("#chat-input");
   await input.fill("PR #12에 대한 작업 대화 초안");
+  await page.setViewportSize({ width: 900, height: 800 });
+  const chatToggle = page.getByRole("button", { name: "대화", exact: true });
+  await page.waitForFunction(() => document.getElementById("chat-toggle").getAttribute("aria-expanded") === "false");
+  await chatToggle.click();
+  const chat = page.locator("#chat");
+  await chat.waitFor();
+  const chatFrame = await chat.boundingBox();
+  assert.ok(chatFrame && chatFrame.width > 0);
+  for (const card of [waitingCard, holdCard]) {
+    const frame = await card.boundingBox();
+    assert.ok(frame && frame.x + frame.width <= chatFrame.x, "PR 본문이 대화 패널에 가리지 않아야 합니다.");
+  }
+  await holdCard.getByRole("link", { name: "검사 로그 보기" }).click({ trial: true, timeout: 2000 });
+  await page.setViewportSize({ width: 1034, height: 640 });
   await waitingCard.getByRole("heading").click();
   assert.equal(await highlighted.getByRole("heading").textContent(), "공용 전송 동작 조정");
   await holdHighlight.press("Space");
@@ -5309,6 +5347,15 @@ for (const delivery of ["shared", "separate"]) {
       await page.locator("#chat-messages").getByText("이 작업의 전용 공간을 준비했습니다.").waitFor();
     } else {
       await approveTaskPlan(page, preparation, server.url, prepared.planVersion);
+      await page.setViewportSize({ width: 900, height: 800 });
+      const chatToggle = page.getByRole("button", { name: "대화", exact: true });
+      await page.waitForFunction(() => document.getElementById("chat-toggle").getAttribute("aria-expanded") === "false");
+      await chatToggle.click();
+      const card = panel.getByRole("article");
+      const frame = await card.boundingBox();
+      const chatFrame = await page.locator("#chat").boundingBox();
+      assert.ok(frame && chatFrame && frame.x + frame.width <= chatFrame.x, "PR 카드가 대화에 가리지 않아야 합니다.");
+      await card.getByRole("link", { name: "검토 커밋의 코드" }).click({ trial: true });
       const cardTitle = panel.locator("article > h2");
       await cardTitle.click();
       const unavailable = join(root, "review-instructions-unavailable");
@@ -5333,6 +5380,8 @@ for (const delivery of ["shared", "separate"]) {
       assert.equal(await panel.locator("article[data-highlighted]").count(), 0);
       await saveIssues([issue]);
       await panel.locator(`a[href*="/blob/${baseCommit}/"]`).waitFor();
+      await cardTitle.click();
+      await writeFile(join(root, "record-review-instructions"), "");
     }
     const accepted = await send("단계별 PR 마무리 검증");
     assert.ok(accepted.ok(), await accepted.text());
@@ -5363,6 +5412,16 @@ for (const delivery of ["shared", "separate"]) {
       await openReviewCard();
     }
     await waitForStatus(pending);
+    if (delivery === "shared") {
+      const records = await protocol();
+      const turn = records.findIndex(event => event.method === "turn/start" && event.text === "단계별 PR 마무리 검증");
+      const context = records.slice(0, turn).findLast(event => event.method === "thread/inject_items" &&
+        event.threadId === records[turn]?.threadId && event.text?.includes("강조한 PR 문맥 "));
+      assert.ok(context);
+      const selected = JSON.parse(context.text.split("강조한 PR 문맥 ").at(-1));
+      assert.deepEqual(selected.issueIds, [issue.id]);
+      await page.setViewportSize({ width: 1280, height: 850 });
+    }
     await retained();
     t.diagnostic(`Chrome ${browser.version()}에서 ${delivery} 방식의 병합 뒤 미해결 쟁점과 두 계획이 남았습니다.`);
     if (process.env.WORLDMAP_REVIEW_EVIDENCE) {

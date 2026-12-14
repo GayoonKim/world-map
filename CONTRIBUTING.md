@@ -9,6 +9,17 @@
 3. 그래프나 화면을 바꿨다면 [합성 사진 업로드 예제](docs/examples/photo-upload.md)처럼 공개할 수 있는 자료로 변경 전후의 동작을 확인하세요. 검사에서 사용한 환경과 실제 결과를 PR에 적어 주세요.
 4. 새 의존성이나 외부 코드를 추가했다면 추가 이유, 출처, 라이선스와 고지 변경 사항을 PR에 적어 주세요. [외부 의존성 고지](THIRD_PARTY_NOTICES.md)
 
+## 화면별 디자인 스킬
+
+새 화면을 설계하거나 기존 UI를 개선할 때는 작업 대상에 맞춰 다음 Codex 스킬을 사용하세요. 여러 화면을 함께 수정할 때도 화면별로 적용하세요.
+
+| 화면 | Codex 디자인 스킬 |
+| --- | --- |
+| 코드 지도 | Impeccable (`$impeccable`) |
+| 작업 계획 | UI UX Pro Max (`$ui-ux-pro-max`) |
+| 테스트 계획 | Taste Skill (`$design-taste-frontend`) |
+| PR 검토 | Taste Skill (`$design-taste-frontend`) |
+
 ## PR 작성
 
 프로젝트 공통 검사와 전체 회귀는 CI에서 실행합니다. `main`을 대상으로 PR을 열거나 갱신하면 GitHub Actions가 macOS에서 Node.js 22와 Chrome으로 `npm ci`, `npm test`를 실행합니다. PR의 Checks에서 최신 변경의 검사 결과를 확인하세요.

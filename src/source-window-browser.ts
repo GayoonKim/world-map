@@ -136,8 +136,12 @@ export function showSourceWindow(pane: HTMLElement) {
       if (!viewport.clientWidth) return;
       const scene = viewport.getBoundingClientRect();
       const view = scrollArea.getBoundingClientRect();
-      const left = sidebarDivider.hidden ? 0 : Math.max(0, sidebarDivider.getBoundingClientRect().right - scene.left);
-      const right = chatDivider.hidden ? scene.width : Math.min(scene.width, chatDivider.getBoundingClientRect().left - scene.left);
+      const sidebarBounds = sidebarDivider.hidden ? undefined : sidebarDivider.getBoundingClientRect();
+      const chatBounds = chatDivider.hidden ? undefined : chatDivider.getBoundingClientRect();
+      const left = sidebarBounds && sidebarBounds.top < view.bottom && sidebarBounds.bottom > view.top
+        ? Math.max(0, sidebarBounds.right - scene.left) : 0;
+      const right = chatBounds && chatBounds.top < view.bottom && chatBounds.bottom > view.top
+        ? Math.min(scene.width, chatBounds.left - scene.left) : scene.width;
       const toolbar = viewport === mapViewport ? mapSearch : !taskViews.hidden ? taskViews : undefined;
       const visibleTop = Math.max(view.top, toolbar?.getBoundingClientRect().bottom ?? 0);
       const top = Math.max(0, visibleTop - scene.top);
