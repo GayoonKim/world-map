@@ -1202,7 +1202,7 @@ test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 �
     t.diagnostic(`Chrome ${browser.version()}에서 Swift 요청과 응답, 양쪽 원문 및 중복 라우트 보류를 확인했습니다.`);
   });
 
-test("사진 재전송 작업의 개요와 앱 및 서버의 테스트 계획을 Chrome에서 구분한다", { timeout: 25_000 }, async t => {
+test("사진 재전송 작업의 공통 접근 방식과 단계별 구현 상세 및 테스트를 Chrome에서 구분한다", { timeout: 25_000 }, async t => {
   const { root, project, repository, after } = await makeFixture(t, "photo-message");
   const tasks = join(root, "tasks");
   const folder = join(tasks, "photo-retry");
@@ -1236,6 +1236,18 @@ test("사진 재전송 작업의 개요와 앱 및 서버의 테스트 계획을
   };
   const appPhase = {
     id: "app", summary: "실패한 메시지와 사진 식별자를 보관합니다.",
+    approach: {
+      technology: "`Swift`",
+      method: "전송에 실패한 메시지에서 `photoID`를 꺼냅니다.",
+      reason: "두 번째 전송에서도 같은 사진을 쓰기 위해서입니다.",
+      architectureImpact: "앱의 재전송이 실패한 메시지의 사진 식별자를 사용합니다.",
+      alternatives: [
+        { name: "기존 사진 재사용", selected: true, intent: "사진 식별자로 전송합니다.", architectureImpact: "메시지의 식별자를 읽습니다.",
+          advantages: "업로드를 한 번 합니다.", disadvantages: "사진 만료를 확인합니다.", tradeoff: "이전 업로드 결과를 보관합니다." },
+        { name: "새로 업로드", intent: "사진을 다시 올립니다.", architectureImpact: "재전송 때 업로드를 호출합니다.",
+          advantages: "새 식별자를 사용할 수 있습니다.", disadvantages: "업로드가 반복됩니다.", tradeoff: "업로드 시간을 다시 씁니다." },
+      ],
+    },
     changes: [{ id: "app-resend", reason: "기존 사진 식별자로 메시지만 다시 보냅니다." }],
     tests: [
       { name: "기존 사진으로 메시지만 재전송", steps: "사진을 한 번 올리고 첫 전송을 실패시킨 뒤 재전송을 누릅니다.", expected: "사진을 추가 업로드하지 않고 같은 식별자로 전송에 성공합니다." },
@@ -1266,11 +1278,28 @@ test("사진 재전송 작업의 개요와 앱 및 서버의 테스트 계획을
   assert.ok(await work.getByText(task.review.intent, { exact: true }).isVisible());
   assert.ok(await work.getByText(task.review.change, { exact: true }).isVisible());
   assert.equal(await testsTab.count(), 0);
+  await work.getByText("공통 접근 방식", { exact: true }).click();
+  assert.ok(await work.getByText(task.review.approach.method, { exact: true }).isVisible());
+  assert.equal(await work.getByText(appPhase.approach.reason, { exact: true }).count(), 0);
 
   for (const phase of [appPhase, serverPhase]) {
     const reference = task.phases.find(item => item.id === phase.id);
     await page.getByRole("button", { name: reference.title, exact: true }).click();
     await work.getByText(phase.summary, { exact: true }).waitFor();
+    assert.equal(await work.getByText("공통 접근 방식", { exact: true }).isVisible(), false);
+    const detail = work.getByText("구현 상세", { exact: true });
+    if (phase.approach) {
+      await detail.click();
+      const method = work.getByRole("region", { name: "구현 방식", exact: true });
+      assert.deepEqual(await method.locator("code").allTextContents(), ["Swift", "photoID"]);
+      assert.ok(await method.getByText(phase.approach.architectureImpact, { exact: true }).isVisible());
+      assert.ok(await work.getByText(phase.approach.reason, { exact: true }).isVisible());
+      assert.ok(await work.getByRole("columnheader", { name: "기존 사진 재사용 채택안", exact: true }).isVisible());
+      assert.ok(await work.getByRole("columnheader", { name: "새로 업로드", exact: true }).isVisible());
+    } else {
+      assert.equal(await detail.isVisible(), false);
+      assert.ok(await work.getByText(phase.changes[0].reason, { exact: true }).isVisible());
+    }
     await testsTab.click();
     await testsPanel.getByRole("heading", { name: reference.title, exact: true }).waitFor();
     assert.deepEqual(await testsPanel.getByRole("article").getByRole("heading").allTextContents(), phase.tests.map(test => test.name));
@@ -1281,7 +1310,9 @@ test("사진 재전송 작업의 개요와 앱 및 서버의 테스트 계획을
   assert.equal(await testsPanel.getByText(task.review.tests[0].name).count(), 0);
   await openTask(page, task.title);
   assert.equal(await testsTab.count(), 0);
-  t.diagnostic("Chrome " + browser.version() + "에서 사진 재전송의 최상위와 두 세부 계획 테스트를 확인했습니다.");
+  assert.ok(await work.getByText(task.review.approach.method, { exact: true }).isVisible());
+  assert.equal(await work.getByText(appPhase.approach.reason, { exact: true }).count(), 0);
+  t.diagnostic("Chrome " + browser.version() + "에서 공통 접근 방식과 세부 구현 상세, 기존 단계의 변경 내용 및 테스트를 확인했습니다.");
 });
 
 test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 계획만 승인한다", { timeout: 45_000 }, async t => {
@@ -1332,7 +1363,7 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
   await problem.getByText("입력할 때마다 발생하는 검색 요청을 줄입니다.", { exact: true }).waitFor();
   assert.deepEqual(await review.getByRole("heading", { level: 2 }).allTextContents(),
     ["해결할 문제", "의도와 바뀌는 동작", "완료 기준"]);
-  await review.getByText("구현 상세", { exact: true }).click();
+  await review.getByText("공통 접근 방식", { exact: true }).click();
   await review.getByText("마지막 입력 뒤 300ms를 기다립니다.", { exact: true }).waitFor();
   const method = review.getByRole("region", { name: "구현 방식", exact: true });
   assert.deepEqual(await method.locator("code").allTextContents(), ["Swift", "Combine", "debounce", "300ms"]);

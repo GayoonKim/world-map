@@ -112,6 +112,9 @@
               <h2 id="task-phase-changes-heading">변경 내용</h2>
               <ul id="task-phase-change-list"></ul>
             </section>
+            <details id="task-phase-details" class="task-plan-details" hidden>
+              <summary>구현 상세</summary>
+            </details>
           </article>
           <article id="task-review" class="task-plan-copy" hidden>
             <section id="task-review-problem" class="task-plan-lead" aria-labelledby="task-review-problem-heading" hidden>
@@ -127,9 +130,9 @@
               <h2 id="task-review-acceptance-heading">완료 기준</h2>
               <ul id="task-review-acceptance"></ul>
             </section>
-            <details id="task-review-details">
-              <summary>구현 상세</summary>
-              <section aria-labelledby="task-review-approach-heading">
+            <details id="task-review-details" class="task-plan-details">
+              <summary>공통 접근 방식</summary>
+              <section id="task-review-approach" aria-labelledby="task-review-approach-heading">
                 <h2 id="task-review-approach-heading">구현 방식</h2>
                 <p id="task-review-technology"></p>
                 <p id="task-review-method"></p>
@@ -138,7 +141,7 @@
                   <p></p>
                 </div>
               </section>
-              <section aria-labelledby="task-review-reason-heading">
+              <section id="task-review-rationale" aria-labelledby="task-review-reason-heading">
                 <h2 id="task-review-reason-heading">선택 이유</h2>
                 <p id="task-review-reason"></p>
                 <div id="task-review-alternatives" role="region" aria-labelledby="task-review-alternatives-heading" hidden>

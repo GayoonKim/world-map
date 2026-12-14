@@ -25,17 +25,19 @@ export interface TaskReview {
   problem?: string;
   change: string;
   intent?: string;
-  approach: {
-    technology: string;
-    method: string;
-    reason: string;
-    architectureImpact?: string;
-    alternatives?: TaskReviewAlternative[];
-  };
+  approach: PlanApproach;
   examples: string[];
   analogy?: string;
   acceptance: string[];
   tests?: PlannedTest[];
+}
+
+interface PlanApproach {
+  technology: string;
+  method: string;
+  reason: string;
+  architectureImpact?: string;
+  alternatives?: TaskReviewAlternative[];
 }
 
 export interface PlannedTest {
@@ -59,6 +61,7 @@ export interface PhasePlan {
   id: string;
   summary: string;
   workspaces?: string[];
+  approach?: PlanApproach;
   changes: Change[];
   tests?: PlannedTest[];
 }
@@ -84,7 +87,8 @@ export interface TaskItem {
 
 export interface TaskList { tasks: TaskItem[]; revision: number; error?: string }
 export type PhasePreview = {
-  id: string; title: string; summary: string; changes: { id: string; reason: string }[]; tests?: PlannedTest[];
+  id: string; title: string; summary: string; approach?: PlanApproach;
+  changes: { id: string; reason: string }[]; tests?: PlannedTest[];
 };
 
 export interface TaskPreview {
@@ -184,24 +188,28 @@ function parsePlannedTests(value: unknown): PlannedTest[] | undefined {
   });
 }
 
-function parseReview(value: unknown): TaskReview {
-  const review = object(value, "작업 설명");
-  const approach = object(review.approach, "구현 방식과 이유");
+function parsePlanApproach(value: unknown, field: string): PlanApproach {
+  const approach = object(value, field);
   const alternatives = approach.alternatives === undefined ? undefined : list(approach.alternatives, "검토한 대안", parseReviewAlternative);
   if (alternatives && alternatives.filter(option => option.selected).length > 1) {
     throw new Error("검토한 대안의 채택안은 한 개만 지정해 주세요.");
   }
   return {
+    technology: text(approach.technology, "사용 기술"),
+    method: text(approach.method, "구현 방식"),
+    reason: text(approach.reason, "선택 이유"),
+    architectureImpact: optionalText(approach.architectureImpact, "기존 아키텍처에 미치는 영향"),
+    alternatives,
+  };
+}
+
+function parseReview(value: unknown): TaskReview {
+  const review = object(value, "작업 설명");
+  return {
     problem: optionalText(review.problem, "해결할 문제"),
     change: text(review.change, "변경 내용"),
     intent: optionalText(review.intent, "작업 의도"),
-    approach: {
-      technology: text(approach.technology, "사용 기술"),
-      method: text(approach.method, "구현 방식"),
-      reason: text(approach.reason, "선택 이유"),
-      architectureImpact: optionalText(approach.architectureImpact, "기존 아키텍처에 미치는 영향"),
-      alternatives,
-    },
+    approach: parsePlanApproach(review.approach, "구현 방식과 이유"),
     examples: reviewTextList(review.examples, "사용 예시"),
     analogy: optionalText(review.analogy, "비유"),
     acceptance: reviewTextList(review.acceptance, "완료 기준"),
@@ -288,7 +296,9 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
   if (workspaces && (!workspaces.length || new Set(workspaces).size !== workspaces.length)) {
     throw new Error("세부 계획의 작업 공간을 하나 이상 지정하고 중복을 제거해 주세요.");
   }
-  return { id, summary: text(data.summary, "세부 계획 설명"), workspaces, changes, tests: parsePlannedTests(data.tests) };
+  return { id, summary: text(data.summary, "세부 계획 설명"), workspaces,
+    approach: data.approach === undefined ? undefined : parsePlanApproach(data.approach, "세부 계획의 구현 상세"),
+    changes, tests: parsePlannedTests(data.tests) };
 }
 
 export function phaseOrder(task: TaskPlan, id: string): PhaseRef[] {
