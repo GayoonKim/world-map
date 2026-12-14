@@ -403,7 +403,8 @@ button:disabled { opacity: .65; cursor: default; }
 .task-plan-details > summary::marker { color: var(--accent); }
 .task-plan-details[open] > summary, .task-plan-details > summary:hover { background: var(--surface); }
 .task-plan-details > section { padding: 16px var(--task-inset); border-block-start: 1px solid var(--border); }
-#task-phase-details { margin-block: 16px 20px; }
+#task-phase-details { margin-block: 16px 20px; padding-block: 0; }
+#task-phase-details-heading { padding: 12px var(--task-inset); }
 #task-map code {
   padding: 2px 5px; border: 1px solid #293934; border-radius: 4px; background: #18221f; color: #a9e7d3;
   font: 12.5px/1.5 ui-monospace, SFMono-Regular, monospace; white-space: pre-wrap; box-decoration-break: clone;

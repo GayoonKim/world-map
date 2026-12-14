@@ -122,7 +122,7 @@ export function showTaskPreviews(
   const notice = get("task-preview-error");
   const spinner = get("task-preview-spinner");
   const commonDetails = get<HTMLDetailsElement>("task-review-details");
-  const phaseDetails = get<HTMLDetailsElement>("task-phase-details");
+  const phaseDetails = get("task-phase-details");
   const alternativesPanel = get("task-review-alternatives");
   const alternativeTables = get("task-review-alternative-tables");
   let catalog: TaskList = { tasks: [], revision: 0 };
@@ -254,9 +254,9 @@ export function showTaskPreviews(
     return response.json() as Promise<T>;
   }
 
-  function showApproach(details: HTMLDetailsElement, approach: TaskReview["approach"]): void {
+  function showApproach(container: HTMLElement, approach: TaskReview["approach"]): void {
     const method = get("task-review-approach");
-    if (method.parentElement !== details) details.querySelector("summary")!.after(method, get("task-review-rationale"));
+    if (method.parentElement !== container) container.firstElementChild!.after(method, get("task-review-rationale"));
     renderReviewText(get("task-review-technology"), approach.technology, true);
     renderReviewText(get("task-review-method"), approach.method);
     renderReviewText(get("task-review-reason"), approach.reason);
@@ -657,7 +657,6 @@ export function showTaskPreviews(
   function selectConversation(task: TaskItem, phaseId?: string): void {
     const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
     if (changedTask) commonDetails.open = false;
-    if (changedTask || selectedPhase !== phaseId) phaseDetails.open = false;
     showTab(planTab);
     open(task, phaseId);
     if (changedTask) events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
