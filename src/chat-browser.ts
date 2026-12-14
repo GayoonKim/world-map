@@ -1,3 +1,4 @@
+import type { ReviewChatSelection } from "./pr-review.js";
 import type { ChatView, ModelChoice } from "./chat.js";
 import type { ChatFlowDelivery, ChatFlowResult } from "./chat-flow.js";
 import type { PermissionMode, PermissionProfiles } from "./chat-permissions.js";
@@ -198,7 +199,7 @@ function approvalCard(approval: Approval, answer: (choice: number) => void): HTM
 
 export function showChat(
   graphEvents: EventTarget, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
-  currentPublications: () => Record<string, string>,
+  currentPublications: () => Record<string, string>, reviewContext: () => ReviewChatSelection | undefined,
 ): (task?: TaskItem, reviewedPlan?: string, phaseId?: string) => void {
   const workspace = get("workspace");
   if (workspace.dataset.chatEnabled !== "true") return () => {};
@@ -636,7 +637,8 @@ export function showChat(
       const { id, key, title, summary } = selected;
       completions.set(completion, { task: { key, title, summary }, id, sending: true });
     }
-    void post({ action: "send", text, completion, reviewedPlan, flowRequest: flow?.id }, undefined, undefined, completion && target ? async () => {
+    const review = selected && selectedPhase === undefined ? reviewContext() : undefined;
+    void post({ action: "send", text, completion, reviewedPlan, flowRequest: flow?.id, reviewContext: review }, undefined, undefined, completion && target ? async () => {
       const response = await remoteAction(target, completion, "prepare");
       if (!response.ok) throw new Error((await response.json()).error ?? "현재 작업의 마무리 상태를 확인해 주세요.");
       remoteRequests.set(completion, target);

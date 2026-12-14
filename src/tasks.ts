@@ -6,8 +6,11 @@ import { performance } from "node:perf_hooks";
 import { watch } from "chokidar";
 import { commonPlanName, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
 import type { PhasePlan, PhasePreview, PullRequestReference, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
-import { currentPull, holdView, parseReviewFile, pullKey, pullReviewFile, reviewView, stalePlanReview } from "./pr-review.js";
-import type { CurrentPull, ReviewAssessment, ReviewFile, ReviewView } from "./pr-review.js";
+import { currentPull, holdView, issueCriteria, issueEvidenceView, issueState, parseReviewFile, pullKey,
+  pullReviewFile, reviewView, stalePlanReview } from "./pr-review.js";
+import type { CurrentPull, IssueDecisionSource, IssueView, ReviewAssessment, ReviewBasis,
+  ReviewChatContext, ReviewChatSelection, ReviewFile, ReviewIssue, ReviewView } from "./pr-review.js";
+import type { MergedPull } from "./remote-sync.js";
 import { isProtected, readSource } from "./sources.js";
 
 interface TaskEntry {
@@ -19,6 +22,8 @@ interface TaskEntry {
   phaseVersions?: ReadonlyMap<string, string>;
   legacyPlanVersion?: string;
   reviewFile?: ReviewFile | string;
+  reviewState?: "v3" | "unreadable";
+  reviewDigest?: string;
   pullReviews?: ReviewView[];
 }
 
@@ -37,6 +42,7 @@ export interface CompletionPlan extends PreparationPlan {
   phaseId?: string;
   completionVersion: string;
   relinkVersion: string;
+  reviewState?: TaskEntry["reviewState"];
   summary: TaskItem["summary"];
   references: { repository: string; number: number }[];
   phases: { id: string; file: string }[];
@@ -66,6 +72,11 @@ export interface TaskCatalog {
   refreshPullReviews(): Promise<void>;
   review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; prepared: PreparationPlan; planVersion: string } | undefined>;
   completion(key: string, id: string, phaseId?: string): Promise<CompletionPlan>;
+  completionReview(key: string, id: string, merged?: readonly MergedPull[]):
+    Promise<{ digest: string | null; state?: TaskEntry["reviewState"]; error?: string }>;
+  issueSource(key: string, id: string, selection: PullRequestReference & { head: string; issueId: string; path: string; line: number }):
+    Promise<{ source: { path: string; line: number }; head: string } | undefined>;
+  reviewChat(target: TaskChatTarget, context: ReviewChatSelection): Promise<ReviewChatContext>;
   chatTarget(key: string, id: string, phaseId?: string): TaskChatTarget | undefined;
   close(): Promise<void>;
 }
@@ -133,6 +144,67 @@ function references(entry: TaskEntry, phaseId?: string): PullRequestReference[] 
   return [...new Map(linked.map(ref => [pullKey(ref), { ...ref, repository: ref.repository.toLowerCase() }])).values()];
 }
 
+function issueRefs(issue: ReviewIssue, linked: ReadonlySet<string>): ReviewBasis[] {
+  return issue.pulls.filter(ref => linked.has(pullKey(ref)));
+}
+
+function issueDecisions(entry: TaskEntry): ReadonlyMap<string, IssueDecisionSource | undefined> {
+  const decisions = new Map<string, IssueDecisionSource | undefined>();
+  if (!entry.plan || [...entry.phases.values()].some(phase => typeof phase === "string")) return decisions;
+  const resolveTest = (phaseId: string, name: string) => {
+    const phase = entry.phases.get(phaseId);
+    if (!phase || typeof phase === "string") return;
+    const tests = phase.tests ?? (entry.plan!.phases.length === 1 ? entry.plan!.review.tests : undefined);
+    const matches = tests?.filter(test => test.name === name);
+    return matches?.length === 1 ? matches[0] : undefined;
+  };
+  for (const { id: phaseId, file } of entry.plan.phases) {
+    const phase = entry.phases.get(phaseId) as PhasePlan;
+    for (const change of phase.changes) {
+      for (const decision of change.issueDecisions ?? []) {
+        const criteria = issueCriteria(decision.id, decision, resolveTest);
+        const source = criteria && phase.changes.filter(item => item.id === change.id).length === 1
+          ? { phaseId, file, changeId: change.id, criteria } : undefined;
+        decisions.set(decision.id, decisions.has(decision.id) ? undefined : source);
+      }
+    }
+  }
+  return decisions;
+}
+
+function issueCards(entry: TaskEntry, pulls: ReadonlyMap<string, CurrentPull | undefined>): ReviewView[] {
+  if (!entry.reviewFile || typeof entry.reviewFile === "string" || entry.reviewFile.schemaVersion !== 3) return [];
+  const cards = new Map<string, ReviewView>();
+  const linked = new Set(references(entry).map(pullKey));
+  const decisions = issueDecisions(entry);
+  for (const issue of entry.reviewFile.issues) {
+    const refs = issueRefs(issue, linked);
+    const decision = decisions.get(issue.id);
+    const state = issueState(issue, decision, refs, pulls);
+    const present = refs.filter(ref => {
+      const remote = pulls.get(pullKey(ref));
+      return !remote || remote.open;
+    });
+    const projections = present.length ? present : [refs.at(-1) ?? issue.pulls.at(-1)!];
+    for (const ref of projections) {
+      const key = pullKey(ref);
+      let card = cards.get(key);
+      if (!card) {
+        const remote = pulls.get(key);
+        card = { ...(remote ? { repository: ref.repository, number: ref.number, status: "review" as const, title: remote.title }
+          : holdView(ref, "GitHub에서 PR의 최신 상태를 확인하지 못했습니다.")), issues: [] };
+        cards.set(key, card);
+      }
+      if (state === "verification" || state === "stale" || state === "failed") card.status = "hold";
+      const view: IssueView = { id: issue.id, observation: issue.observation, question: issue.question,
+        head: ref.head, state, decision, evidence: issueEvidenceView(issue.evidence, issue.pulls),
+        verificationEvidence: issue.verification && issueEvidenceView(issue.verification.evidence, issue.verification.pulls) };
+      card.issues!.push(view);
+    }
+  }
+  return [...cards.values()];
+}
+
 function planSource(value: unknown): string {
   return JSON.stringify(value, (_key, value) => {
     if (!value || typeof value !== "object" || Array.isArray(value)) return value;
@@ -197,17 +269,39 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
     }
   }
   let reviewFile: ReviewFile | string | undefined;
+  let reviewDigest: string | undefined;
+  let reviewState: TaskEntry["reviewState"];
   try {
-    reviewFile = parseReviewFile(await readJson(root, join(folder, pullReviewFile)));
+    const input = await readJson(root, join(folder, pullReviewFile), source => {
+      reviewDigest = createHash("sha256").update(source).digest("hex");
+    });
+    if (input && typeof input === "object" && "schemaVersion" in input && input.schemaVersion === 3) reviewState = "v3";
+    reviewFile = parseReviewFile(input);
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code !== "ENOENT") reviewFile = (error as Error).message;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
+      reviewFile = (error as Error).message;
+      reviewState ??= before?.reviewState ?? "unreadable";
+    } else if (before?.reviewState) {
+      reviewFile = "이전에 확인한 PR 검토 기록을 찾을 수 없습니다.";
+      reviewState = before.reviewState;
+    }
   }
-  const entry = { plan, phases, completionVersion, planVersion, phaseVersions, reviewFile,
+  const entry = { plan, phases, completionVersion, planVersion, phaseVersions, reviewFile, reviewDigest, reviewState,
     legacyPlanVersion: hasImplementation ? legacyDigest.digest("hex") : undefined, item: {
     key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
     hasImplementation, summary: { changes: [plan.review.change], locations: [] },
   } } satisfies TaskEntry;
+  if (before && before.item.id === entry.item.id) {
+    if (typeof reviewFile === "string" && before.pullReviews?.some(card => card.issues?.length)) {
+      const blocked = before.pullReviews.map(card => ({ ...card, ...holdView(card, "PR 검토 기록을 읽을 수 없습니다. " + reviewFile),
+        issues: card.issues?.map(issue => ({ ...issue, decision: undefined, state: "stale" as const })) }));
+      return { ...entry, pullReviews: blocked, item: { ...entry.item, reviewStatus: "hold" } };
+    }
+    if (reviewFile && typeof reviewFile !== "string" && reviewFile.schemaVersion === 3) {
+      return { ...entry, pullReviews: before.pullReviews, item: { ...entry.item, reviewStatus: before.item.reviewStatus } };
+    }
+  }
   if (before && before.item.id === entry.item.id && reviewFile !== undefined &&
       JSON.stringify(references(before)) === JSON.stringify(references(entry))) {
     if (before.planVersion === planVersion) {
@@ -272,7 +366,8 @@ export async function openTaskCatalog(project: string, config: string, argv: str
   return openTaskCatalogAt(await taskFolder(project, config, argv), changed, approved);
 }
 
-export async function openTaskCatalogAt(root: string, changed: () => void, approved?: PlanApproval): Promise<TaskCatalog> {
+export async function openTaskCatalogAt(root: string, changed: () => void, approved?: PlanApproval,
+  { observePullReviews = true } = {}): Promise<TaskCatalog> {
   if (await realpath(root).catch(() => undefined) !== root || !(await lstat(root).catch(() => undefined))?.isDirectory()) {
     throw new Error("작업 폴더의 실제 경로와 읽기 권한을 확인해 주세요.");
   }
@@ -288,6 +383,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
   let checkAgain = false;
 
   async function refreshPullReviews(): Promise<void> {
+    if (!observePullReviews) return;
     if (remoteReading) { checkAgain = true; return; }
     const snapshot = entries;
     const candidates = [...snapshot].filter(([, entry]) => entry.reviewFile !== undefined && !entry.item.error);
@@ -298,39 +394,60 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       let updated = false;
       for (const [key, entry] of candidates) {
         const refs = references(entry);
-        const assessments: { ref: PullRequestReference; assessment?: ReviewAssessment }[] =
-          typeof entry.reviewFile === "string" ? refs.map(ref => ({ ref })) :
-          entry.reviewFile!.reviews.flatMap(assessment => refs.some(ref => pullKey(ref) === pullKey(assessment))
-            ? [{ ref: assessment, assessment }] : []);
-        const next: ReviewView[] = [];
-        for (const candidate of assessments) {
-          if (closed || snapshot !== entries) return;
-          const { ref } = candidate;
-          if (!candidate.assessment) {
-            next.push(holdView(ref, "PR 검토 기록을 읽을 수 없습니다. " + entry.reviewFile));
-            continue;
+        const linked = new Set(refs.map(pullKey));
+        const file = entry.reviewFile!;
+        const next = new Map<string, ReviewView>();
+        if (typeof file === "string") {
+          const retained = new Map(refs.map(ref => [pullKey(ref), ref]));
+          for (const card of entry.pullReviews ?? []) {
+            if (card.issues?.length) retained.set(pullKey(card), card);
           }
-          const id = pullKey(ref);
-          if (!pulls.has(id)) pulls.set(id, await currentPull(root, ref).catch(() => undefined));
-          const remote = pulls.get(id);
-          const { assessment } = candidate;
-          const currentPlan = entry.planVersion === (entry.reviewFile as ReviewFile).planVersion;
-          const view = remote
-            ? reviewView(assessment, remote, currentPlan)
-            : holdView(ref, "GitHub에서 PR의 최신 상태를 확인하지 못했습니다.");
-          if (view) next.push(view);
-          else if (remote?.open && !remote.draft && assessment.status === "pass" && approved) {
-            const confirmed = await Promise.resolve().then(() =>
-              approved(taskPreparation(entry, join(root, key), entry.plan!.id, reviewPhase(entry, ref)))).catch(() => false);
-            if (!confirmed) {
-              next.push({ ...holdView(ref, "현재 계획의 승인 기록을 확인하지 못했습니다."), title: remote.title });
+          for (const ref of retained.values()) {
+            const original = entry.pullReviews?.find(card => pullKey(card) === pullKey(ref));
+            next.set(pullKey(ref), {
+              ...holdView(ref, "PR 검토 기록을 읽을 수 없습니다. " + file), title: original?.title,
+              issues: original?.issues?.map(issue => ({ ...issue, decision: undefined, state: "stale" })),
+            });
+          }
+        } else {
+          const assessments = file.reviews.filter(assessment => linked.has(pullKey(assessment)));
+          const issueRefs = file.schemaVersion === 3 ? file.issues.flatMap(issue => issue.pulls) : [];
+          for (const ref of [...assessments, ...issueRefs]) {
+            if (closed || snapshot !== entries) return;
+            const id = pullKey(ref);
+            if (!pulls.has(id)) pulls.set(id, await currentPull(root, ref).catch(() => undefined));
+          }
+          for (const assessment of assessments) {
+            if (closed || snapshot !== entries) return;
+            const id = pullKey(assessment);
+            const remote = pulls.get(id);
+            const currentPlan = entry.planVersion === file.planVersion;
+            const view = remote
+              ? reviewView(assessment, remote, currentPlan)
+              : holdView(assessment, "GitHub에서 PR의 최신 상태를 확인하지 못했습니다.");
+            if (view) next.set(id, view);
+            else if (remote?.open && !remote.draft && assessment.status === "pass" && approved) {
+              const confirmed = await Promise.resolve().then(() =>
+                approved(taskPreparation(entry, join(root, key), entry.plan!.id, reviewPhase(entry, assessment)))).catch(() => false);
+              if (!confirmed) {
+                next.set(id, { ...holdView(assessment, "현재 계획의 승인 기록을 확인하지 못했습니다."), title: remote.title });
+              }
             }
           }
+          for (const card of issueCards(entry, pulls)) {
+            const id = pullKey(card);
+            const assessment = next.get(id);
+            if (!assessment && card.issues!.every(issue => issue.state === "confirmed")) continue;
+            next.set(id, assessment
+              ? { ...assessment, status: card.status === "hold" ? "hold" : assessment.status, issues: card.issues }
+              : card);
+          }
         }
+        const views = [...next.values()];
         if (closed || snapshot !== entries) return;
-        if (JSON.stringify(entry.pullReviews ?? []) !== JSON.stringify(next)) {
-          const status = next.find(review => review.status === "hold")?.status ?? next[0]?.status;
-          entries.set(key, { ...entry, pullReviews: next, item: { ...entry.item, reviewStatus: status } });
+        const status = typeof file === "string" ? "hold" : views.find(review => review.status === "hold")?.status ?? views[0]?.status;
+        if (status !== entry.item.reviewStatus || JSON.stringify(entry.pullReviews ?? []) !== JSON.stringify(views)) {
+          entries.set(key, { ...entry, pullReviews: views, item: { ...entry.item, reviewStatus: status } });
           updated = true;
         }
       }
@@ -347,7 +464,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     }
   }
 
-  const pullTimer = setInterval(() => void refreshPullReviews(), 30_000).unref();
+  const pullTimer = observePullReviews ? setInterval(() => void refreshPullReviews(), 30_000).unref() : undefined;
 
   async function reload(number: number): Promise<void> {
     try {
@@ -423,7 +540,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     }
     const folder = join(root, key);
     if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
-    const entry = await readTask(root, key);
+    const entry = await readTask(root, key, entries.get(key));
     if (entry?.plan?.id !== id) throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
     return { entry, folder };
   }
@@ -431,6 +548,20 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
   async function preparation(key: string, id: string, phaseId?: string) {
     const { entry, folder } = await currentTask(key, id);
     return { entry, prepared: taskPreparation(entry, folder, id, phaseId) };
+  }
+
+  async function pendingIssues(entry: TaskEntry, issues: ReviewIssue[], merged?: readonly MergedPull[]): Promise<boolean> {
+    const linked = new Set(references(entry).map(pullKey));
+    const decisions = issueDecisions(entry);
+    const refs = new Map(issues.flatMap(issue => issueRefs(issue, linked)).map(ref => [pullKey(ref), ref]));
+    const recorded = new Map(merged?.map(item => [pullKey(item), item]));
+    const pulls = new Map(await Promise.all([...refs].map(async ([key, ref]) => {
+      const remote = await currentPull(root, ref).catch(() => undefined);
+      const receipt = recorded.get(key);
+      const matchesReceipt = receipt && remote?.merge === receipt.merge && remote.head === receipt.head && remote.baseRef === receipt.base;
+      return [key, merged === undefined || matchesReceipt ? remote : undefined] as const;
+    })));
+    return issues.some(issue => issueState(issue, decisions.get(issue.id), issueRefs(issue, linked), pulls) !== "confirmed");
   }
 
   return {
@@ -451,15 +582,17 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       if (entry.item.error || !entry.plan) return { error: entry.item.error };
       if (error) return { error };
       const plan = entry.plan;
+      const pullReviews = entry.pullReviews ?? [];
+      const pullReviewError = !pullReviews.length && typeof entry.reviewFile === "string" ? entry.reviewFile : undefined;
       try {
         const phases: PhasePreview[] = plan.phases.map(({ id, title }) => {
           const phase = phaseSequence(plan, entry.phases, id).at(-1)!;
           const tests = phase.tests ?? (plan.phases.length === 1 ? plan.review.tests : undefined);
           return { id, title, summary: phase.summary, changes: phase.changes.map(({ id, reason }) => ({ id, reason })), tests };
         });
-        return { review: plan.review, phases, pullReviews: entry.pullReviews, planVersion: entry.planVersion };
+        return { review: plan.review, phases, pullReviews, pullReviewError, planVersion: entry.planVersion };
       } catch (error) {
-        return { error: (error as Error).message };
+        return { error: (error as Error).message, pullReviews, pullReviewError };
       }
     },
     async preparation(key, id, phaseId) {
@@ -470,10 +603,78 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const file = entry.reviewFile;
       if (!file || typeof file === "string" || file.planVersion !== entry.planVersion ||
           !references(entry).some(linked => pullKey(linked) === pullKey(ref))) return;
-      const review = file.reviews.find(candidate => pullKey(candidate) === pullKey(ref));
+      let review = file.reviews.find(candidate => pullKey(candidate) === pullKey(ref));
       if (!review) return;
+      if (review.status === "pass" && file.schemaVersion === 3) {
+        const issues = file.issues.filter(issue => issue.pulls.some(pull => pullKey(pull) === pullKey(ref)));
+        const pending = await pendingIssues(entry, issues);
+        const { entry: latest } = await currentTask(key, id);
+        if (latest.reviewDigest !== entry.reviewDigest || latest.completionVersion !== entry.completionVersion) return;
+        if (pending) {
+          review = { ...review, status: "hold", reason: "연결된 PR 쟁점의 합의나 최신 검증 근거를 확인하지 못했습니다.",
+            nextAction: "상위 작업의 PR 검토 탭에서 연결된 쟁점을 확인해 주세요." };
+        }
+      }
       const prepared = taskPreparation(entry, folder, id, reviewPhase(entry, ref));
       return { review, prepared, planVersion: file.planVersion };
+    },
+    async reviewChat(target, selection) {
+      if (target.phaseId !== undefined || selection.taskId !== target.id || selection.taskKey !== target.key) {
+        throw new Error("강조한 PR은 같은 상위 작업 대화에서 확인해 주세요.");
+      }
+      const { entry } = await currentTask(target.key, target.id);
+      const file = entry.reviewFile;
+      if (!file || typeof file === "string" || file.schemaVersion !== 3) {
+        throw new Error("강조한 PR의 최신 검토 기록을 열고 다시 보내 주세요.");
+      }
+      const pull = pullKey(selection);
+      const decisions = issueDecisions(entry);
+      const reviewed: ReviewChatContext["reviewed"] = [];
+      const decisionRefs: ReviewChatContext["decisions"] = [];
+      for (const id of selection.issueIds) {
+        const issue = file.issues.find(issue => issue.id === id);
+        const ref = issue?.pulls.find(ref => pullKey(ref) === pull);
+        if (!ref || ref.head !== (selection.issueHeads?.find(item => item.id === id)?.head ?? selection.head)) {
+          throw new Error("강조한 PR과 당시 쟁점 기준을 검토 기록에서 찾을 수 없습니다. PR 탭을 다시 열어 주세요.");
+        }
+        reviewed.push({ ...ref, issueId: id });
+        const decision = decisions.get(id);
+        if (decision) decisionRefs.push({ id, phaseId: decision.phaseId, file: decision.file, changeId: decision.changeId });
+      }
+      const remote = await currentPull(root, selection).catch(() => undefined);
+      const { entry: latest } = await currentTask(target.key, target.id);
+      if (latest.reviewDigest !== entry.reviewDigest || latest.completionVersion !== entry.completionVersion) {
+        throw new Error("작업 계획이나 PR 검토 기록이 바뀌었습니다. PR 탭을 다시 열어 주세요.");
+      }
+      const current = remote && { head: remote.head, base: remote.base, baseRef: remote.baseRef, merge: remote.merge };
+      return { reviewed, current, issueIds: selection.issueIds, decisions: decisionRefs };
+    },
+    async issueSource(key, id, selection) {
+      const { entry } = await currentTask(key, id);
+      const file = entry.reviewFile;
+      if (!file || typeof file === "string" || file.schemaVersion !== 3) return;
+      const issue = file.issues.find(issue => issue.id === selection.issueId);
+      const ref = pullKey(selection);
+      const evidence = issue?.evidence.find(item => item.kind === "source" && pullKey(item) === ref &&
+        item.path === selection.path && item.line === selection.line);
+      if (!evidence || evidence.kind !== "source" || !issue?.pulls.some(pull => pullKey(pull) === ref && pull.head === selection.head)) return;
+      return { head: selection.head, source: { path: evidence.path, line: evidence.line } };
+    },
+    async completionReview(key, id, merged) {
+      const { entry } = await currentTask(key, id);
+      const file = entry.reviewFile;
+      if (!file) return { digest: null };
+      if (typeof file === "string") return { digest: entry.reviewDigest ?? null, state: entry.reviewState,
+        error: "PR 검토 기록을 확인할 수 없습니다. 작업을 보존했습니다. worldmap-pr-review.json을 확인해 주세요." };
+      if (file.schemaVersion !== 3) return { digest: entry.reviewDigest! };
+      const pending = await pendingIssues(entry, file.issues, merged);
+      const { entry: latest } = await currentTask(key, id);
+      if (latest.reviewDigest !== entry.reviewDigest || latest.completionVersion !== entry.completionVersion) {
+        throw new Error("확인하는 동안 검토 기록이나 계획이 바뀌었습니다. 최신 기록을 확인해 주세요.");
+      }
+      return { digest: entry.reviewDigest!, state: entry.reviewState, error: pending
+        ? "미해결 PR 쟁점이 있어 작업을 보존했습니다. 상위 작업의 PR 검토 탭에서 합의와 최신 검증 근거를 확인해 주세요."
+        : undefined };
     },
     async completion(key, id, phaseId) {
       const { entry, prepared } = await preparation(key, id, phaseId);
@@ -500,7 +701,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const requiredPulls = [...pullSlots.values()].map(planSource).sort();
       const relinkVersion = createHash("sha256").update(planSource([prepared.planVersion, requiredPulls])).digest("hex");
       const planPhases = entry.plan!.phases.filter(phase => phaseId === undefined || phase.id === phaseId);
-      return { ...prepared, phaseId, relinkVersion, completionVersion: scoped
+      return { ...prepared, phaseId, relinkVersion, reviewState: entry.reviewState, completionVersion: scoped
         ? createHash("sha256").update(planSource([prepared.planVersion, linked])).digest("hex")
         : entry.completionVersion!,
         references: linked, summary: scoped ? { changes: [planPhases[0].title], locations: [] } : entry.item.summary,

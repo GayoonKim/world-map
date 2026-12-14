@@ -227,7 +227,7 @@ async function handle(line, client) {
       if (taskPlan && !phaseContext) {
         assert.match(text, /phases에 연결된 최신 세부 계획 파일을 읽고/);
         assert.match(text, /worldmap-pr-review\.json에서 해당 저장소와 PR 번호/);
-        assert.match(text, /세부 계획 파일의 해당 changes\[\]\.reason에 확정한 동작/);
+        assert.match(text, /세부 계획 파일 하나의 해당 changes\[\]\.issueDecisions에 쟁점 ID/);
         assert.match(text, /확정한 결정들을 한 번에 처리해 달라는 구현 요청/);
       }
       if (thread.cwd !== project) {
@@ -235,8 +235,10 @@ async function handle(line, client) {
         assert.match(text, / phases에 나열된 모든 세부 계획/);
         assert.match(text, /하나라도 병합되지 않았다면 계획과 작업 공간을 보존/);
       }
-      await record({ method, threadId: thread.id });
-      respond({});
+      await record({ method, threadId: thread.id, ...(await control("record-review-instructions") ? { text } : {}) });
+      if (text.includes("강조한 PR 문맥 {") && await control("review-instructions-unavailable")) {
+        send({ id, error: { code: -32601, message: "검증용 문맥 전달 오류" } });
+      } else respond({});
     } else if (method === "turn/start") {
       const thread = threads[params.threadId];
       assert.ok(thread);

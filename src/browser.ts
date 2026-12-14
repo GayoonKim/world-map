@@ -3,9 +3,8 @@ import type { ChatFlowDelivery } from "./chat-flow.js";
 import { focusFlowOverview, resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
 import { showChat } from "./chat-browser.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
-import { showTaskPreviews } from "./task-browser.js";
+import { showTaskPreviews, type ReviewSourceTarget } from "./task-browser.js";
 import type { TaskItem } from "./plan.js";
-import type { ReviewView } from "./pr-review.js";
 import { showWorldMap } from "./world-map-browser.js";
 
 const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -339,9 +338,14 @@ function revealMapNode(repository: string, node: string): boolean {
   return worldMap.reveal(repository, node);
 }
 
-async function openRelatedCode(task: TaskItem, review: ReviewView, trigger: HTMLButtonElement): Promise<void> {
+async function openRelatedCode(task: TaskItem, review: ReviewSourceTarget, trigger: HTMLButtonElement): Promise<void> {
   const params = new URLSearchParams({ task: task.key, id: task.id ?? "", pullRepository: review.repository,
     pull: String(review.number), head: review.head ?? "" });
+  if (review.issueId && review.source) {
+    params.set("issue", review.issueId);
+    params.set("path", review.source.path);
+    params.set("line", String(review.source.line));
+  }
   const destination = await request<SourceLocation & { repository: string; node: string; publication: string }>(
     `/api/task-pr-source?${params}`);
   if (!trigger.isConnected) return;
@@ -686,8 +690,9 @@ const events = new EventTarget();
 showPanels(events);
 showSidebarTabs();
 const selectChat = showChat(events, graphFetch, () => Object.fromEntries(
-  view.repositories.flatMap(({ repository, publication }) => publication ? [[repository.id, publication]] : [])));
-const updateTaskRepositories = showTaskPreviews(events, selectChat, graphFetch, openRelatedCode);
+  view.repositories.flatMap(({ repository, publication }) => publication ? [[repository.id, publication]] : [])),
+  () => reviewContext());
+const { updateTaskRepositories, reviewContext } = showTaskPreviews(events, selectChat, graphFetch, openRelatedCode);
 events.addEventListener("chat-flow-result", event => {
   const delivery = (event as CustomEvent<ChatFlowDelivery>).detail;
   const resolved = resolveFlowGraph(view, delivery);

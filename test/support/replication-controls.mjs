@@ -108,12 +108,23 @@ const receiptGate = process.env.WORLDMAP_TEST_RECEIPT_GATE;
 const pullDigestGate = process.env.WORLDMAP_TEST_PULL_DIGEST_GATE;
 if ((receiptGate || pullDigestGate) && process.argv[1]?.endsWith("/server.js")) {
   const module = `export * from "node:fs/promises";
-    import { access, readFile, rename as move } from "node:fs/promises";
+    import { access, readFile, rename as move, writeFile } from "node:fs/promises";
+    import { setTimeout as wait } from "node:timers/promises";
+    const fileIsParked = async path => (await readFile(path, "utf8").catch(() => undefined)) === "park-cleaning";
     export async function rename(from, to) {
       const record = JSON.parse(await readFile(from, "utf8"));
       const blockedState = ${JSON.stringify(receiptGate)}
         ? await readFile(${JSON.stringify(receiptGate)}, "utf8").catch(() => undefined) : undefined;
-      if (blockedState && record.state === blockedState) {
+      if (blockedState === "park-cleaning" && record.state === "cleaning" && record.phaseId === undefined) {
+        await move(from, to);
+        const gate = ${JSON.stringify(receiptGate)};
+        await writeFile(gate + ".entered", "");
+        const deadline = Date.now() + 8_000;
+        while (await fileIsParked(gate) && Date.now() < deadline) await wait(20);
+        return;
+      }
+      if (blockedState && (record.state === blockedState ||
+          blockedState === "parent-completed" && record.state === "completed" && record.phaseId === undefined)) {
         throw new Error("검증용 완료 기록 저장 실패");
       }
       if (record.state === "waiting" && record.pulls?.length === 2 && ${JSON.stringify(pullDigestGate)} &&

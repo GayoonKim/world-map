@@ -260,6 +260,7 @@ const completion = remoteCompletion(config, () => tasks, {
       entry.database?.commit === published.tip && await cleanBranch(entry.state.path, entry.remote).catch(() => "") === published.tip;
   },
   cleanup: preparation.inspectCleanup,
+  alreadyRemoved: preparation.alreadyRemoved,
   remove: preparation.removePrepared,
   changed: (key, id) => emitEvent("remote-completion", { key, id }),
 });
@@ -795,29 +796,44 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
         throw new RequestError(400, "작업에 연결된 PR을 지정해 주세요.");
       }
       const ref = { repository: repository.toLowerCase(), number };
-      const readContext = () => catalog.review(key, id, ref).catch(error => { throw new RequestError(409, (error as Error).message); });
-      const stale = () => new RequestError(409, "최신 작업 계획과 연결된 PR의 판정을 저장해 주세요.");
-      const context = await readContext();
-      if (!context) throw stale();
-      const { review, prepared } = context;
-      const remote = await currentPull(project, ref).catch(error => { throw new RequestError(409, (error as Error).message); });
-      if (!remote.open || remote.draft || !matchesPull(review, remote)) {
-        throw new RequestError(409, "검토 가능한 PR의 최신 커밋과 기준 브랜치를 다시 판정해 주세요.");
-      }
-      if (route === "/api/task-pr-review") {
-        const { planVersion } = context;
-        const approved = review.status === "pass" && (await preparation.view(prepared)).status === "ready";
-        const latest = await readContext();
-        if (!latest || latest.planVersion !== planVersion || latest.prepared.planVersion !== prepared.planVersion ||
-            JSON.stringify(latest.review) !== JSON.stringify(review)) {
-          throw stale();
-        }
-        json(response, 200, { review, planVersion, approved });
-        return;
-      }
       const requestedHead = url.searchParams.get("head");
-      if (review.status === "pass" || !review.source || review.head !== requestedHead) {
-        throw new RequestError(409, "검토한 코드 위치가 바뀌었습니다. 최신 PR 검토를 확인해 주세요.");
+      const issueId = url.searchParams.get("issue");
+      let source: { head: string; source: { path: string; line: number } };
+      if (route === "/api/task-pr-source" && issueId !== null) {
+        const path = url.searchParams.get("path");
+        const line = Number(url.searchParams.get("line"));
+        if (!path || !requestedHead || !Number.isSafeInteger(line) || line < 1) {
+          throw new RequestError(400, "검토한 코드 위치를 확인해 주세요.");
+        }
+        const issue = await catalog.issueSource(key, id, { ...ref, head: requestedHead, issueId, path, line })
+          .catch(error => { throw new RequestError(409, (error as Error).message); });
+        if (!issue) throw new RequestError(409, "검토한 코드 위치를 찾을 수 없습니다. 검토 커밋의 코드 링크를 이용해 주세요.");
+        source = issue;
+      } else {
+        const readContext = () => catalog.review(key, id, ref).catch(error => { throw new RequestError(409, (error as Error).message); });
+        const stale = () => new RequestError(409, "최신 작업 계획과 연결된 PR의 판정을 저장해 주세요.");
+        const context = await readContext();
+        if (!context) throw stale();
+        const { review, prepared } = context;
+        const remote = await currentPull(project, ref).catch(error => { throw new RequestError(409, (error as Error).message); });
+        if (!remote.open || remote.draft || !matchesPull(review, remote)) {
+          throw new RequestError(409, "검토 가능한 PR의 최신 커밋과 기준 브랜치를 다시 판정해 주세요.");
+        }
+        if (route === "/api/task-pr-review") {
+          const { planVersion } = context;
+          const approved = review.status === "pass" && (await preparation.view(prepared)).status === "ready";
+          const latest = await readContext();
+          if (!latest || latest.planVersion !== planVersion || latest.prepared.planVersion !== prepared.planVersion ||
+              JSON.stringify(latest.review) !== JSON.stringify(review)) {
+            throw stale();
+          }
+          json(response, 200, { review, planVersion, approved });
+          return;
+        }
+        if (review.status === "pass" || !review.source || review.head !== requestedHead) {
+          throw new RequestError(409, "검토한 코드 위치가 바뀌었습니다. 최신 PR 검토를 확인해 주세요.");
+        }
+        source = { head: review.head, source: review.source };
       }
       for (const candidate of repositories.values()) {
         const { database, rootIdentity } = candidate;
@@ -825,7 +841,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
         const remoteName = candidate.remote?.repository ?? githubRepository(
           await git(candidate.state.path, "config", "--get", "remote.origin.url").catch(() => ""));
         if (remoteName !== ref.repository) continue;
-        const location = review.source;
+        const location = source.source;
         const file = await readPublished(database, async path =>
           (await readGraph(path)).nodes.find(node => node.kind === "file" && node.path === location.path));
         if (!file) continue;
@@ -834,9 +850,9 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
           sourcePath: candidate.state.path, rootIdentity,
         })).catch(() => undefined);
         if (!result || !("source" in result) || !result.source || result.source === "missing" ||
-            !await matchesReviewSource(candidate, review.head, result.source) || candidate.database !== database || candidate.state.watch) continue;
+            !await matchesReviewSource(candidate, source.head, result.source) || candidate.database !== database || candidate.state.watch) continue;
         json(response, 200, { repository: candidate.state.id, publication: database.publication, node: file.id,
-          head: review.head, line: location.line });
+          head: source.head, line: location.line });
         return;
       }
       throw new RequestError(409, "검토한 커밋과 일치하는 원문을 지도에서 찾을 수 없습니다. GitHub에서 변경 파일을 확인해 주세요.");
@@ -884,7 +900,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   }
   if (route === "/api/chat" && (request.method === "GET" || request.method === "POST")) {
     if (!chats) throw new RequestError(404, "이 실행에서 Codex 대화가 열려 있지 않습니다.");
-    await handleChatRequest(chats, tasks?.chatTarget, tasks?.root, url, request, response);
+    await handleChatRequest(chats, tasks, tasks?.root, url, request, response);
     return;
   }
   if (request.method === "POST" && route === "/api/chat-connection") {
