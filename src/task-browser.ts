@@ -2,7 +2,9 @@ import { showFloatingWindow } from "./source-window-browser.js";
 import type { CompletedTask, PhasePreview, TaskItem, TaskList, TaskPreview,
   TaskReview, TaskReviewAlternative } from "./plan.js";
 
-import type { ReviewView } from "./pr-review.js";
+import type { IssueView, ReviewChatSelection, ReviewView } from "./pr-review.js";
+
+export type ReviewSourceTarget = Pick<ReviewView, "repository" | "number" | "head" | "source"> & { issueId?: string };
 
 const statusText = { review: "리뷰 필요", hold: "검증 보류" } as const;
 
@@ -91,8 +93,8 @@ function renderReviewTable(candidates: ReviewTableOption[]): HTMLElement {
 
 export function showTaskPreviews(
   events: EventTarget, selectChat: (task?: TaskItem, reviewedPlan?: string, phaseId?: string) => void, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
-  openRelatedCode: (task: TaskItem, review: ReviewView, trigger: HTMLButtonElement) => Promise<void>,
-): (names: Map<string, string>) => void {
+  openRelatedCode: (task: TaskItem, review: ReviewSourceTarget, trigger: HTMLButtonElement) => Promise<void>,
+) {
   const navigation = get("task-list");
   const back = get<HTMLButtonElement>("show-base-map");
   const base = get("base-map");
@@ -135,6 +137,7 @@ export function showTaskPreviews(
   let activeTab = planTab;
   let renderedPullReviews = "";
   let highlightedReview: string | undefined;
+  let highlightedContext: ReviewChatSelection | undefined;
 
   function showTab(next: HTMLButtonElement): void {
     activeTab = next;
@@ -265,7 +268,7 @@ export function showTaskPreviews(
     }));
     setTabHidden(testsTab, selectedPhase === undefined);
     showTests(phase);
-    showPullReviews(task, preview?.pullReviews ?? []);
+    showPullReviews(task, preview?.pullReviews ?? [], preview?.pullReviewError);
     const review = preview?.review;
     get("task-review").hidden = selectedPhase !== undefined || !review;
     if (!review) return;
@@ -356,15 +359,28 @@ export function showTaskPreviews(
     return action;
   }
 
-  function showPullReviews(task: TaskItem, reviews: ReviewView[]): void {
+  function showPullReviews(task: TaskItem, reviews: ReviewView[], error?: string): void {
     setTabHidden(prTab, selectedPhase !== undefined || !task.reviewStatus);
     const taskKey = taskViewKey(task);
-    const rendered = JSON.stringify([taskKey, reviews]);
+    const rendered = JSON.stringify([taskKey, reviews, error]);
     if (rendered === renderedPullReviews) return;
     renderedPullReviews = rendered;
     const list = get("task-pr-reviews");
+    if (error) {
+      highlightedReview = highlightedContext = undefined;
+      const message = codeMessage();
+      message.textContent = `PR 검토 기록을 확인해 주세요. ${error}`;
+      message.hidden = false;
+      list.replaceChildren(message);
+      return;
+    }
     const reviewKeys = reviews.map(({ repository, number }) => JSON.stringify([taskKey, repository, number]));
-    if (highlightedReview && !reviewKeys.includes(highlightedReview)) highlightedReview = undefined;
+    if (highlightedReview) {
+      const highlighted = reviews[reviewKeys.indexOf(highlightedReview)];
+      if (!highlighted || JSON.stringify(selectionFor(task, highlighted)) !== JSON.stringify(highlightedContext)) {
+        highlightedReview = highlightedContext = undefined;
+      }
+    }
     replaceNavigation(list, reviews.map((review, index) => {
       const key = reviewKeys[index];
       const id = `task-pr-review-${index}`;
@@ -402,6 +418,7 @@ export function showTaskPreviews(
         previous?.querySelector(".task-pr-highlight")?.setAttribute("aria-pressed", "false");
         const active = highlightedReview !== key;
         highlightedReview = active ? key : undefined;
+        highlightedContext = active ? selectionFor(task, review) : undefined;
         article.toggleAttribute("data-highlighted", active);
         highlight.setAttribute("aria-pressed", String(active));
       });
@@ -410,9 +427,10 @@ export function showTaskPreviews(
         if (window.getSelection()?.isCollapsed === false) return;
         highlight.click();
       });
-      const facts: [string, string][] = [["문제", review.reason]];
+      const facts: [string, string][] = [];
+      if (review.reason) facts.push(["문제", review.reason]);
       if (review.discussion) facts.push(["논의할 점", review.discussion]);
-      facts.push([review.status === "review" ? "논의할 점" : "다음 조치", review.nextAction]);
+      if (review.nextAction) facts.push([review.status === "review" ? "논의할 점" : "다음 조치", review.nextAction]);
       if (review.owner) facts.push(["담당 역할", review.owner]);
       const actions = document.createElement("div");
       actions.className = "task-pr-actions";
@@ -422,31 +440,111 @@ export function showTaskPreviews(
       if (review.log) {
         actions.append(reviewAction(reviewLink("검사 로그 보기", review.log), "GitHub Actions 실행 상세, 새 탭", `${id}-log`));
       }
-      const message = document.createElement("p");
-      message.className = "message task-error";
-      message.setAttribute("role", "status");
-      message.hidden = true;
-      if (review.source) {
-        const source = document.createElement("button");
-        source.type = "button";
-        source.textContent = "관련 코드 보기";
-        source.addEventListener("click", async () => {
-          message.hidden = true;
-          source.disabled = true;
-          try {
-            await openRelatedCode(task, review, source);
-          } catch (error) {
-            message.textContent = (error as Error).message;
-            message.hidden = false;
-          } finally {
-            source.disabled = false;
-          }
-        });
-        actions.append(reviewAction(source, "World Map 코드 지도와 원문", `${id}-source`));
+      article.append(highlight, meta, heading);
+      if (facts.length) article.append(reviewFacts(facts));
+      if (review.issues?.length) {
+        const issues = document.createElement("div");
+        issues.className = "task-pr-issues";
+        for (const [index, issue] of review.issues.entries()) issues.append(issueSection(task, issue, `${id}-issue-${index}`));
+        article.append(issues);
       }
-      article.append(highlight, meta, heading, reviewFacts(facts), actions, message);
+      const message = codeMessage();
+      if (review.source) actions.append(codeAction(task, review, message, `${id}-source`));
+      article.append(actions, message);
       return article;
     }));
+  }
+
+  function codeMessage(): HTMLParagraphElement {
+    const message = document.createElement("p");
+    message.className = "message task-error";
+    message.setAttribute("role", "status");
+    message.hidden = true;
+    return message;
+  }
+
+  function codeAction(task: TaskItem, review: ReviewSourceTarget, message: HTMLParagraphElement, id: string): HTMLElement {
+    const source = document.createElement("button");
+    source.type = "button";
+    source.textContent = "관련 코드 보기";
+    source.addEventListener("click", async () => {
+      message.hidden = true;
+      source.disabled = true;
+      try {
+        await openRelatedCode(task, review, source);
+      } catch (error) {
+        message.textContent = review.issueId
+          ? "지도에서 같은 커밋을 열 수 없습니다. 검토 커밋의 코드 링크를 이용해 주세요."
+          : (error as Error).message;
+        message.hidden = false;
+      } finally {
+        source.disabled = false;
+      }
+    });
+    return reviewAction(source, "World Map 코드 지도와 원문", id);
+  }
+
+  function issueSection(task: TaskItem, issue: IssueView, id: string): HTMLElement {
+    const status = {
+      decision: undefined, verification: "검증 근거 필요", stale: "최신 기준 검증 필요",
+      failed: "검증 조치 필요", confirmed: "검증 확인",
+    }[issue.state];
+    const section = document.createElement("section");
+    section.className = "task-pr-issue";
+    section.dataset.issueId = issue.id;
+    const heading = document.createElement("h3");
+    heading.textContent = issue.question;
+    heading.id = `${id}-question`;
+    section.setAttribute("aria-labelledby", heading.id);
+    if (issue.decision) {
+      const check = document.createElement("span");
+      check.className = "task-pr-agreement";
+      check.setAttribute("role", "img");
+      check.setAttribute("aria-label", "합의됨");
+      check.textContent = "✓";
+      heading.prepend(check);
+    }
+    const facts = reviewFacts(status ? [["문제", issue.observation], ["검증", status]] : [["문제", issue.observation]]);
+    const actions = document.createElement("div");
+    actions.className = "task-pr-actions";
+    const message = codeMessage();
+    const evidence = [...issue.evidence.map(item => ({ item, verification: false })),
+      ...(issue.verificationEvidence ?? []).map(item => ({ item, verification: true }))];
+    for (const [index, { item, verification }] of evidence.entries()) {
+      const key = `${id}-evidence-${index}`;
+      if (item.kind === "source" && item.head) {
+        const path = item.path.split("/").map(encodeURIComponent).join("/");
+        const url = `https://github.com/${item.repository}/blob/${item.head}/${path}#L${item.line}`;
+        if (!verification) {
+          const target = { repository: item.repository, number: item.number, head: item.head, issueId: issue.id,
+            source: { path: item.path, line: item.line } };
+          actions.append(codeAction(task, target, message, `${key}-map`));
+        }
+        actions.append(reviewAction(reviewLink(verification ? "검증 커밋의 코드" : "검토 커밋의 코드", url),
+          `${item.path}:${item.line}, 새 탭`, key));
+      } else if (item.kind === "log") {
+        actions.append(reviewAction(reviewLink(verification ? "기록된 검증 로그" : "검토 근거 로그", item.url),
+          "GitHub Actions 실행 상세, 새 탭", key));
+      } else if (item.kind === "artifact") {
+        const path = document.createElement("small");
+        path.textContent = `${verification ? "검증 결과" : "검토 근거"} 파일 ${item.path}`;
+        actions.append(path);
+      }
+    }
+    section.append(heading, facts, actions, message);
+    return section;
+  }
+
+  function selectionFor(task: TaskItem, review: ReviewView): ReviewChatSelection | undefined {
+    const issueHeads = review.issues?.map(({ id, head }) => ({ id, head }));
+    if (!task.id || !issueHeads?.length) return;
+    return { taskKey: task.key, taskId: task.id, repository: review.repository, number: review.number,
+      head: issueHeads[0].head, issueIds: issueHeads.map(issue => issue.id), issueHeads };
+  }
+
+  function reviewContext(): ReviewChatSelection | undefined {
+    if (!selected?.id || selected.error || selectedPhase !== undefined) return;
+    return highlightedContext;
   }
 
   function listView(): void {
@@ -462,6 +560,8 @@ export function showTaskPreviews(
     }
     const expanded = new Map(Array.from(navigation.querySelectorAll("details"), group =>
       [group.querySelector("summary")?.dataset.navigationKey, group.open]));
+    const expandedTasks = new Set(Array.from(navigation.querySelectorAll<HTMLElement>("details.task-folder[open]"),
+      group => group.dataset.taskKey));
     replaceNavigation(navigation, Array.from(groups, ([repository, tasks]) => {
       const entry = document.createElement("li");
       const folder = document.createElement("details");
@@ -477,8 +577,9 @@ export function showTaskPreviews(
         taskFolder.className = "task-folder";
         const taskHeading = document.createElement("summary");
         const taskKey = taskViewKey(task);
+        taskFolder.dataset.taskKey = taskKey;
         taskHeading.dataset.navigationKey = JSON.stringify([repository, taskKey]);
-        taskFolder.open = expanded.get(taskHeading.dataset.navigationKey) ?? false;
+        taskFolder.open = expanded.get(taskHeading.dataset.navigationKey) ?? expandedTasks.has(taskKey);
         taskHeading.title = task.title;
         const sameTask = selected !== undefined && taskViewKey(selected) === taskKey;
         if (sameTask && selectedPhase === undefined) taskHeading.setAttribute("aria-current", "true");
@@ -532,6 +633,8 @@ export function showTaskPreviews(
   function close(): void {
     selected = undefined;
     selectedPhase = undefined;
+    highlightedReview = highlightedContext = undefined;
+    renderedPullReviews = "";
     selectChat();
     previewRequest++;
     taskMap.hidden = back.hidden = true;
@@ -551,6 +654,10 @@ export function showTaskPreviews(
   }
 
   function open(task: TaskItem, phaseId?: string): void {
+    if (!selected || taskViewKey(selected) !== taskViewKey(task) || selectedPhase !== phaseId) {
+      highlightedReview = highlightedContext = undefined;
+      renderedPullReviews = "";
+    }
     selected = task;
     selectedPhase = phaseId;
     const key = taskViewKey(task);
@@ -582,6 +689,12 @@ export function showTaskPreviews(
         cache.set(key, { revision, preview: result });
         showPlan();
         selectChat(task, result.planVersion, phaseId);
+      } else if (result.pullReviews !== undefined) {
+        const old = cache.get(key)?.preview;
+        cache.set(key, { revision: cached?.revision ?? -1, preview: {
+          ...old, pullReviews: result.pullReviews, pullReviewError: result.pullReviewError,
+        } });
+        showPlan();
       }
       if (result.error) showError(result.error);
       else notice.textContent = "";
@@ -630,9 +743,10 @@ export function showTaskPreviews(
     spinner.hidden = true;
   });
   events.addEventListener("tasks", () => void refresh());
-  return (names) => {
+  const updateTaskRepositories = (names: Map<string, string>) => {
     if (names.size === repositoryNames.size && Array.from(names).every(([id, name]) => repositoryNames.get(id) === name)) return;
     repositoryNames = names;
     listView();
   };
+  return { updateTaskRepositories, reviewContext };
 }

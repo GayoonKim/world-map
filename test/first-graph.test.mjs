@@ -15,6 +15,7 @@ import { chromium } from "playwright-core";
 import { matchHttp } from "../dist/group.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
+import { issueCriteria } from "../dist/pr-review.js";
 import { analyzeSwift, collectSwiftFacts, resolveSwiftGraph } from "../dist/swift.js";
 import { startEventStreamProxy } from "./support/event-stream-proxy.mjs";
 
@@ -4024,6 +4025,12 @@ test("단계별 PR은 Chrome에서 다른 작업 공간을 사용하고 병합�
   after.unshift(() => browser.close());
   const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1280, height: 850 } });
   page.setDefaultTimeout(8_000);
+  let registerRepositories;
+  const groupReady = new Promise(resolve => { registerRepositories = resolve; });
+  await page.route("**/api/group", async route => {
+    await groupReady;
+    await route.continue();
+  });
   await page.goto(server.url);
   await showTasks(page);
   const parent = taskFolders(page, task.title).locator("summary");
@@ -4042,7 +4049,15 @@ test("단계별 PR은 Chrome에서 다른 작업 공간을 사용하고 병합�
     await input.fill(text);
     await input.press("Enter");
   };
-  await parent.click();
+  try {
+    await page.locator('#task-list details[data-repository=""] .task-folder').waitFor();
+    await parent.click();
+    await first.waitFor();
+  } finally {
+    registerRepositories();
+  }
+  await page.locator('#task-list details[data-repository="photo-repo"] .task-folder[open]').waitFor();
+  await first.waitFor();
   await send("전체 범위 준비 검증");
   await messages.getByText("이 작업의 전용 공간을 준비했습니다.", { exact: true }).waitFor();
   for (const id of [phase.id, result.id]) {
@@ -5186,3 +5201,281 @@ const delay = require("node:timers/promises").setTimeout;
     await pending.catch(() => undefined);
   }
 });
+
+for (const delivery of ["shared", "separate"]) {
+  test(`Chrome에서 v3 미해결 쟁점은 ${delivery} 마무리와 재시작 중 계획을 보존한다`, { timeout: 65_000 }, async t => {
+    const { root, project, repository, after } = await makeFixture(t);
+    const git = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], {
+      env: gitEnvironment, encoding: "utf8", timeout: 12_000,
+    }).trim();
+    git(repository, "add", ".");
+    git(repository, "-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid",
+      "commit", "--quiet", "--no-gpg-sign", "-m", "재전송 기준");
+    git(repository, "branch", "-M", "main");
+    const baseCommit = git(repository, "rev-parse", "HEAD");
+    const bare = join(root, "origin.git");
+    git(root, "init", "--quiet", "--bare", bare);
+    git(repository, "push", "--quiet", bare, "HEAD:refs/heads/main");
+    const name = "worldmap-fixture/photos";
+    const remote = "https://github.com/" + name + ".git";
+    git(repository, "remote", "add", "origin", remote);
+    git(repository, "config", "url.file://" + bare + ".insteadOf", remote);
+
+    const { environment, protocol } = await setupCodexFixture(root, after);
+    environment.WORLDMAP_TEST_COMPLETION_TICK = "1";
+    const gate = join(root, "receipt-gate");
+    environment.WORLDMAP_TEST_RECEIPT_GATE = gate;
+    await installPullCli(root);
+    const taskRoot = join(root, "tasks");
+    const folder = join(taskRoot, "photo");
+    const config = join(project, ".worldmap");
+    await mkdir(folder, { recursive: true });
+    await mkdir(config);
+    await writeFile(join(config, "repository.json"), JSON.stringify({
+      id: "photo-repo", path: repository, remote: { repository: name, branch: "main" },
+    }));
+    const { task, phase } = photoPlan();
+    task.delivery = delivery;
+    task.workspaces[0].repositoryId = "photo-repo";
+    task.implementation = [{ workspace: "app", baseCommit }];
+    const secondPhase = { id: "message", title: "메시지 전송", file: "worldmap-plan-message.json", dependsOn: [] };
+    task.phases.push(secondPhase);
+    const bases = [1, 2].map(number => ({ repository: name, number, head: baseCommit, base: baseCommit, baseRef: "main" }));
+    const refs = bases.map(({ repository, number }) => ({ repository, number }));
+    const issue = { id: "reuse-upload", observation: "메시지 전송 오류 뒤 사진이 다시 올라갑니다.",
+      question: "기존 업로드 ID를 쓸까요?", pulls: bases,
+      evidence: [{ kind: "source", ...refs[0], path: callerPath, line: callerLine }] };
+    const decision = { id: issue.id, behavior: "다시 전송할 때 기존 사진을 씁니다.",
+      acceptance: [{ text: "사진을 한 번만 올립니다." }] };
+    phase.changes[0].pullRequests = [refs[0]];
+    if (delivery === "shared") phase.changes[0].issueDecisions = [decision];
+    const mainFile = join(folder, "worldmap-task.json");
+    const phaseFile = join(folder, task.phases[0].file);
+    const secondFile = join(folder, secondPhase.file);
+    const reviewFile = join(folder, "worldmap-pr-review.json");
+    const pullState = Object.fromEntries(bases.map(basis => [basis.number, {
+      number: basis.number, url: "https://github.com/" + name + "/pull/" + basis.number, state: "MERGED",
+      mergedAt: "2026-12-10T00:00:00Z", baseRefName: "main", headRefOid: baseCommit, baseSha: baseCommit,
+      mergeCommit: { oid: baseCommit }, reviewDecision: "APPROVED",
+    }]));
+    await writeFile(join(root, "pulls.json"), JSON.stringify(pullState));
+    await writeFile(mainFile, JSON.stringify(task));
+    await writeFile(phaseFile, JSON.stringify(phase));
+    await writeFile(secondFile, JSON.stringify({ id: secondPhase.id, summary: "기존 사진으로 메시지를 보냅니다.",
+      changes: [{ id: "message", reason: "메시지 전송을 재시도합니다.", pullRequests: [refs[1]] }] }));
+
+    const flags = ["--codex-chat", "--tasks-dir", taskRoot];
+    let server = await startServer(project, environment, flags);
+    after.push(() => server.stop());
+    const browser = await chromium.launch({ executablePath: chrome, headless: true });
+    after.unshift(() => browser.close());
+    const page = await browser.newPage({ baseURL: server.url, viewport: { width: 1280, height: 850 } });
+    page.setDefaultTimeout(8_000);
+    const reviewBase = { schemaVersion: 3, planVersion: "0".repeat(64), reviews: [] };
+    const saveIssues = issues => atomicSave(reviewFile, JSON.stringify({ ...reviewBase, issues }));
+    if (delivery === "shared") await saveIssues([issue]);
+    else await writeFile(reviewFile, "{");
+
+    async function showTask() {
+      await page.goto(server.url);
+      await showTasks(page);
+      await openTask(page, task.title);
+    }
+    await showTask();
+    const preparation = "/api/task-preparation?" + new URLSearchParams({ task: "photo", id: task.id });
+    const prepared = await page.request.get(preparation).then(response => response.json());
+    reviewBase.planVersion = prepared.planVersion;
+    const visible = page.getByRole("tab", { name: "PR 검토" });
+    const panel = page.getByRole("tabpanel", { name: "PR 검토" });
+    async function openReviewCard() {
+      await visible.click();
+      await panel.getByRole("heading", { name: issue.question }).waitFor();
+      assert.equal(await panel.locator(".task-tab-entry").count(), 1, "모두 병합된 쟁점은 마지막 PR 카드에 남습니다.");
+      assert.equal(await panel.getByRole("img", { name: "합의됨" }).count(), delivery === "shared" ? 1 : 0);
+    }
+    if (delivery === "shared") await openReviewCard();
+    const chat = page.locator("#chat-input");
+    const send = async text => {
+      await page.locator("#chat-main-thread").waitFor();
+      const response = page.waitForResponse(response => response.request().method() === "POST" &&
+        response.request().postDataJSON()?.text === text);
+      await chat.fill(text);
+      await chat.press("Enter");
+      return response;
+    };
+    if (delivery === "separate") {
+      const response = await send("전체 범위 준비 검증");
+      assert.ok(response.ok(), await response.text());
+      await page.locator("#chat-messages").getByText("이 작업의 전용 공간을 준비했습니다.").waitFor();
+    } else {
+      await approveTaskPlan(page, preparation, server.url, prepared.planVersion);
+      const cardTitle = panel.locator("article > h2");
+      await cardTitle.click();
+      const unavailable = join(root, "review-instructions-unavailable");
+      await writeFile(unavailable, "");
+      const denied = await send("강조한 PR 문맥을 확인해 줘.");
+      assert.equal(denied.status(), 409);
+      assert.match((await denied.json()).error, /PR 문맥을 전달하지 못했습니다/);
+      assert.equal(await chat.inputValue(), "강조한 PR 문맥을 확인해 줘.");
+      const rejected = denied.request().postDataJSON();
+      assert.deepEqual(rejected.reviewContext.issueIds, [issue.id]);
+      const foreign = await page.request.post(denied.url(), { headers: { Origin: server.url }, data: {
+        ...rejected, reviewContext: { ...rejected.reviewContext, taskId: "다른 작업" },
+      } });
+      assert.equal(foreign.status(), 409);
+      assert.match((await foreign.json()).error, /같은 상위 작업 대화/);
+      assert.ok(!(await protocol()).some(event => event.method === "turn/start" && event.text === rejected.text));
+      await unlink(unavailable);
+      const changedHead = "8".repeat(40);
+      await saveIssues([{ ...issue, pulls: [bases[0], { ...bases[1], head: changedHead }],
+        evidence: [{ kind: "source", ...refs[1], path: callerPath, line: callerLine }] }]);
+      await panel.locator(`a[href*="/blob/${changedHead}/"]`).waitFor();
+      assert.equal(await panel.locator("article[data-highlighted]").count(), 0);
+      await saveIssues([issue]);
+      await panel.locator(`a[href*="/blob/${baseCommit}/"]`).waitFor();
+    }
+    const accepted = await send("단계별 PR 마무리 검증");
+    assert.ok(accepted.ok(), await accepted.text());
+    const { completion: request } = accepted.request().postDataJSON();
+    const pathFor = request => "/api/task-completion?" + new URLSearchParams({ task: "photo", id: task.id, request });
+    let check = pathFor(request);
+    const waitForStatus = async predicate => {
+      const deadline = Date.now() + 16_000;
+      let state;
+      do {
+        const response = await page.request.get(new URL(check, server.url).href);
+        state = await response.json();
+        if (response.ok() && await predicate(state)) return state;
+        await wait(75);
+      } while (Date.now() < deadline);
+      assert.fail(JSON.stringify(state));
+    };
+    const retained = () => Promise.all([mainFile, phaseFile, secondFile].map(file => access(file)));
+    const pending = state => state.status === "pending" && state.error?.includes("미해결 PR 쟁점");
+    if (delivery === "separate") {
+      await waitForStatus(state => state.error?.includes("PR 검토 기록을 확인할 수 없습니다"));
+      await retained();
+      await unlink(reviewFile);
+      await restart();
+      await waitForStatus(state => state.error?.includes("정리 중 PR 검토 기록이 바뀌었습니다"));
+      await retained();
+      await saveIssues([issue]);
+      await openReviewCard();
+    }
+    await waitForStatus(pending);
+    await retained();
+    t.diagnostic(`Chrome ${browser.version()}에서 ${delivery} 방식의 병합 뒤 미해결 쟁점과 두 계획이 남았습니다.`);
+    if (process.env.WORLDMAP_REVIEW_EVIDENCE) {
+      await page.screenshot({ path: join(process.env.WORLDMAP_REVIEW_EVIDENCE, delivery === "shared" ? "lane-9.png" : "lane-9-separate.png") });
+    }
+
+    async function restart() {
+      await server.stop();
+      server = await startServer(project, environment, flags);
+      const resuming = page.waitForResponse(response => new URL(response.url()).pathname === "/api/task-completion" &&
+        response.request().postDataJSON()?.action === "resume");
+      await showTask();
+      const resumed = await resuming;
+      assert.ok((await resumed.json()).request);
+      check = new URL(resumed.url()).pathname + new URL(resumed.url()).search;
+    }
+    await restart();
+    await waitForStatus(pending);
+    await retained();
+    const stale = state => state.error?.includes("마무리 요청 이후 계획이 바뀌었습니다");
+    if (delivery === "shared") {
+      await atomicSave(phaseFile, JSON.stringify({ ...phase, summary: "세부 계획을 변경했습니다." }));
+      await waitForStatus(stale);
+      await retained();
+      await atomicSave(phaseFile, JSON.stringify(phase));
+    } else {
+      for (const workspace of prepared.workspaces) await assert.rejects(access(join(folder, workspace.path)), { code: "ENOENT" });
+      phase.changes[0].issueDecisions = [decision];
+      await atomicSave(phaseFile, JSON.stringify(phase));
+      await waitForStatus(stale);
+      await retained();
+      await visible.click();
+      await panel.getByRole("img", { name: "합의됨" }).waitFor();
+      const requestedAgain = await send("단계별 PR 마무리 검증");
+      assert.ok(requestedAgain.ok(), await requestedAgain.text());
+      check = pathFor(requestedAgain.request().postDataJSON().completion);
+      await waitForStatus(pending);
+    }
+
+    const proof = { ...issue, verification: {
+      result: "pass", criteria: issueCriteria(issue.id, decision, () => undefined),
+      pulls: bases.map(basis => ({ ...basis, merge: baseCommit })), evidence: [{ kind: "artifact", path: "checks/retry.json" }],
+    } };
+    await mkdir(join(folder, "checks"));
+    await writeFile(join(folder, "checks", "retry.json"), JSON.stringify({ result: "pass", pulls: proof.verification.pulls }));
+    const savesCompletion = state => state.error?.includes("검증용 완료 기록 저장 실패");
+    const lateIssue = { ...issue, id: "late-retry-question", question: "추가 재전송 기준을 확인할까요?" };
+    if (delivery === "shared") {
+      await writeFile(gate, "park-cleaning");
+      await saveIssues([proof]);
+      try {
+        await waitForStatus(() => access(gate + ".entered").then(() => true, () => false));
+        await saveIssues([proof, lateIssue]);
+      } finally {
+        await rm(gate);
+      }
+      await waitForStatus(pending);
+      for (const workspace of prepared.workspaces) await access(join(folder, workspace.path));
+      t.diagnostic("공유 작업 공간을 삭제하기 전에 등록된 새 쟁점이 원래 정리를 보류합니다.");
+    } else {
+      await writeFile(gate, "parent-completed");
+      await saveIssues([proof]);
+      await waitForStatus(savesCompletion);
+      await saveIssues([proof, lateIssue]);
+      await waitForStatus(pending);
+    }
+    await retained();
+    const lateDecision = { ...decision, id: lateIssue.id, behavior: "재전송에서도 기존 사진의 상태를 확인합니다." };
+    phase.changes[0].issueDecisions.push(lateDecision);
+    await atomicSave(phaseFile, JSON.stringify(phase));
+    const changedPlan = state => state.error?.includes(delivery === "shared"
+      ? "마무리 요청 이후 계획이 바뀌었습니다" : "정리 중 작업 기록이 바뀌었습니다");
+    await waitForStatus(changedPlan);
+    await restart();
+    await waitForStatus(changedPlan);
+    await retained();
+    const lateDiscussion = await send("상위 대화 검증");
+    assert.ok(lateDiscussion.ok(), await lateDiscussion.text());
+    await page.locator("#chat-messages").getByText("상위 계획 문맥").waitFor();
+    const lateProof = { ...lateIssue, verification: {
+      ...proof.verification, criteria: issueCriteria(lateIssue.id, lateDecision, () => undefined),
+    } };
+    const approvedIssues = [proof, lateProof];
+    await writeFile(gate, "parent-completed");
+    await saveIssues(approvedIssues);
+    const approvedAgain = await send("단계별 PR 마무리 검증");
+    assert.ok(approvedAgain.ok(), await approvedAgain.text());
+    check = pathFor(approvedAgain.request().postDataJSON().completion);
+    await waitForStatus(savesCompletion);
+    await retained();
+    if (delivery === "shared") {
+      for (const workspace of prepared.workspaces) await assert.rejects(access(join(folder, workspace.path)), { code: "ENOENT" });
+      t.diagnostic("새 완료 요청이 원래 공유 작업 공간을 정리한 뒤 계획 파일 삭제 전에 대기합니다.");
+    }
+    await unlink(phaseFile);
+    await saveIssues([...approvedIssues, { ...issue, id: "new-unresolved", question: "새 문제를 확인할까요?" }]);
+    await restart();
+    await waitForStatus(state => state.error?.includes("정리 중 PR 검토 기록이 바뀌었습니다"));
+    await access(mainFile);
+    await access(secondFile);
+    await visible.click();
+    await panel.getByRole("heading", { name: "새 문제를 확인할까요?" }).waitFor();
+    assert.equal(await panel.getByRole("img", { name: "합의됨" }).count(), 0);
+    const discussion = await send("상위 대화 검증");
+    assert.ok(discussion.ok(), await discussion.text());
+    await page.locator("#chat-messages").getByText("상위 계획 문맥").last().waitFor();
+    t.diagnostic("일부 계획만 사라진 상태에서 새 쟁점이 생기면 재시작 뒤 남은 계획이 보존됩니다.");
+
+    await saveIssues(approvedIssues);
+    await rm(gate);
+    await waitForStatus(state => state.status === "completed");
+    await assert.rejects(access(mainFile), { code: "ENOENT" });
+    await assert.rejects(access(secondFile), { code: "ENOENT" });
+    await access(reviewFile);
+  });
+}

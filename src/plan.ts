@@ -4,7 +4,12 @@ type PlanObject = Record<string, unknown>;
 type Workspace = { id: string; repositoryId: string; path: string };
 type ImplementationTarget = { workspace: string; baseCommit: string };
 export type PullRequestReference = { repository: string; number: number };
-type Change = { id: string; reason: string; pullRequests?: PullRequestReference[] };
+export type IssueAcceptance = { text: string } | { test: { phaseId: string; name: string } };
+export type IssueDecision = { id: string; behavior: string; acceptance: IssueAcceptance[] };
+type Change = { id: string; reason: string; pullRequests?: PullRequestReference[]; issueDecisions?: IssueDecision[] };
+
+export const validIssueId = (value: unknown): value is string =>
+  typeof value === "string" && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value) && value.length <= 80;
 type PhaseRef = { id: string; title: string; file: string; dependsOn: string[] };
 export interface TaskPlan {
   id: string;
@@ -86,6 +91,7 @@ export interface TaskPreview {
   review?: TaskReview;
   phases?: PhasePreview[];
   pullReviews?: ReviewView[];
+  pullReviewError?: string;
   planVersion?: string;
   error?: string;
   stale?: boolean;
@@ -262,8 +268,21 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
       }
       return { repository, number: count(reference.number, `${at}.number`, 1) };
     });
-    return { id: text(item.id, `${at}.id`), reason: text(item.reason, `${at}.reason`),
-      ...(pullRequests === undefined ? {} : { pullRequests }) };
+    const issueDecisions = item.issueDecisions === undefined ? undefined :
+      list<IssueDecision>(item.issueDecisions, `${at}.issueDecisions`, (value, at) => {
+        const decision = object(value, at);
+        if (!validIssueId(decision.id)) throw new Error(`${at}.id에 고정 쟁점 ID를 지정해 주세요.`);
+        const acceptance = list<IssueAcceptance>(decision.acceptance, `${at}.acceptance`, (value, at) => {
+          const criterion = object(value, at);
+          if (criterion.test === undefined) return { text: text(criterion.text, `${at}.text`) };
+          if (criterion.text !== undefined) throw new Error(`${at}에는 기준이나 기존 테스트 참조 하나를 지정해 주세요.`);
+          const test = object(criterion.test, at);
+          return { test: { phaseId: text(test.phaseId, `${at}.test.phaseId`), name: text(test.name, `${at}.test.name`) } };
+        });
+        if (!acceptance.length) throw new Error(`${at}.acceptance에 합격 기준을 지정해 주세요.`);
+        return { id: decision.id, behavior: text(decision.behavior, `${at}.behavior`), acceptance };
+      });
+    return { id: text(item.id, `${at}.id`), reason: text(item.reason, `${at}.reason`), pullRequests, issueDecisions };
   });
   const workspaces = data.workspaces === undefined ? undefined : list(data.workspaces, "세부 계획의 작업 공간", text);
   if (workspaces && (!workspaces.length || new Set(workspaces).size !== workspaces.length)) {

@@ -275,6 +275,20 @@ export function workspacePreparation(
     return results;
   }
 
+  async function alreadyRemoved(plan: PreparationPlan, cleanup: CleanupTarget[]): Promise<boolean> {
+    const targets = await resolve(plan);
+    for (const target of targets) {
+      await checkParents(plan.folder, target.worktree);
+      await verifyRepository(target);
+      if (await missing(target.worktree) || await git(target.repository, "show-ref", "--verify", "--hash",
+        "refs/heads/" + target.branch).catch(() => "")) return false;
+    }
+    if (targets.length !== cleanup.length || targets.some(target => !cleanup.some(item => item.id === target.id))) {
+      throw new Error("이전에 정리한 전용 작업 공간과 최신 계획을 대조해 주세요.");
+    }
+    return true;
+  }
+
   async function removePrepared(plan: PreparationPlan, cleanup: CleanupTarget[], recheck: () => Promise<void>) {
     if (preparing(plan)) throw new Error("작업 공간 준비가 끝난 뒤 정리할 수 있습니다.");
     const targets = await resolve(plan);
@@ -322,6 +336,7 @@ export function workspacePreparation(
   return {
     view,
     inspectCleanup,
+    alreadyRemoved,
     removePrepared,
     async approve(plan: PreparationPlan, planVersion: string, getPlan: () => Promise<PreparationPlan>) {
       if (planVersion !== plan.planVersion) throw new RequestError(409, "검토한 뒤 계획이 바뀌었습니다. 최신 계획을 확인하고 다시 승인해 주세요.");

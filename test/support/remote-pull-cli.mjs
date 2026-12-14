@@ -26,6 +26,15 @@ if (command === "pr" && args[0] === "view") {
   const result = await readPull(Number(args[1]), repository);
   if (!result) process.exit(2);
   console.log(JSON.stringify(result));
+} else if (command === "api" && /^repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(args.at(-1))) {
+  const [, owner, repository, , number] = args.at(-1).split("/");
+  const value = pulls[number];
+  if (!value || value.url !== "https://github.com/" + owner + "/" + repository + "/pull/" + number || value.failLatest) process.exit(2);
+  console.log(JSON.stringify({
+    number: value.number, html_url: value.url, state: value.state === "OPEN" ? "open" : "closed",
+    merged: value.state === "MERGED", merge_commit_sha: value.mergeCommit?.oid,
+    draft: value.draft, title: value.title, head: { sha: value.headRefOid }, base: { sha: value.baseSha, ref: value.baseRefName },
+  }));
 } else if (command === "api" && args.includes("graphql") && args.includes("--include")) {
   const query = args.find(value => value.startsWith("query="));
   const groups = [...query.matchAll(/(r\d+):repository\(owner:"([^"]+)",name:"([^"]+)"\)\{((?:p\d+:pullRequest\(number:\d+\)\{\.\.\.PullFields\}\s*)+)\}/g)];

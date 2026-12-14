@@ -5,6 +5,7 @@ import { basename, dirname, join } from "node:path";
 import { validCompletionRequest } from "./chat.js";
 import { RequestError } from "./local-http.js";
 import { commonPlanName, isPhaseFile, type CompletedTask } from "./plan.js";
+import { pullReviewFile } from "./pr-review.js";
 import { pullPollingMilliseconds } from "./pull-query-budget.js";
 import { pullQueryQueue, PullRetryError, type PullRetry } from "./pull-query-queue.js";
 import { mergedPullBatch, type MergedPull, type PullLookup, type PullReference, type RemoteBranch } from "./remote-sync.js";
@@ -18,17 +19,19 @@ type Ticket = { key: string; id: string; planVersion: string; phaseVersions?: Re
 type Published = { tip: string; publication: string };
 type FileReceipt = { name: string; digest: string };
 type Removal = { targets: CleanupTarget[]; files: (FileReceipt & { phaseId?: string })[];
-  groups: { id: string; merges: string[] }[];
+  groups: { id: string; merges: string[] }[]; reviewDigest?: string | null; pinnedPulls?: FileReceipt[];
 };
 type Record = {
   key: string; id: string; phaseId?: string; request: string; version: string; relinkVersion?: string; summary: CompletedTask;
   state: "waiting" | "cleaning" | "files" | "completed"; removal?: Removal; folder: string; dev: number; ino: number;
   phaseWorktrees?: string[];
   pulls?: FileReceipt[];
+  reviewRequirement?: "v3" | "present";
+  reviewParked?: true;
 };
 type UnconfirmedPull = { target: PullLookup; query?: Promise<MergedPull | undefined> };
 type Job = {
-  record: Record; work?: Promise<void>; error?: string; merged?: number; retries?: Map<string, PullRetry>;
+  record: Record; work?: Promise<void>; error?: string; removing?: boolean; merged?: number; retries?: Map<string, PullRetry>;
   unconfirmed?: Map<string, UnconfirmedPull>;
 };
 type PullRound = Map<string, Promise<MergedPull | undefined>>;
@@ -38,9 +41,21 @@ const concurrentPullBatches = 8;
 const pullKey = (ref: PullReference, branch: string) => JSON.stringify([ref.repository, ref.number, branch]);
 const isPullReceiptName = (value: unknown): value is string =>
   typeof value === "string" && /^worldmap-merged-pr-[a-f0-9]{64}\.json$/.test(value);
+const pullReceiptName = (ref: PullReference, branch: string) =>
+  "worldmap-merged-pr-" + digest(pullKey(ref, branch)) + ".json";
+const validPullReceipts = (receipts: unknown): receipts is FileReceipt[] => Array.isArray(receipts) &&
+  receipts.every(item => isPullReceiptName(item?.name) && typeof item.digest === "string" && /^[a-f0-9]{64}$/.test(item.digest));
+const groupsBasis = (groups: Removal["groups"]) =>
+  groups.map(({ id, merges }) => JSON.stringify([id, [...new Set(merges)].sort()])).sort().join("\n");
 const pullSaveError = "PR 병합 확인 기록을 저장하지 못했습니다. 작업 폴더와 World Map의 저장 경로를 확인해 주세요.";
+const reviewChangedError = "정리 중 PR 검토 기록이 바뀌었습니다. 남은 작업 파일을 보존했습니다. 상위 작업의 검토 기록을 확인해 주세요.";
 const planChangedError = "마무리 요청 이후 계획이 바뀌었습니다. 최신 계획에 연결된 PR을 확인하고 다시 요청해 주세요.";
+function requiredReview(prior: Record["reviewRequirement"], observed: CompletionPlan["reviewState"]): Record["reviewRequirement"] {
+  if (prior === "v3" || observed === "v3") return "v3";
+  return prior ?? (observed === "unreadable" ? "present" : undefined);
+}
 class PullLinksChanged extends Error {}
+class ReviewPreserved extends Error {}
 
 async function saveFile(path: string, content: string, replace = true, recheck?: () => Promise<void>) {
   const temporary = join(dirname(path), randomUUID() + ".tmp");
@@ -66,6 +81,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   sync(id: string, commits: string[]): Promise<Published>;
   current(id: string, published: Published): Promise<boolean>;
   cleanup(plan: CompletionPlan, refs?: ReadonlyMap<string, { tip: string; heads: string[] }>): Promise<CleanupTarget[]>;
+  alreadyRemoved(plan: CompletionPlan, targets: CleanupTarget[]): Promise<boolean>;
   remove(plan: CompletionPlan, targets: CleanupTarget[], recheck: () => Promise<void>): Promise<void>;
   changed(key: string, id: string): void;
 }) {
@@ -83,6 +99,12 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   const busy = (job: Job) => job.record.phaseId === undefined &&
     [...tickets.values()].some(ticket => (ticket.expires === undefined || ticket.expires > Date.now()) &&
       ticket.key === job.record.key && ticket.id === job.record.id);
+
+  function claimCleanup(job: Job): boolean {
+    if (closed || busy(job)) return false;
+    if (job.record.phaseId === undefined) job.removing = true;
+    return true;
+  }
 
   async function folder(create = false) {
     if (create) await mkdir(directory, { mode: 0o700 }).catch(error => {
@@ -109,9 +131,12 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       if (record.key !== key || record.id !== id || record.phaseId !== phaseId || !validCompletionRequest(record.request) ||
           !["waiting", "cleaning", "files", "completed"].includes(record.state) ||
           (record.relinkVersion !== undefined && (typeof record.relinkVersion !== "string" || !/^[a-f0-9]{64}$/.test(record.relinkVersion))) ||
-          (record.pulls !== undefined && (!Array.isArray(record.pulls) ||
-            record.pulls.some(item => !isPullReceiptName(item?.name) || typeof item.digest !== "string" ||
-              !/^[a-f0-9]{64}$/.test(item.digest))))) {
+          (record.reviewRequirement !== undefined && !["v3", "present"].includes(record.reviewRequirement)) ||
+          (record.reviewParked !== undefined && record.reviewParked !== true) ||
+          (record.removal?.pinnedPulls !== undefined && !validPullReceipts(record.removal.pinnedPulls)) ||
+          (record.removal?.reviewDigest != null &&
+            (typeof record.removal.reviewDigest !== "string" || !/^[a-f0-9]{64}$/.test(record.removal.reviewDigest))) ||
+          (record.pulls !== undefined && !validPullReceipts(record.pulls))) {
         throw new Error("마무리 기록을 확인해 주세요.");
       }
       // 공통 계획이 남아 있으면 임시 종료 전 저장된 완료 기록에서 정리를 재개한다.
@@ -158,6 +183,41 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     return plan;
   }
 
+  async function rememberReview(record: Record, state: CompletionPlan["reviewState"]) {
+    if (record.phaseId !== undefined) return;
+    const reviewRequirement = requiredReview(record.reviewRequirement, state);
+    if (reviewRequirement === record.reviewRequirement) return;
+    await save({ ...record, reviewRequirement });
+    record.reviewRequirement = reviewRequirement;
+  }
+
+  async function reviewBeforeCleanup(record: Record, merged?: readonly MergedPull[]): Promise<string | null> {
+    if (record.phaseId !== undefined) return null;
+    await checkFolder(record);
+    const verdict = await catalog()?.completionReview(record.key, record.id, merged).catch(error => {
+      throw new ReviewPreserved((error as Error).message);
+    });
+    if (!verdict) throw new ReviewPreserved(reviewChangedError);
+    await rememberReview(record, verdict.state);
+    if (verdict.error) throw new ReviewPreserved(verdict.error);
+    if ((record.reviewRequirement && verdict.digest === null) ||
+        (record.reviewRequirement === "v3" && verdict.state !== "v3")) throw new ReviewPreserved(reviewChangedError);
+    return verdict.digest;
+  }
+
+  async function verifyReviewReceipt(record: Record) {
+    if (record.phaseId !== undefined) return;
+    const current = await fileDigest(record.folder, pullReviewFile).catch(async () => {
+      await rememberReview(record, "unreadable");
+      throw new ReviewPreserved(reviewChangedError);
+    });
+    const checked = record.removal!.reviewDigest;
+    if (current !== (checked ?? undefined) || (record.reviewRequirement && !current)) {
+      if (current) await rememberReview(record, "unreadable");
+      throw new ReviewPreserved(reviewChangedError);
+    }
+  }
+
   async function fileDigest(work: string, name: string): Promise<string | undefined> {
     const file = join(work, name);
     const content = await readSource(work, file).catch(error => {
@@ -186,7 +246,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     round: PullRound, registered: () => void): Promise<{ pull: MergedPull; receipt?: FileReceipt } | undefined> {
     const record = job.record;
     const key = pullKey(ref, branch);
-    const name = "worldmap-merged-pr-" + digest(key) + ".json";
+    const name = pullReceiptName(ref, branch);
     const file = join(record.folder, name);
     const stored = receipts.get(name);
     const read = () => readSource(record.folder, file).catch(() => undefined);
@@ -255,27 +315,62 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     return files;
   }
 
-  async function verifyFiles(record: Record) {
+  async function verifyFiles(record: Record, allowUpdatedPlans = false): Promise<boolean> {
     await checkFolder(record);
+    let plansIntact = true;
     for (const item of record.removal!.files) {
       if (item.name !== commonPlanName && item.name !== taskThreadFileName(record.id, item.phaseId) &&
           !isPhaseFile(item.name) && !isPullReceiptName(item.name)) throw new Error("정리할 작업 기록을 확인해 주세요.");
+      const planFile = item.name === commonPlanName || isPhaseFile(item.name);
       const now = await fileDigest(record.folder, item.name);
-      if (now && now !== item.digest) throw new Error("정리 중 작업 기록이 바뀌었습니다. 현재 작업의 계획과 대화를 확인해 주세요.");
+      if (now && now !== item.digest && !(allowUpdatedPlans && planFile)) {
+        throw new Error("정리 중 작업 기록이 바뀌었습니다. 현재 작업의 계획과 대화를 확인해 주세요.");
+      }
+      if (!now && planFile) plansIntact = false;
     }
+    return plansIntact;
   }
 
-  async function finishFiles(record: Record) {
+  async function finishFiles(job: Job): Promise<boolean> {
+    const record = job.record;
     await verifyFiles(record);
+    await verifyReviewReceipt(record);
+    if (!claimCleanup(job)) return false;
     await save({ ...record, state: "completed" });
     for (const item of record.removal!.files) {
       const now = await fileDigest(record.folder, item.name);
       if (!now) continue;
       if (now !== item.digest) throw new Error("삭제 직전에 작업 기록이 바뀌었습니다.");
+      await verifyReviewReceipt(record);
       await unlink(join(record.folder, item.name)).catch(error => { if (!missing(error)) throw error; });
     }
     record.state = "completed";
+    job.removing = false;
     if (record.phaseId === undefined) await rmdir(record.folder).catch(() => {});
+    return true;
+  }
+
+  function planPullReceipts(plan: CompletionPlan, receipts: readonly FileReceipt[]) {
+    const targets = completionTargets(plan);
+    const byName = new Map(receipts.map(receipt => [receipt.name, receipt]));
+    return plan.references.map(ref => {
+      const branch = targets.get(ref.repository)!.remote.branch;
+      const name = pullReceiptName(ref, branch);
+      const receipt = byName.get(name);
+      if (!receipt) throw new ReviewPreserved("PR 병합 확인 근거가 바뀌었습니다. 기존 계획과 병합 기록을 확인해 주세요.");
+      return { ref, branch, receipt };
+    });
+  }
+
+  async function readMergedReceipts(plan: CompletionPlan, receipts: readonly FileReceipt[]) {
+    return Promise.all(planPullReceipts(plan, receipts).map(async ({ ref, branch, receipt }) => {
+      const name = receipt.name;
+      const content = await readSource(plan.folder, join(plan.folder, name)).catch(() => undefined);
+      if (!content || digest(content) !== receipt.digest || !describesPull(content, ref, branch)) {
+        throw new ReviewPreserved("PR 병합 확인 근거가 바뀌었습니다. 기존 계획과 병합 기록을 확인해 주세요.");
+      }
+      return JSON.parse(content) as MergedPull;
+    }));
   }
 
   async function finishPublishedFiles(job: Job) {
@@ -293,7 +388,24 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       if (!current.every(Boolean)) throw new Error("지도 공개본이 바뀌었습니다. 다음 확인에서 다시 점검합니다.");
     }
     if (closed || busy(job)) return;
-    await finishFiles(record);
+    if (await verifyFiles(record)) {
+      const plan = await readPlan(record);
+      await rememberReview(record, plan.reviewState);
+      if (record.reviewParked && !record.phaseWorktrees && !await dependencies.alreadyRemoved(plan, record.removal!.targets)) {
+        throw new Error("이전에 정리한 전용 작업 공간이나 브랜치가 다시 생겼습니다. 로컬 변경을 확인해 주세요.");
+      }
+      const merged = record.phaseId === undefined && plan.reviewState === "v3"
+        ? await readMergedReceipts(plan, record.removal!.pinnedPulls ?? record.pulls ?? []) : undefined;
+      const reviewDigest = await reviewBeforeCleanup(record, merged);
+      if (record.removal!.reviewDigest !== reviewDigest) {
+        const removal = { ...record.removal!, reviewDigest };
+        await save({ ...record, removal });
+        record.removal = removal;
+      }
+    } else {
+      await verifyReviewReceipt(record);
+    }
+    if (!await finishFiles(job)) return;
     job.error = undefined;
     dependencies.changed(record.key, record.id);
   }
@@ -319,13 +431,17 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       }
     }
     const pulls = completed.flatMap(phase => phase?.pulls ?? []);
-    const removal = { targets: [], files: await filesToRemove(plan, pulls),
+    const merged = plan.reviewState === "v3" ? await readMergedReceipts(plan, pulls) : undefined;
+    const reviewDigest = await reviewBeforeCleanup(record, merged);
+    const removal = { targets: [], files: await filesToRemove(plan, pulls), reviewDigest,
+      pinnedPulls: plan.reviewState === "v3" ? planPullReceipts(plan, pulls).map(({ receipt }) => receipt) : undefined,
       groups: [...mergesByRepository].map(([id, merges]) => ({ id, merges: [...merges] })) };
     await readPlan(record);
     if (closed || busy(job) || await dependencies.busy(plan)) return;
-    await save({ ...record, state: "files", removal });
+    await save({ ...record, state: "files", removal, pulls });
     record.state = "files";
     record.removal = removal;
+    record.pulls = pulls;
     await finishPublishedFiles(job);
   }
 
@@ -340,6 +456,60 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       throw new Error("계획의 수정 저장소와 연결된 PR의 저장소를 대조해 주세요.");
     }
     return targets;
+  }
+
+  async function reapproveParkedCleanup(record: Record, plan: CompletionPlan, request: string, summary: CompletedTask): Promise<Record> {
+    const prior = record.removal;
+    if (!prior || plan.folder !== record.folder) throw new RequestError(409, planChangedError);
+    const planFiles = new Set([commonPlanName, ...plan.phases.map(phase => phase.file)]);
+    const originalPlans = prior.files.filter(file => file.name === commonPlanName || isPhaseFile(file.name));
+    if (originalPlans.length !== planFiles.size || originalPlans.some(file => !planFiles.has(file.name)) ||
+        !await verifyFiles(record, true)) {
+      throw new RequestError(409, "원래 계획 파일이 모두 남아 있어야 다시 마무리할 수 있습니다. 남은 파일은 보존했습니다.");
+    }
+
+    if (record.state === "files" && record.phaseWorktrees) {
+      const targets = plan.targets.map(target => target.path).sort();
+      if (JSON.stringify(targets) !== JSON.stringify([...record.phaseWorktrees].sort())) {
+        throw new RequestError(409, "이전에 정리한 전용 작업 공간과 최신 계획을 대조해 주세요.");
+      }
+      for (const { id } of plan.phases) {
+        const scoped = active.get(slot(record.key, record.id, id))?.record ?? await load(record.key, record.id, id);
+        const latest = await catalog()?.completion(record.key, record.id, id);
+        if (!scoped?.removal || scoped.state !== "completed" || !await sameFolder(scoped) || !latest ||
+            !await dependencies.alreadyRemoved(latest, scoped.removal.targets)) {
+          throw new RequestError(409, "이전에 정리한 단계별 작업 공간과 최신 계획을 대조해 주세요.");
+        }
+      }
+    } else if (record.state === "files" && !await dependencies.alreadyRemoved(plan, prior.targets)) {
+      throw new RequestError(409, "이전에 정리한 전용 작업 공간과 최신 계획을 대조해 주세요.");
+    }
+
+    const pinnedPulls = prior.pinnedPulls ?? prior.files.filter(item => isPullReceiptName(item.name));
+    if (plan.references.length !== new Set(pinnedPulls.map(item => item.name)).size) {
+      throw new RequestError(409, "이전에 확인한 PR과 최신 계획의 연결을 대조해 주세요.");
+    }
+    const merged = await readMergedReceipts(plan, pinnedPulls);
+    const groups = [...completionTargets(plan)].map(([repository, target]) => ({
+      id: target.id, merges: merged.filter(pull => pull.repository === repository).map(pull => pull.merge),
+    }));
+    if (groupsBasis(groups) !== groupsBasis(prior.groups)) {
+      throw new RequestError(409, "원래 PR의 병합 결과와 지도 공개 근거를 확인해 주세요.");
+    }
+
+    const files = await Promise.all(prior.files.map(async item => {
+      if (!planFiles.has(item.name)) return item;
+      const value = await fileDigest(plan.folder, item.name);
+      if (!value) throw new RequestError(409, "마무리할 계획 파일을 확인해 주세요.");
+      return { ...item, digest: value };
+    }));
+    await checkFolder(record);
+    const latest = await catalog()?.completion(record.key, record.id);
+    if (!latest || latest.completionVersion !== plan.completionVersion || latest.planVersion !== plan.planVersion) {
+      throw new RequestError(409, planChangedError);
+    }
+    return { ...record, request, version: plan.completionVersion, relinkVersion: plan.relinkVersion, summary,
+      removal: { ...prior, files, pinnedPulls } };
   }
 
   function discardObsoletePulls(job: Job, plan: CompletionPlan, targets: ReturnType<typeof completionTargets>) {
@@ -390,6 +560,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       return finishPublishedFiles(job);
     }
     const plan = await readPlan(record, true);
+    await rememberReview(record, plan.reviewState);
     if (await dependencies.busy(plan)) return;
     if (record.phaseWorktrees) {
       registered();
@@ -428,11 +599,15 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     }
     const failed = results.find(result => result.status === "rejected");
     if (failed) throw failed.reason;
-    if (job.error) {
-      job.error = undefined;
-      dependencies.changed(record.key, record.id);
+    if (!allMerged || closed || busy(job)) {
+      if (job.error) {
+        job.error = undefined;
+        dependencies.changed(record.key, record.id);
+      }
+      return;
     }
-    if (!allMerged || closed || busy(job)) return;
+
+    const reviewDigest = await reviewBeforeCleanup(record, prs);
 
     // PR에 반영된 head는 정리 준비와 대조한다. 실제 삭제는 검색 공개 뒤 다시 검사한다.
     const groups = [...targets].map(([repository, entry]) => {
@@ -443,7 +618,8 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     const prepare = record.removal ? Promise.resolve(record.removal) : Promise.all([
       dependencies.cleanup(plan),
       filesToRemove(plan, record.pulls ?? []),
-    ]).then(([targets, files]) => ({ targets, files, groups: groups.map(({ id, merges }) => ({ id, merges })) }));
+    ]).then(([targets, files]) => ({ targets, files, groups: groups.map(({ id, merges }) => ({ id, merges })), reviewDigest,
+      pinnedPulls: plan.reviewState === "v3" ? planPullReceipts(plan, record.pulls ?? []).map(({ receipt }) => receipt) : undefined }));
     const syncing = Promise.all(groups.map(async group => {
       published.set(group.id, await dependencies.sync(group.id, group.merges));
     }));
@@ -451,13 +627,35 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     if (mapped.status === "rejected") throw mapped.reason;
     if (prepared.status === "rejected") throw prepared.reason;
 
-    const recheck = async () => {
+    const recheck = async (destructive = true) => {
       if (closed || busy(job) || await dependencies.busy(plan) || !(await Promise.all([...published].map(([id, result]) => dependencies.current(id, result)))).every(Boolean)) {
         throw new Error("작업을 사용 중이거나 지도 공개본이 바뀌었습니다. 다음 확인에서 다시 점검합니다.");
       }
-      await readPlan(record);
+      const latest = await readPlan(record);
+      await rememberReview(record, latest.reviewState);
+      if (record.phaseId === undefined && latest.reviewState && await reviewBeforeCleanup(record, prs) !== reviewDigest) {
+        throw new ReviewPreserved(reviewChangedError);
+      }
+      if (record.state === "cleaning" && record.reviewParked && record.removal) {
+        const pinned = record.removal.pinnedPulls ?? record.removal.files.filter(item => isPullReceiptName(item.name));
+        const previous = await readMergedReceipts(latest, pinned);
+        if (previous.some((pull, index) => pull.head !== prs[index].head || pull.merge !== prs[index].merge)) {
+          throw new ReviewPreserved(reviewChangedError);
+        }
+      }
+      if (record.removal) await verifyReviewReceipt(record);
+      else if (record.phaseId === undefined && (await fileDigest(record.folder, pullReviewFile) ?? null) !== reviewDigest) {
+        throw new ReviewPreserved(reviewChangedError);
+      }
+      if (destructive && !claimCleanup(job)) throw new Error("작업을 사용 중입니다. 다음 확인에서 다시 점검합니다.");
     };
-    await recheck();
+    if (record.removal && record.removal.reviewDigest !== reviewDigest) {
+      if (!await verifyFiles(record)) throw new ReviewPreserved(reviewChangedError);
+      const removal = { ...record.removal, reviewDigest };
+      await save({ ...record, removal });
+      record.removal = removal;
+    }
+    await recheck(false);
     if (!record.removal) {
       const confirmed = await dependencies.cleanup(plan, new Map(groups.map(group => [
         group.id, { tip: published.get(group.id)!.tip, heads: group.heads },
@@ -474,7 +672,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     await recheck();
     await save({ ...record, state: "files" });
     record.state = "files";
-    await finishFiles(record);
+    if (!await finishFiles(job)) return;
     job.error = undefined;
     dependencies.changed(record.key, record.id);
   }
@@ -484,7 +682,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     if (job.work) return refreshUnconfirmedPulls(job, job.work, round);
     let registered!: () => void;
     const registration = new Promise<void>(resolve => { registered = resolve; });
-    job.work = process(job, round, registered).catch(error => {
+    job.work = process(job, round, registered).catch(async error => {
       if (error instanceof PullLinksChanged) {
         if (job.error !== undefined || job.merged !== undefined) {
           job.error = undefined;
@@ -495,7 +693,23 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       }
       const message = error instanceof RequestError || error instanceof Error && !("code" in error)
         ? error.message : "작업 마무리를 이어가지 못했습니다. 작업 폴더와 접근 권한을 확인해 주세요.";
-      if (message !== job.error) {
+      const { record } = job;
+      const newlyParked = error instanceof ReviewPreserved && record.phaseId === undefined &&
+        (record.state === "cleaning" || record.state === "files") && !record.reviewParked;
+      if (error instanceof ReviewPreserved) {
+        job.removing = false;
+        if (newlyParked) {
+          try {
+            await save({ ...record, reviewParked: true });
+            record.reviewParked = true;
+          } catch {
+            job.error = "검토 때문에 보존한 마무리 상태를 저장하지 못했습니다. 저장 경로와 권한을 확인해 주세요.";
+            dependencies.changed(record.key, record.id);
+            return;
+          }
+        }
+      }
+      if (message !== job.error || newlyParked) {
         job.error = message;
         dependencies.changed(job.record.key, job.record.id);
       }
@@ -529,7 +743,9 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     prepare(key: string, id: string, request: string) {
       const target = catalog()?.chatTarget(key, id);
       if (!target || !target.planVersion) return;
-      if (["cleaning", "files"].includes(active.get(slot(key, id))?.record.state ?? "")) {
+      const activeJob = active.get(slot(key, id));
+      if (activeJob && (activeJob.removing ||
+          (!activeJob.record.reviewParked && ["cleaning", "files"].includes(activeJob.record.state)))) {
         throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
       }
       const existing = tickets.get(request);
@@ -579,13 +795,28 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         const task = catalogNow?.list().tasks.find(item => item.id === id && item.key === key);
         const split = catalogNow?.chatTarget(key, id)?.delivery === "separate";
         if (!task || !catalogNow) throw new RequestError(409, "현재 진행 중인 작업을 다시 선택해 주세요.");
+        const parent = active.get(jobKey);
+        if (parent?.work) await parent.work;
+        const priorParent = parent?.record ?? await load(key, id);
+        if (priorParent?.reviewParked && (priorParent.state === "cleaning" || priorParent.state === "files")) {
+          const plan = await catalogNow.completion(key, id);
+          if (ticket.expires !== undefined || plan.planVersion !== ticket.planVersion) {
+            throw new RequestError(409, "현재 대화에서 최신 완료 요청을 확인해 주세요.");
+          }
+          const record = await reapproveParkedCleanup(priorParent, plan, request, { key, title: task.title, summary: plan.summary });
+          await save(record);
+          const job = { record };
+          jobs.push(job);
+          active.set(jobKey, job);
+          return;
+        }
         const scopes = split ? [...phasesFor(key, id), undefined] : [undefined];
         for (const phaseId of scopes) {
           const scoped = slot(key, id, phaseId);
           const previous = active.get(scoped);
           if (previous?.work) await previous.work;
           const priorRecord = previous?.record ?? await load(key, id, phaseId);
-          if (priorRecord && priorRecord.state !== "waiting") {
+          if (priorRecord && priorRecord.state !== "waiting" && !(phaseId !== undefined && priorRecord.state === "completed")) {
             if (split) continue;
             throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
           }
@@ -597,13 +828,38 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
             if (split) continue;
             throw new RequestError(409, "현재 작업 계획과 PR을 다시 확인해 주세요.");
           }
+          if (phaseId !== undefined && priorRecord?.state === "completed") {
+            if (plan.completionVersion === priorRecord.version) continue;
+            await checkFolder(priorRecord);
+            if (!priorRecord.removal) throw new RequestError(409, "세부 계획의 완료 기록을 확인해 주세요.");
+            if (ticket.expires !== undefined) throw new RequestError(409, "현재 대화에서 최신 완료 요청을 확인해 주세요.");
+            if (await dependencies.alreadyRemoved(plan, priorRecord.removal.targets)) {
+              const merged = await readMergedReceipts(plan, priorRecord.pulls ?? []);
+              const groups = [...completionTargets(plan)].map(([repository, target]) => ({
+                id: target.id, merges: merged.filter(pull => pull.repository === repository).map(pull => pull.merge),
+              }));
+              const basis = (values: Removal["groups"]) =>
+                values.map(({ id, merges }) => JSON.stringify([id, [...merges].sort()])).sort().join("\n");
+              if (basis(groups) !== basis(priorRecord.removal.groups)) {
+                throw new RequestError(409, "완료한 세부 계획의 PR과 지도 공개 근거를 확인해 주세요.");
+              }
+              const record: Record = { ...priorRecord, request, version: plan.completionVersion, relinkVersion: plan.relinkVersion,
+                state: "files", phaseWorktrees: plan.targets.map(({ path }) => path) };
+              await save(record);
+              const job = { record };
+              jobs.push(job);
+              active.set(scoped, job);
+              continue;
+            }
+          }
           const phaseWorktrees = split && phaseId === undefined ? plan.targets.map(({ path }) => path) : undefined;
           const { dev, ino } = await lstat(plan.folder);
           const title = phaseId === undefined ? task.title : task.phases.find(phase => phase.id === phaseId)!.title;
           const pulls = priorRecord?.folder === plan.folder && priorRecord.dev === dev && priorRecord.ino === ino
             ? priorRecord.pulls : undefined;
           const record: Record = { key, id, phaseId, request, version: plan.completionVersion, relinkVersion: plan.relinkVersion,
-            summary: { key, title, summary: plan.summary }, state: "waiting", folder: plan.folder, dev, ino, phaseWorktrees, pulls };
+            summary: { key, title, summary: plan.summary }, state: "waiting", folder: plan.folder, dev, ino, phaseWorktrees, pulls,
+            reviewRequirement: phaseId === undefined ? requiredReview(priorRecord?.reviewRequirement, plan.reviewState) : undefined };
           await save(record);
           const job = { record };
           jobs.push(job);

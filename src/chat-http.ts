@@ -1,9 +1,10 @@
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { validCompletionRequest, type ChatService } from "./chat.js";
 import { json, readJsonInput, RequestError } from "./local-http.js";
+import { parseReviewChatSelection, type ReviewChatContext } from "./pr-review.js";
 import type { TaskCatalog } from "./tasks.js";
 
-export async function handleChatRequest(chats: ChatService, taskTarget: TaskCatalog["chatTarget"] | undefined,
+export async function handleChatRequest(chats: ChatService, catalog: TaskCatalog | undefined,
   taskRoot: string | undefined, url: URL, request: IncomingMessage, response: ServerResponse) {
   const flow = url.searchParams.get("flow");
   if (flow !== null) {
@@ -37,7 +38,7 @@ export async function handleChatRequest(chats: ChatService, taskTarget: TaskCata
   const key = url.searchParams.get("task");
   const id = url.searchParams.get("id");
   const phaseId = url.searchParams.get("phase");
-  const target = key && id ? taskTarget?.(key, id, phaseId ?? undefined) : undefined;
+  const target = key && id ? catalog?.chatTarget(key, id, phaseId ?? undefined) : undefined;
   if ((key !== null || id !== null || phaseId !== null) && !target) {
     throw new RequestError(404, phaseId === null ? "진행 중 작업을 다시 선택해 주세요." : "진행 중 작업의 세부 계획을 다시 선택해 주세요.");
   }
@@ -78,7 +79,17 @@ export async function handleChatRequest(chats: ChatService, taskTarget: TaskCata
           throw new RequestError(400, "홈 대화의 질문을 확인해 주세요.");
         }
         const reviewedPlan = typeof input.reviewedPlan === "string" ? input.reviewedPlan : undefined;
-        await chats.send(target, input.text.trim(), input.completion, { taskRoot, reviewedPlan, flowRequest });
+        let reviewContext: ReviewChatContext | undefined;
+        if (input.reviewContext !== undefined) {
+          if (!catalog || !target || target.phaseId !== undefined) {
+            throw new RequestError(400, "강조한 PR은 같은 상위 작업 대화에서 확인해 주세요.");
+          }
+          let selection;
+          try { selection = parseReviewChatSelection(input.reviewContext); }
+          catch (error) { throw new RequestError(400, (error as Error).message); }
+          reviewContext = await catalog.reviewChat(target, selection);
+        }
+        await chats.send(target, input.text.trim(), input.completion, { taskRoot, reviewedPlan, flowRequest, reviewContext });
       } else if (input.action === "answer" && typeof input.request === "string" &&
           typeof input.choice === "number" && Number.isSafeInteger(input.choice)) {
         chats.answer(target, input.request, input.choice);
