@@ -1278,19 +1278,19 @@ test("사진 재전송 작업의 구현 방향과 단계별 구현 상세 및 �
   const testsPanel = page.getByRole("tabpanel", { name: "테스트 계획", exact: true });
   await work.getByText(task.review.problem, { exact: true }).waitFor();
   assert.deepEqual(await work.getByRole("heading", { level: 2 }).allTextContents(),
-    ["해결할 문제", "의도와 바뀌는 동작", "완료 기준"]);
+    ["해결할 문제", "의도와 바뀌는 동작", "완료 기준", "구현 방향"]);
   assert.ok(await work.getByText(task.review.intent, { exact: true }).isVisible());
   assert.ok(await work.getByText(task.review.change, { exact: true }).isVisible());
   assert.equal(await testsTab.count(), 0);
-  await work.getByText("구현 방향", { exact: true }).click();
-  assert.ok(await work.getByText(task.review.approach.method, { exact: true }).isVisible());
+  const direction = work.getByRole("region", { name: "구현 방향", exact: true });
+  await direction.getByText(task.review.approach.method, { exact: true }).waitFor();
   assert.equal(await work.getByText(appPhase.approach.reason, { exact: true }).count(), 0);
 
   for (const phase of [appPhase, serverPhase]) {
     const reference = task.phases.find(item => item.id === phase.id);
     await page.getByRole("button", { name: reference.title, exact: true }).click();
     await work.getByText(phase.summary, { exact: true }).waitFor();
-    assert.equal(await work.getByText("구현 방향", { exact: true }).isVisible(), false);
+    assert.equal(await direction.isVisible(), false);
     const detail = work.getByRole("heading", { name: "구현 상세", exact: true });
     if (phase.approach) {
       await detail.waitFor();
@@ -1368,8 +1368,7 @@ test("설명형 작업은 Chrome 대화에서 작성하고 같은 탭의 최신 
   const problem = review.getByRole("region", { name: "해결할 문제", exact: true });
   await problem.getByText("입력할 때마다 발생하는 검색 요청을 줄입니다.", { exact: true }).waitFor();
   assert.deepEqual(await review.getByRole("heading", { level: 2 }).allTextContents(),
-    ["해결할 문제", "의도와 바뀌는 동작", "완료 기준"]);
-  await review.getByText("구현 방향", { exact: true }).click();
+    ["해결할 문제", "의도와 바뀌는 동작", "완료 기준", "구현 방향"]);
   await review.getByText("마지막 입력 뒤 300ms를 기다립니다.", { exact: true }).waitFor();
   const method = review.getByRole("region", { name: "구현 방식", exact: true });
   assert.deepEqual(await method.locator("code").allTextContents(), ["Swift", "Combine", "debounce", "300ms"]);

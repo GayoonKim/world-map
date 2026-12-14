@@ -121,7 +121,7 @@ export function showTaskPreviews(
   const map = get("base-map").parentElement!;
   const notice = get("task-preview-error");
   const spinner = get("task-preview-spinner");
-  const commonDetails = get<HTMLDetailsElement>("task-review-details");
+  const direction = get("task-review-details");
   const phaseDetails = get("task-phase-details");
   const alternativesPanel = get("task-review-alternatives");
   const alternativeTables = get("task-review-alternative-tables");
@@ -296,7 +296,7 @@ export function showTaskPreviews(
     intent.hidden = intentText === undefined;
     renderReviewText(intent, intentText ?? "");
     renderReviewText(get("task-review-change"), review.change);
-    showApproach(commonDetails, review.approach);
+    showApproach(direction, review.approach);
     get("task-review-analogy").hidden = !review.analogy;
     renderReviewText(get("task-review-analogy-text"), review.analogy ?? "");
     for (const [id, texts] of [
@@ -656,7 +656,6 @@ export function showTaskPreviews(
 
   function selectConversation(task: TaskItem, phaseId?: string): void {
     const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
-    if (changedTask) commonDetails.open = false;
     showTab(planTab);
     open(task, phaseId);
     if (changedTask) events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
