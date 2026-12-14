@@ -121,6 +121,8 @@ export function showTaskPreviews(
   const map = get("base-map").parentElement!;
   const notice = get("task-preview-error");
   const spinner = get("task-preview-spinner");
+  const direction = get("task-review-details");
+  const phaseDetails = get("task-phase-details");
   const alternativesPanel = get("task-review-alternatives");
   const alternativeTables = get("task-review-alternative-tables");
   let catalog: TaskList = { tasks: [], revision: 0 };
@@ -252,12 +254,26 @@ export function showTaskPreviews(
     return response.json() as Promise<T>;
   }
 
+  function showApproach(container: HTMLElement, approach: TaskReview["approach"]): void {
+    const method = get("task-review-approach");
+    if (method.parentElement !== container) container.firstElementChild!.after(method, get("task-review-rationale"));
+    renderReviewText(get("task-review-technology"), approach.technology, true);
+    renderReviewText(get("task-review-method"), approach.method);
+    renderReviewText(get("task-review-reason"), approach.reason);
+    const architecture = get("task-review-architecture");
+    architecture.hidden = approach.architectureImpact === undefined;
+    renderReviewText(architecture.querySelector("p")!, approach.architectureImpact ?? "");
+    showReviewComparisons(approach);
+  }
+
   function showPlan(): void {
     const task = selected;
     if (!task) return;
     const preview = cache.get(taskViewKey(task))?.preview;
     const phase = preview?.phases?.find(({ id }) => id === selectedPhase);
+    const review = preview?.review;
     get("task-phase").hidden = selectedPhase === undefined;
+    get("task-review").hidden = selectedPhase !== undefined || !review;
     get("task-phase-title").textContent = task.phases.find(({ id }) => id === selectedPhase)?.title ?? "";
     renderReviewText(get("task-phase-summary"), phase?.summary ?? "");
     get("task-phase-changes").hidden = !phase?.changes.length;
@@ -266,12 +282,12 @@ export function showTaskPreviews(
       renderReviewText(item, reason);
       return item;
     }));
+    phaseDetails.hidden = !phase?.approach;
+    if (phase?.approach) showApproach(phaseDetails, phase.approach);
     setTabHidden(testsTab, selectedPhase === undefined);
     showTests(phase);
     showPullReviews(task, preview?.pullReviews ?? [], preview?.pullReviewError);
-    const review = preview?.review;
-    get("task-review").hidden = selectedPhase !== undefined || !review;
-    if (!review) return;
+    if (selectedPhase !== undefined || !review) return;
     const problem = review.problem ?? review.intent;
     get("task-review-problem").hidden = problem === undefined;
     renderReviewText(get("task-review-problem-text"), problem ?? "");
@@ -280,13 +296,7 @@ export function showTaskPreviews(
     intent.hidden = intentText === undefined;
     renderReviewText(intent, intentText ?? "");
     renderReviewText(get("task-review-change"), review.change);
-    renderReviewText(get("task-review-technology"), review.approach.technology, true);
-    renderReviewText(get("task-review-method"), review.approach.method);
-    renderReviewText(get("task-review-reason"), review.approach.reason);
-    const architecture = get("task-review-architecture");
-    architecture.hidden = review.approach.architectureImpact === undefined;
-    renderReviewText(architecture.querySelector("p")!, review.approach.architectureImpact ?? "");
-    showReviewComparisons(review.approach);
+    showApproach(direction, review.approach);
     get("task-review-analogy").hidden = !review.analogy;
     renderReviewText(get("task-review-analogy-text"), review.analogy ?? "");
     for (const [id, texts] of [
@@ -646,7 +656,6 @@ export function showTaskPreviews(
 
   function selectConversation(task: TaskItem, phaseId?: string): void {
     const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
-    if (changedTask) get<HTMLDetailsElement>("task-review-details").open = false;
     showTab(planTab);
     open(task, phaseId);
     if (changedTask) events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));

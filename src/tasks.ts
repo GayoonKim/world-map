@@ -588,7 +588,8 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
         const phases: PhasePreview[] = plan.phases.map(({ id, title }) => {
           const phase = phaseSequence(plan, entry.phases, id).at(-1)!;
           const tests = phase.tests ?? (plan.phases.length === 1 ? plan.review.tests : undefined);
-          return { id, title, summary: phase.summary, changes: phase.changes.map(({ id, reason }) => ({ id, reason })), tests };
+          return { id, title, summary: phase.summary, approach: phase.approach,
+            changes: phase.changes.map(({ id, reason }) => ({ id, reason })), tests };
         });
         return { review: plan.review, phases, pullReviews, pullReviewError, planVersion: entry.planVersion };
       } catch (error) {
