@@ -3224,6 +3224,15 @@ test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에�
   });
   await close.click({ trial: true });
 
+  await page.setViewportSize({ width: 360, height: 600 });
+  await page.waitForFunction(() => {
+    const bounds = selector => document.querySelector(selector).getBoundingClientRect();
+    return bounds("#map-stage").right <= innerWidth && bounds("#chat").right <= innerWidth &&
+      bounds("#close-node-source").right <= innerWidth && bounds("#node-source").bottom <= bounds("#chat").top;
+  }, undefined, { timeout: 2_000 });
+  await close.click({ trial: true, timeout: 2_000 });
+  await chatToggle.click({ trial: true, timeout: 2_000 });
+
   await page.setViewportSize({ width: 800, height: 600 });
   await sidebarToggle.click();
   await page.waitForFunction(() => document.getElementById("node-source").getBoundingClientRect().left >=
@@ -5062,7 +5071,16 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
     const frame = await card.boundingBox();
     assert.ok(frame && frame.x + frame.width <= chatFrame.x, "PR 본문이 대화 패널에 가리지 않아야 합니다.");
   }
-  await holdCard.getByRole("link", { name: "검사 로그 보기" }).click({ trial: true, timeout: 2000 });
+  const logLink = holdCard.getByRole("link", { name: "검사 로그 보기" });
+  await logLink.click({ trial: true, timeout: 2_000 });
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.waitForFunction(() => {
+    const bounds = selector => document.querySelector(selector).getBoundingClientRect();
+    return bounds("#chat").right <= innerWidth && bounds(".map").right <= innerWidth &&
+      bounds(".map").bottom <= bounds("#chat").top &&
+      [...document.querySelectorAll(".task-tab-entry")].every(card => card.getBoundingClientRect().right <= innerWidth);
+  }, undefined, { timeout: 2_000 });
+  await logLink.click({ trial: true, timeout: 2_000 });
   await page.setViewportSize({ width: 1034, height: 640 });
   await waitingCard.getByRole("heading").click();
   assert.equal(await highlighted.getByRole("heading").textContent(), "공용 전송 동작 조정");
