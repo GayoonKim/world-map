@@ -75,6 +75,9 @@ function describesPull(content: string, ref: PullReference, branch: string) {
   } catch { return false; }
 }
 
+export const completionSlot = (key: string, id: string, phaseId?: string) =>
+  digest(JSON.stringify(phaseId === undefined ? [key, id] : [key, id, phaseId]));
+
 export function remoteCompletion(config: string, catalog: () => TaskCatalog | undefined, dependencies: {
   busy(plan: CompletionPlan): Promise<boolean>;
   remote(id: string): RemoteBranch | undefined;
@@ -84,16 +87,19 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   alreadyRemoved(plan: CompletionPlan, targets: CleanupTarget[]): Promise<boolean>;
   remove(plan: CompletionPlan, targets: CleanupTarget[], recheck: () => Promise<void>): Promise<void>;
   changed(key: string, id: string): void;
+  suppliedPull?: (ref: PullReference, branch: string) => MergedPull | undefined;
+  exclusive?: (id: string, run: () => Promise<void>) => Promise<void>;
+  transferred?: (id: string) => Promise<boolean>;
 }) {
   const directory = join(config, "remote-completion");
   const tickets = new Map<string, Ticket>();
   const active = new Map<string, Job>();
   const resuming = new Set<string>();
   const arming = new Map<string, Promise<void>>();
-  const pulls = pullQueryQueue(concurrentPullBatches, (targets, control) => mergedPullBatch(config, targets, control));
+  const pulls = dependencies.suppliedPull ? undefined :
+    pullQueryQueue(concurrentPullBatches, (targets, control) => mergedPullBatch(config, targets, control));
   let closed = false;
-  const slot = (key: string, id: string, phaseId?: string) =>
-    digest(JSON.stringify(phaseId === undefined ? [key, id] : [key, id, phaseId]));
+  const slot = completionSlot;
   const path = (key: string, id: string, phaseId?: string) => join(directory, slot(key, id, phaseId) + ".json");
   const phasesFor = (key: string, id: string) => catalog()?.chatTarget(key, id)?.phaseVersions?.keys() ?? [];
   const busy = (job: Job) => job.record.phaseId === undefined &&
@@ -227,7 +233,8 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   }
 
   function requestPull(job: Job, key: string, target: PullLookup, round: PullRound) {
-    const query = pulls.request(key, target, job.retries?.get(key), round.get(key));
+    if (dependencies.suppliedPull) return Promise.resolve(dependencies.suppliedPull(target.ref, target.branch));
+    const query = pulls!.request(key, target, job.retries?.get(key), round.get(key));
     round.set(key, query);
     return query;
   }
@@ -255,9 +262,14 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     try {
       cached = stored ? await read() : undefined;
       if (stored && cached !== undefined && digest(cached) === stored.digest) {
+        const recorded = JSON.parse(cached) as MergedPull;
+        const supplied = dependencies.suppliedPull?.(ref, branch);
+        if (dependencies.suppliedPull && (recorded.head !== supplied?.head || recorded.merge !== supplied?.merge)) {
+          throw new Error("저장한 병합 기록과 승인된 PR의 실제 병합 결과를 다시 확인해 주세요.");
+        }
         job.retries?.delete(key);
         job.unconfirmed?.delete(key);
-        return { pull: JSON.parse(cached) as MergedPull };
+        return { pull: recorded };
       }
       const open = job.unconfirmed?.get(key);
       query = open?.query ?? requestPull(job, key, { ref, branch }, round);
@@ -682,7 +694,10 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     if (job.work) return refreshUnconfirmedPulls(job, job.work, round);
     let registered!: () => void;
     const registration = new Promise<void>(resolve => { registered = resolve; });
-    job.work = process(job, round, registered).catch(async error => {
+    const execute = async () => {
+      if (!await dependencies.transferred?.(job.record.id)) await process(job, round, registered);
+    };
+    job.work = (dependencies.exclusive ? dependencies.exclusive(job.record.id, execute) : execute()).catch(async error => {
       if (error instanceof PullLinksChanged) {
         if (job.error !== undefined || job.merged !== undefined) {
           job.error = undefined;
@@ -717,7 +732,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       registered();
       job.work = undefined;
       const { key, id, phaseId, state } = job.record;
-      if (phaseId !== undefined && state === "completed") {
+      if (!dependencies.suppliedPull && phaseId !== undefined && state === "completed") {
         const parent = active.get(slot(key, id));
         if (parent?.record.phaseWorktrees) run(parent, round);
       }
@@ -726,7 +741,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   }
 
   let collecting = false;
-  const timer = setInterval(() => {
+  const timer = dependencies.suppliedPull ? undefined : setInterval(() => {
     for (const [request, ticket] of tickets) {
       if (ticket.expires !== undefined && ticket.expires <= Date.now()) tickets.delete(request);
     }
@@ -735,11 +750,11 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     const round: PullRound = new Map();
     void Promise.all([...active.values()].map(job => run(job, round))).then(() => {
       collecting = false;
-      pulls.poll();
+      pulls?.poll();
     });
   }, pullPollingMilliseconds).unref();
 
-  return {
+  const api = {
     prepare(key: string, id: string, request: string) {
       const target = catalog()?.chatTarget(key, id);
       if (!target || !target.planVersion) return;
@@ -791,6 +806,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       const jobKey = slot(key, id);
       const register = (arming.get(jobKey) ?? Promise.resolve()).catch(() => {}).then(async () => {
         if (!remote) return;
+        if (await dependencies.transferred?.(id)) throw new RequestError(409, "이 작업은 finish-pr로 마무리해 주세요.");
         const catalogNow = catalog();
         const task = catalogNow?.list().tasks.find(item => item.id === id && item.key === key);
         const split = catalogNow?.chatTarget(key, id)?.delivery === "separate";
@@ -873,10 +889,11 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         if (arming.get(jobKey) === register) arming.delete(jobKey);
         tickets.delete(request);
         dependencies.changed(key, id);
-        for (const job of jobs) run(job);
+        if (!dependencies.suppliedPull) for (const job of jobs) run(job);
       }
     },
     async resume(key: string, id: string, request: string) {
+      if (await dependencies.transferred?.(id)) return;
       const keyId = slot(key, id);
       if (resuming.has(keyId) || arming.has(keyId) || !catalog()?.chatTarget(key, id)) return;
       resuming.add(keyId);
@@ -892,7 +909,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
           await save(record);
           const job = { record };
           active.set(scoped, job);
-          run(job);
+          if (!dependencies.suppliedPull) run(job);
           resumed = true;
         }
         return resumed ? request : undefined;
@@ -918,9 +935,32 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     async close() {
       closed = true;
       clearInterval(timer);
-      pulls.close();
+      pulls?.close();
       await Promise.allSettled(arming.values());
       await Promise.all([...active.values()].map(job => job.work));
+    },
+  };
+  return {
+    ...api,
+    async advance(key: string, id: string, request: string) {
+      if (!dependencies.suppliedPull) throw new Error("로컬 마무리 실행을 확인해 주세요.");
+      const parent = await load(key, id);
+      if (parent?.state === "completed") return { completed: true };
+      await api.resume(key, id, request);
+      if (!parent || parent.state === "waiting") {
+        api.prepare(key, id, request);
+        api.start(key, id, request);
+        await api.arm(key, id, request, true);
+      }
+      for (const phaseId of [...phasesFor(key, id), undefined]) {
+        const job = active.get(slot(key, id, phaseId));
+        if (!job) continue;
+        run(job);
+        await job.work;
+        if (job.error) return { completed: false, error: job.error, removing: job.record.state === "cleaning" || job.record.state === "files" };
+      }
+      const current = active.get(slot(key, id))?.record;
+      return { completed: current?.state === "completed", removing: current?.state === "cleaning" || current?.state === "files" };
     },
   };
 }

@@ -601,11 +601,20 @@ export function showTaskPreviews(
         const name = document.createElement("span");
         name.textContent = task.title;
         taskHeading.append(name);
-        if (task.reviewStatus) {
+        if (task.finish || task.reviewStatus) {
           const status = document.createElement("span");
           status.className = "task-row-status";
-          status.dataset.status = task.reviewStatus;
-          status.textContent = statusText[task.reviewStatus];
+          if (task.finish) {
+            status.textContent = `${task.finish.merged}/${task.finish.required} 병합`;
+            if (task.finish.error) {
+              status.dataset.status = "hold";
+              status.title = task.finish.error;
+              status.textContent += ", 정리 보류";
+            }
+          } else if (task.reviewStatus) {
+            status.dataset.status = task.reviewStatus;
+            status.textContent = statusText[task.reviewStatus];
+          }
           taskHeading.append(" ", status);
         }
         taskFolder.append(taskHeading);

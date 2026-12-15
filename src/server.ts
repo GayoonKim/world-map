@@ -22,6 +22,9 @@ import { openTaskCatalog } from "./tasks.js";
 import type { PreparationPlan, TaskCatalog } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
 import { remoteCompletion } from "./remote-completion.js";
+import { registeredRepositories, verifyWorktree } from "./registered-repositories.js";
+import { FinishBusy, finishKey, readFinish, withFinishLock } from "./finish-record.js";
+import { observeFinishPr } from "./finish-pr-observer.js";
 import { cleanBranch, git, githubRepository, includesCommit, syncRemote, validBranch, validRepository, type RemoteBranch } from "./remote-sync.js";
 
 const project = await realpath(process.cwd());
@@ -106,31 +109,10 @@ const retiring = new Set<Promise<void>>();
 let origin: string;
 
 async function loadRegistration(): Promise<void> {
-  try {
-    const handle = await open(registrationPath, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    try {
-      if (!(await handle.stat()).isFile()) throw new Error("파일이 아닙니다.");
-      const data = JSON.parse(await handle.readFile("utf8")) as { repositories?: unknown };
-      const list = data.repositories === undefined ? [data] : data.repositories;
-      if (!Array.isArray(list) || !list.length) throw new Error("형식 오류");
-      const paths = new Set<string>();
-      for (const item of list) {
-        if (typeof item?.id !== "string" || !item.id || typeof item.path !== "string" || !item.path ||
-            repositories.has(item.id) || paths.has(item.path)) throw new Error("형식 오류");
-        const entry = repositoryEntry({ id: item.id, path: item.path, status: "pending" });
-        if (item.remote !== undefined) {
-          if (!validRepository(item.remote?.repository) || !validBranch(item.remote?.branch)) throw new Error("원격 브랜치 형식 오류");
-          entry.remote = { repository: item.remote.repository.toLowerCase(), branch: item.remote.branch };
-        }
-        repositories.set(item.id, entry);
-        paths.add(item.path);
-      }
-    } finally {
-      await handle.close();
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    throw new Error("저장소 등록 설정을 읽을 수 없습니다. .worldmap/repository.json을 확인해 주세요.");
+  for (const [id, item] of await registeredRepositories(registrationPath)) {
+    const entry = repositoryEntry({ id, path: item.path, status: "pending" });
+    entry.remote = item.remote;
+    repositories.set(id, entry);
   }
 }
 
@@ -146,31 +128,6 @@ async function repositoryRoot(input: string): Promise<string> {
     throw new RequestError(400, "Git 저장소의 최상위 폴더를 입력해 주세요.");
   }
   return candidate;
-}
-
-async function verifyWorktree(worktree: string, repository: string): Promise<{ dev: number; ino: number }> {
-  try {
-    const identity = await lstat(worktree);
-    if (worktree === repository || await realpath(worktree) !== worktree || !(await lstat(join(worktree, ".git"))).isFile()) {
-      throw new Error();
-    }
-    const [membership, working, base] = await Promise.all([
-      execGit("git", ["-C", repository, "worktree", "list", "--porcelain", "-z"], gitOptions),
-      execGit("git", [
-        "-C", worktree, "rev-parse", "--path-format=absolute", "--show-toplevel", "--git-common-dir",
-      ], gitOptions),
-      execGit("git", ["-C", repository, "rev-parse", "--path-format=absolute", "--git-common-dir"], gitOptions),
-    ]);
-    const listed = membership.stdout.split("\0").filter((field) => field.startsWith("worktree "))
-      .map((field) => resolve(field.slice("worktree ".length)));
-    const [root, common, ...unexpected] = working.stdout.trimEnd().split(/\r?\n/);
-    if (!common || unexpected.length || !listed.includes(worktree) || await realpath(root) !== worktree ||
-        await realpath(common) !== await realpath(base.stdout.trimEnd()) ||
-        !sameRoot(identity, await lstat(worktree))) throw new Error();
-    return { dev: identity.dev, ino: identity.ino };
-  } catch {
-    throw new Error("등록된 저장소에 연결된 작업 전용 worktree 경로를 확인해 주세요.");
-  }
 }
 
 async function persist(repository: Entry): Promise<void> {
@@ -239,7 +196,11 @@ const preparation = workspacePreparation(config, id => repositories.get(id)?.sta
 }, verifyWorktree, task => {
   emitEvent("task-preparation", { task });
   void tasks?.refreshPullReviews();
-});
+}, (id, prepare) => withFinishLock(config, finishKey(id), async () => {
+  const finishing = await readFinish(config, finishKey(id));
+  if (finishing && finishing.state !== "waiting") throw new Error("진행 중인 PR 마무리를 먼저 확인해 주세요.");
+  await prepare();
+}));
 async function implementationActivity(plan: PreparationPlan, request?: string) {
   const paths = plan.targets.map(target => join(plan.folder, target.path));
   try {
@@ -250,20 +211,26 @@ async function implementationActivity(plan: PreparationPlan, request?: string) {
     throw new RequestError(409, (error as Error).message);
   }
 }
+async function currentPublication(id: string, published: { tip: string; publication: string }) {
+  const entry = repositories.get(id);
+  return !!entry?.remote && entry.database?.publication === published.publication &&
+      entry.database?.commit === published.tip && await cleanBranch(entry.state.path, entry.remote).catch(() => "") === published.tip;
+}
 const completion = remoteCompletion(config, () => tasks, {
   busy: async plan => await implementationActivity(plan) === "busy",
   remote: id => repositories.get(id)?.remote,
   sync: refreshForCompletion,
-  current: async (id, published) => {
-    const entry = repositories.get(id);
-    return !!entry?.remote && entry.database?.publication === published.publication &&
-      entry.database?.commit === published.tip && await cleanBranch(entry.state.path, entry.remote).catch(() => "") === published.tip;
-  },
+  current: currentPublication,
   cleanup: preparation.inspectCleanup,
   alreadyRemoved: preparation.alreadyRemoved,
   remove: preparation.removePrepared,
+  transferred: async id => !!await readFinish(config, finishKey(id)),
+  exclusive: (id, run) => withFinishLock(config, finishKey(id), run, true).catch(error => {
+    if (!(error instanceof FinishBusy)) throw error;
+  }),
   changed: (key, id) => emitEvent("remote-completion", { key, id }),
 });
+let finishObserver: Awaited<ReturnType<typeof observeFinishPr>> | undefined;
 
 const quietMilliseconds = 300;
 const maximumCollectionMilliseconds = 2_000;
@@ -683,6 +650,15 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   const route = url.pathname;
   const repositoryId = url.searchParams.get("repository");
   const entry = repositoryId === null ? repositories.values().next().value : repositories.get(repositoryId);
+  if (route === "/api/finish-pr-publication" && request.method === "GET") {
+    if (expectedProject !== projectId) throw new RequestError(409, "같은 World Map 프로젝트를 확인해 주세요.");
+    const key = url.searchParams.get("key") ?? "";
+    const requestId = url.searchParams.get("request") ?? "";
+    const repository = url.searchParams.get("repository") ?? "";
+    const publication = url.searchParams.get("publication") ?? "";
+    json(response, 200, { current: await finishObserver?.current(key, requestId, repository, publication) ?? false });
+    return;
+  }
   if (route === "/api/task-completion" && (request.method === "GET" || request.method === "POST")) {
     const key = url.searchParams.get("task");
     const id = url.searchParams.get("id");
@@ -885,7 +861,8 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       return;
     }
     if (route === "/api/tasks") {
-      json(response, 200, tasks?.list() ?? { tasks: [], revision: 0, error: tasksError });
+      const list = tasks?.list() ?? { tasks: [], revision: 0, error: tasksError };
+      json(response, 200, { ...list, tasks: list.tasks.map(task => ({ ...task, finish: finishObserver?.status(task.key) })) });
       return;
     }
     if (route === "/api/task") {
@@ -945,11 +922,26 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
 
 await loadRegistration();
 try {
-  tasks = await openTaskCatalog(project, config, process.argv.slice(2), () => emitEvent("tasks"),
+  tasks = await openTaskCatalog(project, config, process.argv.slice(2), () => {
+    emitEvent("tasks");
+    finishObserver?.catalogChanged();
+  },
     async plan => (await preparation.view(plan)).status === "ready");
 } catch (error) {
   tasksError = `작업 폴더를 열 수 없습니다. ${(error as Error).message}`;
 }
+finishObserver = await observeFinishPr(config, {
+  changed: () => emitEvent("tasks"),
+  completed: task => emitEvent("task-completed", task),
+  active: key => tasks?.list().tasks.some(item => item.key === key) ?? true,
+  sync: refreshForCompletion,
+  current: currentPublication,
+  blocked: async record => {
+    if (!tasks || !tasks.chatTarget(record.task.key, record.id)) return true;
+    const plan = await tasks.preparation(record.task.key, record.id);
+    return (await preparation.view(plan)).status === "preparing" || await implementationActivity(plan) === "busy";
+  },
+});
 const server = createServer((request, response) => {
   if (stopping) { json(response, 503, { error: "World Map을 종료하고 있습니다." }); return; }
   void route(request, response).catch((error) => {
@@ -1015,7 +1007,7 @@ async function stop(): Promise<void> {
   }, 60_000);
   timer.unref();
   try {
-    await Promise.all([preparation.close(), completion.close(), ...Array.from(repositories.values(), repository => repository.syncing?.catch(() => {}))]);
+    await Promise.all([preparation.close(), completion.close(), finishObserver?.close(), ...Array.from(repositories.values(), repository => repository.syncing?.catch(() => {}))]);
     await Promise.all([tasks?.close(),
       ...Array.from(repositories.values(), (repository) => repository.active)]);
   } finally {
