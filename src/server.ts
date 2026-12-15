@@ -18,7 +18,7 @@ import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
 import { isAnalyzedSource, isProtected } from "./sources.js";
 import { currentPull, matchesPull } from "./pr-review.js";
-import { openTaskCatalog } from "./tasks.js";
+import { createTaskPlan, openTaskCatalog } from "./tasks.js";
 import type { PreparationPlan, TaskCatalog } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
 import { remoteCompletion } from "./remote-completion.js";
@@ -58,6 +58,8 @@ const staticFiles = new Map([
   ["/source-window-browser.js", [new URL("./source-window-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/source-prism.js", [new URL("./source-prism.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/task-browser.js", [new URL("./task-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/task-mcp-browser.js", [new URL("./task-mcp-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/chat-flow.js", [new URL("./chat-flow.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/chat-browser.js", [new URL("./chat-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/flow-graph.js", [new URL("./flow-graph.js", import.meta.url), "text/javascript; charset=utf-8"]],
 ] as const);
@@ -657,6 +659,15 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     const repository = url.searchParams.get("repository") ?? "";
     const publication = url.searchParams.get("publication") ?? "";
     json(response, 200, { current: await finishObserver?.current(key, requestId, repository, publication) ?? false });
+    return;
+  }
+  if (route === "/api/tasks" && request.method === "POST") {
+    if (expectedProject !== projectId || !tasks) {
+      throw new RequestError(409, "계획을 저장할 World Map 프로젝트의 작업 화면을 다시 열어 주세요.");
+    }
+    const { task, phases } = await readJsonInput(request, 256 * 1024);
+    const result = await createTaskPlan(tasks.root, task, phases, new Set(repositories.keys()));
+    json(response, result.created ? 201 : 200, result);
     return;
   }
   if (route === "/api/task-completion" && (request.method === "GET" || request.method === "POST")) {

@@ -761,10 +761,49 @@ export function showTaskPreviews(
     spinner.hidden = true;
   });
   events.addEventListener("tasks", () => void refresh());
+  async function currentPreview(task: TaskItem): Promise<TaskPreview> {
+    const selection = previewRequest;
+    const params = new URLSearchParams({ task: task.key, revision: String(catalog.revision) });
+    const preview = await getJson<TaskPreview>(`/api/task?${params}`);
+    if (selection !== previewRequest || preview.stale) {
+      throw new Error("선택 또는 계획이 바뀌었습니다. 현재 선택을 다시 확인해 주세요.");
+    }
+    return preview;
+  }
+
+  async function readSelectedTask() {
+    const repositories = [...repositoryNames.keys()];
+    const task = selected;
+    if (!task || taskMap.hidden) return { repositories, selected: null };
+    const phaseId = selectedPhase;
+    const preview = await currentPreview(task);
+    if (!preview.review) throw new Error(preview.error ?? "선택한 작업의 계획을 확인할 수 없습니다.");
+    const identity = { key: task.key, id: task.id, title: task.title };
+    if (phaseId === undefined) return { repositories, selected: {
+      scope: "task", task: identity, review: preview.review, phases: task.phases, planVersion: preview.planVersion,
+    } };
+    const phase = preview.phases?.find(({ id }) => id === phaseId);
+    if (!phase) throw new Error("선택한 하위 단계의 계획을 확인할 수 없습니다.");
+    return { repositories, selected: { scope: "phase", task: identity, phaseId, phase } };
+  }
+
+  async function readSelectedPull() {
+    const task = selected;
+    const highlight = highlightedReview;
+    if (!task?.id || !highlight || taskMap.hidden || activeTab !== prTab) return { selected: null };
+    const preview = await currentPreview(task);
+    if (highlight !== highlightedReview || activeTab !== prTab) {
+      throw new Error("선택한 PR이 바뀌었습니다. 현재 선택을 다시 확인해 주세요.");
+    }
+    const review = preview.pullReviews?.find(({ repository, number }) => JSON.stringify([taskViewKey(task), repository, number]) === highlight);
+    if (!review) throw new Error(preview.error ?? "선택한 PR의 최신 검토 기록을 확인해 주세요.");
+    return { selected: { task: { key: task.key, id: task.id, title: task.title }, planVersion: preview.planVersion, review } };
+  }
+
   const updateTaskRepositories = (names: Map<string, string>) => {
     if (names.size === repositoryNames.size && Array.from(names).every(([id, name]) => repositoryNames.get(id) === name)) return;
     repositoryNames = names;
     listView();
   };
-  return { updateTaskRepositories, reviewContext };
+  return { updateTaskRepositories, reviewContext, readSelectedTask, readSelectedPull };
 }

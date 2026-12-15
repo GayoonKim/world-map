@@ -9,7 +9,7 @@ export function json(response: ServerResponse, code: number, value: unknown): vo
   response.end(JSON.stringify(value));
 }
 
-export async function readJsonInput(request: IncomingMessage): Promise<Record<string, unknown>> {
+export async function readJsonInput(request: IncomingMessage, limit = 16_384): Promise<Record<string, unknown>> {
   if (!request.headers["content-type"]?.startsWith("application/json")) {
     throw new RequestError(415, "JSON 형식으로 요청해 주세요.");
   }
@@ -17,7 +17,7 @@ export async function readJsonInput(request: IncomingMessage): Promise<Record<st
   let bytes = 0;
   for await (const part of request) {
     bytes += part.length;
-    if (bytes > 16_384) throw new RequestError(413, "입력이 너무 큽니다.");
+    if (bytes > limit) throw new RequestError(413, "입력이 너무 큽니다.");
     parts.push(part);
   }
   let data;

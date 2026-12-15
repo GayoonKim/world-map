@@ -1,6 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { lstat, mkdir, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, writeFile } from "node:fs/promises";
 import { join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { watch } from "chokidar";
@@ -12,6 +12,7 @@ import type { CurrentPull, IssueDecisionSource, IssueView, ReviewAssessment, Rev
   ReviewChatContext, ReviewChatSelection, ReviewFile, ReviewIssue, ReviewView } from "./pr-review.js";
 import type { MergedPull } from "./remote-sync.js";
 import { isProtected, readSource } from "./sources.js";
+import { RequestError } from "./local-http.js";
 
 interface TaskEntry {
   completionVersion?: string;
@@ -210,6 +211,78 @@ function planSource(value: unknown): string {
     if (!value || typeof value !== "object" || Array.isArray(value)) return value;
     return Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]));
   });
+}
+
+export async function createTaskPlan(root: string, task: unknown, phases: unknown,
+  registeredRepositories: ReadonlySet<string>): Promise<{ key: string; id: string; created: boolean }> {
+  let plan: TaskPlan;
+  const files = new Map<string, unknown>([[commonPlanName, task]]);
+  try {
+    plan = parseTaskPlan(task);
+    const phaseInputs = new Map(Array.isArray(phases) ? phases.map(phase => [phase?.id, phase] as const) : []);
+    if (!Array.isArray(phases) || phaseInputs.size !== phases.length || phases.length !== plan.phases.length) {
+      throw new Error("공통 계획에 적힌 세부 계획을 각각 한 번씩 제출해 주세요.");
+    }
+    if (plan.workspaces.some(({ repositoryId }) => !registeredRepositories.has(repositoryId))) {
+      throw new Error("이 World Map에 등록된 저장소 ID를 지정해 주세요.");
+    }
+    for (const { id, file } of plan.phases) {
+      phaseOrder(plan, id);
+      const input = phaseInputs.get(id);
+      const phase = parsePhasePlan(input, id);
+      if (phase.workspaces?.some(workspace => !plan.workspaces.some(({ id }) => id === workspace))) {
+        throw new Error(`세부 계획 ${id}의 작업 공간을 공통 계획과 대조해 주세요.`);
+      }
+      files.set(file, input);
+    }
+  } catch (error) {
+    throw new RequestError(400, (error as Error).message);
+  }
+
+  const id = plan.id;
+  const key = `task-${createHash("sha256").update(id).digest("hex")}`;
+  const destination = join(root, key);
+  const matches = [];
+  for (const folder of await readdir(root, { withFileTypes: true })) {
+    if (!folder.isDirectory() || isProtected(root, join(root, folder.name))) continue;
+    const common = await readJson(root, join(root, folder.name, commonPlanName)).catch(() => undefined) as { id?: unknown } | undefined;
+    if (typeof common?.id === "string" && common.id.trim() === id) matches.push(folder.name);
+  }
+
+  const conflict = "같은 작업 ID의 다른 계획이 있습니다. 기존 작업을 확인해 주세요.";
+  async function existing(existingKey: string) {
+    await Promise.all(Array.from(files, async ([name, expected]) => {
+      const saved = await readJson(root, join(root, existingKey, name)).catch(() => undefined);
+      if (planSource(saved) !== planSource(expected)) throw new RequestError(409, conflict);
+    }));
+    return { key: existingKey, id, created: false };
+  }
+  if (matches.length > 1) throw new RequestError(409, conflict);
+  if (matches.length === 1) return existing(matches[0]);
+  const occupied = await lstat(destination).catch((error: NodeJS.ErrnoException) => {
+    if (error.code !== "ENOENT") throw error;
+  });
+  if (occupied) return existing(key);
+
+  // Publish the complete directory with one rename on the same volume.
+  const staging = join(root, ".worldmap");
+  await mkdir(staging, { recursive: true, mode: 0o700 });
+  if (await realpath(staging) !== staging) throw new RequestError(409, "작업 폴더의 실제 경로를 확인해 주세요.");
+  const pending = await mkdtemp(join(staging, "task-"));
+  try {
+    await Promise.allSettled(Array.from(files, ([name, value]) =>
+      writeFile(join(pending, name), JSON.stringify(value, null, 2) + "\n", { mode: 0o600, flag: "wx" }))).then(results => {
+      for (const result of results) if (result.status === "rejected") throw result.reason;
+    });
+    try { await rename(pending, destination); }
+    catch (error) {
+      if (!["EEXIST", "ENOTEMPTY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
+      return existing(key);
+    }
+    return { key, id, created: true };
+  } finally {
+    await rm(pending, { recursive: true, force: true });
+  }
 }
 
 async function readTask(root: string, key: string, before?: TaskEntry): Promise<TaskEntry | undefined> {

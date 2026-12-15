@@ -1,9 +1,10 @@
 import type { CodeNode, GroupView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
-import type { ChatFlowDelivery } from "./chat-flow.js";
+import { parseFlowResult, type ChatFlowDelivery } from "./chat-flow.js";
 import { focusFlowOverview, resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
 import { showChat } from "./chat-browser.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
 import { showTaskPreviews, type ReviewSourceTarget } from "./task-browser.js";
+import { connectTaskTools } from "./task-mcp-browser.js";
 import type { TaskItem } from "./plan.js";
 import { showWorldMap } from "./world-map-browser.js";
 
@@ -694,12 +695,12 @@ function connectGraph(events: EventTarget): void {
 const events = new EventTarget();
 showPanels(events);
 showSidebarTabs();
-const selectChat = showChat(events, graphFetch, () => Object.fromEntries(
-  view.repositories.flatMap(({ repository, publication }) => publication ? [[repository.id, publication]] : [])),
-  () => reviewContext());
-const { updateTaskRepositories, reviewContext } = showTaskPreviews(events, selectChat, graphFetch, openRelatedCode);
-events.addEventListener("chat-flow-result", event => {
-  const delivery = (event as CustomEvent<ChatFlowDelivery>).detail;
+const currentPublications = () => Object.fromEntries(view.repositories.flatMap(({ repository, publication }) =>
+  publication ? [[repository.id, publication]] : []));
+const selectChat = showChat(events, graphFetch, currentPublications, () => reviewContext());
+const { updateTaskRepositories, reviewContext, readSelectedTask, readSelectedPull } =
+  showTaskPreviews(events, selectChat, graphFetch, openRelatedCode);
+function renderFlow(delivery: ChatFlowDelivery, openMap = false): ResolvedFlowGraph {
   const resolved = resolveFlowGraph(view, delivery);
   const publications = flowPublications();
   const previous = activeFlow?.graph;
@@ -708,6 +709,7 @@ events.addEventListener("chat-flow-result", event => {
     : undefined;
   const flow = retained ?? resolved;
   if (flow.nodes.length) {
+    if (openMap && get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
     const topology = (graph: ResolvedFlowGraph) => JSON.stringify([
       (graph.presentation ?? graph).nodes.map(({ repository, node }) => JSON.stringify([repository, node.id])).sort(),
       (graph.presentation ?? graph).connections.map(({ kind, from, to, http }) =>
@@ -716,7 +718,7 @@ events.addEventListener("chat-flow-result", event => {
     const changed = !previous || topology(previous) !== topology(flow);
     const presentationChanged = flow.presentation?.summarized && JSON.stringify(previous?.presentation) !== JSON.stringify(flow.presentation);
     const boundariesChanged = JSON.stringify(previous?.boundaries) !== JSON.stringify(flow.boundaries);
-    const displayChanged = changed || presentationChanged || boundariesChanged;
+    const displayChanged = changed || presentationChanged || boundariesChanged || (openMap && previous?.title !== flow.title);
     if (displayChanged || retained) {
       activeFlow = retained && activeFlow
         ? { ...activeFlow, followUpDelivery: delivery, graph: flow }
@@ -727,7 +729,22 @@ events.addEventListener("chat-flow-result", event => {
       worldMap.update(view, repositoryNames(), flow);
     }
   }
+  return flow;
+}
+events.addEventListener("chat-flow-result", event => {
+  const flow = renderFlow((event as CustomEvent<ChatFlowDelivery>).detail);
   events.dispatchEvent(new CustomEvent<ResolvedFlowGraph>("chat-flow-graph", { detail: flow }));
+});
+connectTaskTools(graphFetch, {
+  readTask: readSelectedTask,
+  readPull: readSelectedPull,
+  showFlow(input) {
+    const result = parseFlowResult(input, crypto.randomUUID());
+    if (!result) throw new Error("흐름의 시작점과 코드 위치를 확인해 주세요.");
+    const flow = renderFlow({ result, publications: currentPublications() }, true);
+    if (!flow.nodes.length) throw new Error("현재 코드 지도에서 흐름의 시작점을 찾을 수 없습니다.");
+    return { title: flow.title, nodes: flow.nodes.length, connections: flow.connections.length, boundaries: flow.boundaries };
+  },
 });
 events.addEventListener("task-selected", () => closeNodeSource(false));
 events.addEventListener("open", () => {
