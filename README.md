@@ -27,6 +27,10 @@ npm이 설치 여부를 물으면 `y`를 입력하세요. 처음 실행하면 Wo
 
 ## Codex 연결
 
+Codex 내장 브라우저에서 실행 중인 World Map을 열면 WebMCP로 계획을 저장하고, 선택한 작업이나 PR의 맥락을 읽고, 코드 흐름을 같은 탭의 지도에 표시할 수 있습니다. [Codex 탭에서 계획 저장과 탐색](https://github.com/GayoonKim/world-map/blob/main/docs/architecture.md#codex-탭에서-작성한-계획은-world-map이-저장)
+
+### World Map 자체 대화 사용
+
 로그인한 Codex CLI를 준비한 뒤, 분석할 Git 저장소의 최상위 폴더에서 실행하세요.
 
 ```sh

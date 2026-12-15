@@ -60,7 +60,7 @@ function showPanels(events: EventTarget): void {
 
   for (const panel of panels) {
     panel.toggle.disabled = !panel.enabled;
-    if (!panel.enabled) panel.toggle.title = "--codex-chat 옵션으로 대화를 켤 수 있습니다.";
+    panel.toggle.hidden = !panel.enabled;
     const setExpanded = (expanded: boolean) => {
       if (wide.matches) panel.visible = expanded;
       else overlay = expanded ? panel : undefined;

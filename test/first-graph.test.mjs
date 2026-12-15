@@ -95,6 +95,8 @@ test("Codex 탭 도구가 새 계획과 선택한 단계, PR, 코드 흐름을 �
   await showTasks(page);
   await page.getByText("진행 중 작업이 없습니다.").waitFor();
   assert.equal(await page.locator("#chat-toggle").isEnabled(), false);
+  assert.equal(await page.locator("#chat-toggle").isVisible(), false);
+  assert.equal(await page.locator("#chat").isVisible(), false);
   await page.waitForFunction(() => window.testTools?.has("create_task_plan"));
   assert.equal(decoded(await call("read_selected_task")).selected, null);
 
@@ -3556,7 +3558,7 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
     });
   }));
   assert.equal(await page.getByRole("button", { name: "저장소 등록" }).count(), 0);
-  assert.equal(await page.getByRole("button", { name: "대화", exact: true }).isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "대화", exact: true }).count(), 0);
   assert.match(addRepository(server.url, repository), /저장소 등록 완료/);
   const persisted = JSON.parse(await readFile(join(project, ".worldmap", "repository.json"), "utf8"));
   assert.equal(persisted.path, repository);
