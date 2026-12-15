@@ -26,15 +26,17 @@ if (command === "pr" && args[0] === "view") {
   const result = await readPull(Number(args[1]), repository);
   if (!result) process.exit(2);
   console.log(JSON.stringify(result));
-} else if (command === "api" && /^repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(args.at(-1))) {
-  const [, owner, repository, , number] = args.at(-1).split("/");
+} else if (command === "api" && args.includes("graphql") && !args.includes("--include")) {
+  const field = name => args.find(arg => arg.startsWith(name + "="))?.slice(name.length + 1);
+  const owner = field("owner");
+  const repository = field("name");
+  const number = field("number");
   const value = pulls[number];
   if (!value || value.url !== "https://github.com/" + owner + "/" + repository + "/pull/" + number || value.failLatest) process.exit(2);
-  console.log(JSON.stringify({
-    number: value.number, html_url: value.url, state: value.state === "OPEN" ? "open" : "closed",
-    merged: value.state === "MERGED", merge_commit_sha: value.mergeCommit?.oid,
-    draft: value.draft, title: value.title, head: { sha: value.headRefOid }, base: { sha: value.baseSha, ref: value.baseRefName },
-  }));
+  console.log(JSON.stringify({ data: { repository: { pullRequest: {
+    ...value, isDraft: value.draft === true, baseRefOid: value.baseSha,
+    baseRef: { name: value.baseRefName, target: { oid: value.baseSha } },
+  } } } }));
 } else if (command === "api" && args.includes("graphql") && args.includes("--include")) {
   const query = args.find(value => value.startsWith("query="));
   const groups = [...query.matchAll(/(r\d+):repository\(owner:"([^"]+)",name:"([^"]+)"\)\{((?:p\d+:pullRequest\(number:\d+\)\{\.\.\.PullFields\}\s*)+)\}/g)];

@@ -232,17 +232,35 @@ export function parseReviewChatSelection(value: unknown): ReviewChatSelection {
 
 export async function currentPull(folder: string, ref: PullRequestReference): Promise<CurrentPull> {
   if (!validRepository(ref.repository) || !positive(ref.number)) throw new Error("연결된 PR을 확인해 주세요.");
-  const path = "repos/" + ref.repository + "/pulls/" + ref.number;
-  const data = await github(folder, ["api", "--hostname", "github.com", path]) as {
-    number?: number; html_url?: string; state?: string; draft?: boolean; title?: string; merged?: boolean; merge_commit_sha?: string;
-    head?: { sha?: string }; base?: { sha?: string; ref?: string };
+  const [owner, name] = ref.repository.split("/");
+  const query = `query($owner: String!, $name: String!, $number: Int!) {
+    repository(owner: $owner, name: $name) {
+      pullRequest(number: $number) {
+        number url state isDraft title headRefOid baseRefOid baseRefName
+        baseRef { name target { oid } }
+        mergeCommit { oid }
+      }
+    }
+  }`;
+  const result = await github(folder, ["api", "--hostname", "github.com", "graphql", "-f", "query=" + query,
+    "-f", "owner=" + owner, "-f", "name=" + name, "-F", "number=" + ref.number]) as {
+    data?: { repository?: { pullRequest?: {
+      number?: number; url?: string; state?: string; isDraft?: boolean; title?: string; headRefOid?: string;
+      baseRefOid?: string; baseRefName?: string; baseRef?: { name?: string; target?: { oid?: string } };
+      mergeCommit?: { oid?: string };
+    } | null } | null };
   };
-  if (data?.number !== ref.number || data.html_url?.toLowerCase() !== "https://github.com/" + ref.repository.toLowerCase() + "/pull/" + ref.number ||
-      !commit(data.head?.sha) || !commit(data.base?.sha) || !validBranch(data.base?.ref) ||
-      (data.state !== "open" && data.state !== "closed")) throw new Error("GitHub에서 PR의 최신 기준을 확인할 수 없습니다.");
-  return { head: data.head.sha, base: data.base.sha, baseRef: data.base.ref,
-    open: data.state === "open", draft: data.draft === true,
-    merge: data.state === "closed" && data.merged === true && commit(data.merge_commit_sha) ? data.merge_commit_sha : undefined,
+  const data = result?.data?.repository?.pullRequest;
+  const open = data?.state === "OPEN";
+  // The saved PR base can lag behind the branch used for the next merge.
+  const base = open ? data?.baseRef?.target?.oid : data?.baseRefOid;
+  if (data?.number !== ref.number || data.url?.toLowerCase() !== "https://github.com/" + ref.repository.toLowerCase() + "/pull/" + ref.number ||
+      !commit(data.headRefOid) || !commit(base) || !validBranch(data.baseRefName) || typeof data.isDraft !== "boolean" ||
+      (open ? data.baseRef?.name !== data.baseRefName : data.state !== "CLOSED" && data.state !== "MERGED")) {
+    throw new Error("GitHub에서 PR의 최신 기준을 확인할 수 없습니다.");
+  }
+  return { head: data.headRefOid, base, baseRef: data.baseRefName, open, draft: data.isDraft,
+    merge: data.state === "MERGED" && commit(data.mergeCommit?.oid) ? data.mergeCommit.oid : undefined,
     title: typeof data.title === "string" ? data.title.trim() || undefined : undefined };
 }
 

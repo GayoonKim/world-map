@@ -152,6 +152,8 @@ test("finish-pr이 기본 World Map에서 공유 PR 두 개를 마무리하고 �
   assert.equal(git(f.bare, "rev-parse", "main"), f.head1);
   await access(f.worktree);
   await page.getByText("1/2 병합", { exact: true }).waitFor({ timeout: 8000 });
+  await assert.rejects(f.command(43), error => error.stderr.includes("기준 브랜치"));
+  assert.equal(git(f.bare, "rev-parse", "main"), f.head1);
   await f.approve(f.head1);
   const second = await f.command(43);
   assert.deepEqual(second, { status: "completed", merged: 2, required: 2 });

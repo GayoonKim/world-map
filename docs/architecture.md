@@ -54,7 +54,7 @@ World Map은 열린 Codex 대화의 권한 프로필, 승인 정책과 검토 �
 
 팀의 기준으로 검토한 결과는 공통 계획 옆의 `worldmap-pr-review.json`에 저장합니다. 새 검토 기록은 `schemaVersion: 3`, 작업 상세 API의 `planVersion`, `reviews`와 `issues` 배열을 사용합니다. 기존 v1과 v2 기록은 같은 공통 PR 판정 계약으로 읽습니다. 기존 판정을 쟁점으로 옮길 때는 당시 동작과 결과를 재검토하고 고정 ID를 부여합니다.
 
-- `reviews[]`의 PR 기준은 GitHub 저장소 `repository`, PR 번호 `number`, PR 커밋 전체 SHA `head`, 기준 브랜치 커밋 전체 SHA `base`, 기준 브랜치 이름 `baseRef`입니다.
+- `reviews[]`의 PR 기준은 GitHub 저장소 `repository`, PR 번호 `number`, PR 커밋 전체 SHA `head`, 기준 브랜치 커밋 전체 SHA `base`, 기준 브랜치 이름 `baseRef`입니다. 열린 PR의 `base`에는 GitHub의 실제 대상 브랜치 끝 커밋인 `baseRef.target.oid`를 기록합니다. 닫힌 PR의 과거 기준은 GitHub에 저장된 `baseRefOid`를 읽습니다.
 - 통과는 `status: "pass"`로 기록합니다. 최신 승인 계획과 일치한 통과는 조치 목록에서 숨깁니다. 사람 리뷰 `"review"`는 `reason`에 실제 동작과 문제, `nextAction`에 사용자가 정할 질문과 선택지를 적습니다. 보류 `"hold"`는 같은 항목에 보류 이유와 다음 조치를 적습니다. 선행 PR을 기다리는 경우 어떤 PR을 왜 기다리는지와 다음 확인을 적습니다.
 - 판정에는 담당 역할 `owner`, 코드 위치 `source: { "path": "...", "line": 1 }`, 같은 저장소의 GitHub Actions 실행 주소 `log`를 연결할 수 있습니다. v1의 통과나 검사 근거를 포함한 판정의 `verification.head`가 PR의 `head`와 다르면 보류합니다. 계획만 바뀌고 PR 기준이 그대로라면 보류 카드에서 기존 질문도 보여 줍니다.
 
