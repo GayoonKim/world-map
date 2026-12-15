@@ -82,6 +82,7 @@ export interface TaskItem {
   hasImplementation?: boolean;
   summary?: TaskSummary;
   reviewStatus?: ReviewView["status"];
+  finish?: { merged: number; required: number; error?: string };
   error?: string;
 }
 

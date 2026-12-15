@@ -105,6 +105,26 @@ export async function github(folder: string, args: string[]): Promise<unknown> {
   }
 }
 
+export async function finishPull(folder: string, ref: PullReference, head: string,
+  method: "merge" | "squash" | "rebase", recheck: () => Promise<void>): Promise<void> {
+  if (!validRepository(ref.repository) || !Number.isSafeInteger(ref.number) || ref.number <= 0 || !revision(head)) {
+    throw new Error("병합을 승인한 PR과 커밋을 확인해 주세요.");
+  }
+  const args = [String(ref.number), "--repo", "github.com/" + ref.repository];
+  try {
+    await exec("gh", ["pr", "checks", ...args, "--required", "--watch", "--interval", "3"],
+      { ...githubOptions(folder), timeout: 120_000 });
+  } catch (error) {
+    const failure = error as { code?: unknown; stderr?: unknown };
+    // gh reports an empty check list as exit 1. GitHub still enforces its merge rules.
+    const noRequired = failure.code === 1 && typeof failure.stderr === "string" &&
+      /^no (?:required )?checks reported on the '[^\r\n]+' branch$/.test(failure.stderr.trim());
+    if (!noRequired) throw new Error("PR 필수 검사의 통과를 확인하지 못했습니다. 검사 상태를 확인한 뒤 다시 실행해 주세요.");
+  }
+  await recheck();
+  await exec("gh", ["pr", "merge", ...args, "--match-head-commit", head, "--" + method], githubOptions(folder));
+}
+
 async function confirmPull({ ref, branch }: PullLookup, response: unknown,
   readBranch: () => Promise<unknown>): Promise<MergedPull | undefined> {
   const result = response as {

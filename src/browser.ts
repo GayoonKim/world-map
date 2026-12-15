@@ -676,6 +676,11 @@ function connectGraph(events: EventTarget): void {
         if (source === stream && verified) events.dispatchEvent(new MessageEvent(name, { data: event.data }));
       });
     }
+    stream.addEventListener("task-completed", (event: MessageEvent<string>) => {
+      if (source !== stream || !verified) return;
+      try { events.dispatchEvent(new CustomEvent("task-completed", { detail: JSON.parse(event.data) })); }
+      catch { /* Wait for the next valid completion event. */ }
+    });
   }
   window.addEventListener("pagehide", (event) => {
     if (event.persisted) return;

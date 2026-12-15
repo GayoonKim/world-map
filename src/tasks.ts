@@ -362,8 +362,8 @@ function reviewPhase(entry: TaskEntry, ref: PullRequestReference): string | unde
 type PlanApproval = (plan: PreparationPlan) => Promise<boolean>;
 
 export async function openTaskCatalog(project: string, config: string, argv: string[], changed: () => void,
-  approved: PlanApproval): Promise<TaskCatalog> {
-  return openTaskCatalogAt(await taskFolder(project, config, argv), changed, approved);
+  approved?: PlanApproval, options?: { observePullReviews?: boolean }): Promise<TaskCatalog> {
+  return openTaskCatalogAt(await taskFolder(project, config, argv), changed, approved, options);
 }
 
 export async function openTaskCatalogAt(root: string, changed: () => void, approved?: PlanApproval,

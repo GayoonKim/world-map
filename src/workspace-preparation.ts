@@ -40,6 +40,7 @@ async function readRecord(path: string): Promise<string | undefined> {
 
 export function workspacePreparation(
   config: string, repositoryPath: (id: string) => string | undefined, git: Git, verify: Verify, changed: (task: string) => void,
+  exclusive?: (id: string, run: () => Promise<void>) => Promise<void>,
 ) {
   const directory = join(config, "workspace-preparation");
   const running = new Map<string, Promise<void>>();
@@ -235,7 +236,7 @@ export function workspacePreparation(
       for (const version of plan.coveredVersions ?? []) await state(join(directory, version + ".json"), { status: "ready" });
       await state(path, { status: "ready" });
     };
-    const job = preparation().catch(async error => {
+    const job = (exclusive ? exclusive(plan.id, preparation) : preparation()).catch(async error => {
       const detail = error instanceof Error && !("code" in error) ? error.message : "작업 공간 준비 기록과 경로의 쓰기 권한을 확인해 주세요.";
       await state(path, { status: "failed", error: detail });
     }).catch(() => { console.error("작업 공간 준비 상태를 저장할 수 없습니다."); }).finally(() => {

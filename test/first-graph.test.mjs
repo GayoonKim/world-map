@@ -4973,7 +4973,8 @@ test("별도 정책 파일 없이 승인 계획과 통과, 리뷰 필요, 검증
   git("-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "검증 기준");
   const base = git("rev-parse", "HEAD");
   git("remote", "add", "origin", "https://github.com/team/fixture.git");
-  const remote = { state: "open", draft: false, base: { sha: base, ref: "main" }, head: { sha: base } };
+  const remote = { state: "OPEN", isDraft: false, baseRefName: "main", baseRefOid: base,
+    baseRef: { name: "main", target: { oid: base } }, headRefOid: base };
   const directory = join(root, "fixture-tools");
   await mkdir(directory);
   const state = join(root, "pulls.json");
@@ -4985,11 +4986,12 @@ if (process.argv.includes("--method") || process.argv[2] !== "api") {
   fs.appendFileSync(process.env.WORLDMAP_TEST_WRITES, "unexpected write");
   process.exit(1);
 }
-const endpoint = process.argv.at(-1);
-const number = Number(endpoint.split("/").at(-1));
+const number = Number(process.argv.find(arg => arg.startsWith("number=")).slice(7));
 const state = JSON.parse(require("node:fs").readFileSync(process.env.WORLDMAP_TEST_PULLS, "utf8"));
-console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 전송 동작 조정" : "전송 검사 결과 확인",
-  html_url: "https://github.com/team/fixture/pull/" + number }));
+console.log(JSON.stringify({ data: { repository: { pullRequest: {
+  ...state, number, title: number === 12 ? "공용 전송 동작 조정" : "전송 검사 결과 확인",
+  url: "https://github.com/team/fixture/pull/" + number,
+} } } }));
 `, { mode: 0o755 });
   const tasks = join(root, "tasks");
   const taskFolder = join(tasks, "photo");
@@ -5179,7 +5181,7 @@ console.log(JSON.stringify({ ...state, number, title: number === 12 ? "공용 �
   });
   assert.equal(await planTab.getAttribute("aria-selected"), "true");
   assert.equal(await page.locator("#task-list .task-row-status").count(), 0);
-  await atomicSave(state, JSON.stringify({ ...remote, head: { sha: "f".repeat(40) } }));
+  await atomicSave(state, JSON.stringify({ ...remote, headRefOid: "f".repeat(40) }));
   await save([{ ...basis, number: 12, status: "pass" }]);
   await prTab.waitFor();
   await prTab.click();
@@ -5213,8 +5215,9 @@ test("PR 조회 중 계획과 승인이 바뀌면 이전 판정을 게시용으�
   const arm = join(directory, "arm");
   const paused = join(directory, "paused");
   const release = join(directory, "release");
-  const remote = { number: ref.number, html_url: "https://github.com/team/fixture/pull/12", state: "open",
-    draft: false, head: { sha: head }, base: { sha: head, ref: "main" } };
+  const remote = { number: ref.number, url: "https://github.com/team/fixture/pull/12", state: "OPEN",
+    isDraft: false, headRefOid: head, baseRefName: "main", baseRefOid: head,
+    baseRef: { name: "main", target: { oid: head } } };
   await writeFile(join(directory, "gh"), `#!/usr/bin/env node
 const fs = require("node:fs/promises");
 const delay = require("node:timers/promises").setTimeout;
@@ -5232,7 +5235,7 @@ const delay = require("node:timers/promises").setTimeout;
       await fs.access(${JSON.stringify(release)});
     }
   }
-  console.log(${JSON.stringify(JSON.stringify(remote))});
+  console.log(${JSON.stringify(JSON.stringify({ data: { repository: { pullRequest: remote } } }))});
 })().catch(error => { console.error(error.message); process.exitCode = 1; });
 `, { mode: 0o755 });
   const server = await startServer(project, { PATH: directory + ":" + process.env.PATH },
