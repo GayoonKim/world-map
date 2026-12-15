@@ -71,15 +71,18 @@ test("Codex 탭 도구가 새 계획과 선택한 단계, PR, 코드 흐름을 �
   git("remote", "add", "origin", "https://github.com/team/fixture.git");
   const fixtureBin = join(root, "bin");
   await mkdir(fixtureBin);
-  const pull = { number: 12, title: "접수 알림 검토", state: "open", draft: false, head: { sha: base },
-    base: { sha: base, ref: "main" }, html_url: "https://github.com/team/fixture/pull/12" };
-  await writeFile(join(fixtureBin, "gh"), `#!/bin/sh\n[ "$1" = api ] || exit 1\nprintf '%s\\n' '${JSON.stringify(pull)}'\n`, { mode: 0o700 });
+  const pull = { number: 12, title: "접수 알림 검토", state: "OPEN", draft: false, headRefOid: base,
+    baseSha: base, baseRefName: "main", url: "https://github.com/team/fixture/pull/12" };
+  await writeFile(join(root, "pulls.json"), JSON.stringify({ 12: pull }));
+  await installPullCli(root);
   const tasks = join(root, "tasks");
   await mkdir(tasks);
   const config = join(project, ".worldmap");
   await mkdir(config);
   await writeFile(join(config, "repository.json"), JSON.stringify({ id: "repo", path: repository }));
-  const server = await startServer(project, { PATH: fixtureBin + ":" + process.env.PATH }, ["--tasks-dir", tasks]);
+  const server = await startServer(project, {
+    PATH: fixtureBin + ":" + process.env.PATH, WORLDMAP_CHAT_FIXTURE_ROOT: root,
+  }, ["--tasks-dir", tasks]);
   after.push(() => server.stop());
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   after.unshift(() => browser.close());
