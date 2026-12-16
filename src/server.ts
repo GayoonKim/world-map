@@ -18,17 +18,20 @@ import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
 import { isAnalyzedSource, isProtected } from "./sources.js";
 import { currentPull, matchesPull } from "./pr-review.js";
-import { openTaskCatalog } from "./tasks.js";
+import { createTaskPlan, openTaskCatalog } from "./tasks.js";
 import type { PreparationPlan, TaskCatalog } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
 import { remoteCompletion } from "./remote-completion.js";
 import { registeredRepositories, verifyWorktree } from "./registered-repositories.js";
 import { FinishBusy, finishKey, readFinish, withFinishLock } from "./finish-record.js";
 import { observeFinishPr } from "./finish-pr-observer.js";
+import { createMcp } from "./mcp-server.js";
+import { prepareMcpRepository, remoteRepositoryUrl } from "./mcp-repository.js";
 import { cleanBranch, git, githubRepository, includesCommit, syncRemote, validBranch, validRepository, type RemoteBranch } from "./remote-sync.js";
 
 const project = await realpath(process.cwd());
 const registerCurrentRepository = process.argv.slice(2).includes("--register-current-repository");
+const startedByMcp = process.argv.slice(2).includes("--mcp-start");
 const projectId = createHash("sha256").update(project).digest("hex");
 const runId = randomUUID();
 const config = join(project, ".worldmap");
@@ -58,6 +61,10 @@ const staticFiles = new Map([
   ["/source-window-browser.js", [new URL("./source-window-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/source-prism.js", [new URL("./source-prism.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/task-browser.js", [new URL("./task-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/mcp-browser.js", [new URL("./mcp-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/mcp-contract.js", [new URL("./mcp-contract.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/task-mcp-browser.js", [new URL("./task-mcp-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/chat-flow.js", [new URL("./chat-flow.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/chat-browser.js", [new URL("./chat-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/flow-graph.js", [new URL("./flow-graph.js", import.meta.url), "text/javascript; charset=utf-8"]],
 ] as const);
@@ -108,8 +115,10 @@ let activeAnalyses = 0;
 const retiring = new Set<Promise<void>>();
 let origin: string;
 
-async function loadRegistration(): Promise<void> {
-  for (const [id, item] of await registeredRepositories(registrationPath)) {
+type Registration = Awaited<ReturnType<typeof registeredRepositories>>;
+
+function loadRegistration(registration: Registration): void {
+  for (const [id, item] of registration) {
     const entry = repositoryEntry({ id, path: item.path, status: "pending" });
     entry.remote = item.remote;
     repositories.set(id, entry);
@@ -130,12 +139,11 @@ async function repositoryRoot(input: string): Promise<string> {
   return candidate;
 }
 
-async function persist(repository: Entry): Promise<void> {
+async function persist(repository: Entry, latest: Registration): Promise<void> {
   const temporary = join(config, `repository-${randomUUID()}.tmp`);
   try {
-    const entries = [...repositories.values()].filter(item => item.state.id !== repository.state.id);
-    entries.push(repository);
-    const records = entries.map(({ state: { id, path }, remote }) => ({ id, path, remote }));
+    latest.set(repository.state.id, { path: repository.state.path, remote: repository.remote });
+    const records = Array.from(latest, ([id, record]) => ({ id, ...record }));
     const registration = records.length === 1 ? records[0] : { repositories: records };
     await writeFile(temporary, JSON.stringify(registration) + "\n", { flag: "wx", mode: 0o600 });
     await rename(temporary, registrationPath);
@@ -144,28 +152,59 @@ async function persist(repository: Entry): Promise<void> {
   }
 }
 
-async function registerRepository(input: string, branch?: string): Promise<{ repository: Entry; existing: boolean }> {
-  const path = await repositoryRoot(input);
-  const registered = Array.from(repositories.values()).find(item => item.state.path === path);
-  if (registered && !branch) return { repository: registered, existing: true };
+let registration = Promise.resolve();
 
-  const repository = registered ?? repositoryEntry({ id: randomUUID(), path, status: "pending" });
+function updateRegistration<T>(update: (latest: Registration) => Promise<T>) {
+  const result = registration.then(() => withFinishLock(config, finishKey("world-map:repository-registration"), async () =>
+    update(await registeredRepositories(registrationPath))));
+  registration = result.then(() => {}, () => {});
+  return result.catch(error => {
+    if (error instanceof FinishBusy) throw new RequestError(409, "같은 World Map 프로젝트에서 저장소를 등록하고 있습니다. 잠시 뒤 다시 시도해 주세요.");
+    throw error;
+  });
+}
+
+async function registerRepository(input: string, branch?: string) {
+  const path = await repositoryRoot(input);
+  return updateRegistration(latest => saveRegistration(path, latest, branch));
+}
+
+async function saveRegistration(path: string, latest: Registration, branch?: string): Promise<{ repository: Entry; existing: boolean }> {
+  const saved = Array.from(latest).find(([, entry]) => entry.path === path);
+  const id = saved?.[0] ?? randomUUID();
+  const live = repositories.get(id);
+  const repository = live ?? repositoryEntry({ id, path, status: "pending" });
+  let remote = saved?.[1].remote;
   if (branch) {
     if (repository.syncing) throw new RequestError(409, "현재 저장소의 갱신이 끝난 뒤 기준 브랜치를 지정해 주세요.");
     const url = await git(path, "config", "--get", "remote.origin.url").catch(() => "");
     const name = githubRepository(url);
     if (!name) throw new RequestError(400, "지도용 폴더의 origin에 GitHub 저장소를 지정해 주세요.");
-    const updated = { ...repository, remote: { repository: name, branch } };
-    await persist(updated);
-    repository.remote = updated.remote;
-    if (registered) {
-      void refreshRemote(repository).catch(error => setRemoteError(repository, error));
-      return { repository, existing: true };
-    }
-  } else await persist(repository);
-  repositories.set(repository.state.id, repository);
+    remote = { repository: name, branch };
+  }
+  if (branch || !saved) await persist({ ...repository, remote }, latest);
+  repository.remote = remote;
+  repositories.set(id, repository);
+  if (saved && !live) begin(repository);
+  if (remote && saved && (branch || !live)) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
+  return { repository, existing: Boolean(saved) };
+}
 
-  return { repository, existing: false };
+function analyzeRegisteredRepositories(): void {
+  for (const repository of repositories.values()) {
+    begin(repository);
+    if (repository.remote) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
+  }
+}
+
+async function ensureProjectMap(): Promise<void> {
+  if (repositories.size) return;
+  await updateRegistration(async latest => {
+    if (repositories.size) return;
+    if (latest.size) loadRegistration(latest);
+    else await saveRegistration(project, latest);
+    analyzeRegisteredRepositories();
+  });
 }
 
 const listeners = new Set<ServerResponse>();
@@ -231,6 +270,8 @@ const completion = remoteCompletion(config, () => tasks, {
   changed: (key, id) => emitEvent("remote-completion", { key, id }),
 });
 let finishObserver: Awaited<ReturnType<typeof observeFinishPr>> | undefined;
+let mcp: Awaited<ReturnType<typeof createMcp>> | undefined;
+
 
 const quietMilliseconds = 300;
 const maximumCollectionMilliseconds = 2_000;
@@ -469,7 +510,9 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       await mkdir(dir);
       const databasePath = join(dir, "graph.lbug");
       const target = { analysisId, sourcePath: repository.state.path, databasePath };
-      let request: Exclude<AnalysisRequest, { mode: "implementation" | "source" }> = { ...target, mode: "initial" };
+      let request: Exclude<AnalysisRequest, { mode: "implementation" | "source" }> = {
+        ...target, mode: "initial", allowEmpty: repository.state.path === project && !repository.remote,
+      };
       if (previous) request = recovering || commit
         ? { ...target, mode: "recover", baseDatabasePath: previous.path }
         : { ...target, mode: "update", baseDatabasePath: previous.path, changedPaths: [...paths] };
@@ -521,6 +564,28 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
     repository.active = undefined;
     schedule(repository);
   });
+}
+
+const repositoryImports = new Map<string, Promise<Record<string, unknown>>>();
+
+function addMcpRepository(url: string) {
+  const remote = remoteRepositoryUrl(url);
+  const prior = repositoryImports.get(remote.identity);
+  if (prior) return prior;
+  const task = (async () => {
+    const clone = await prepareMcpRepository(config, url, shutdown.signal);
+    shutdown.signal.throwIfAborted();
+    const { repository, existing } = await registerRepository(clone.path);
+    if (!repository.database) {
+      begin(repository);
+      await repository.active;
+    }
+    if (!repository.database) throw new Error(repository.state.error ?? "저장소의 코드 지도 생성을 확인할 수 없습니다.");
+    return { repositoryId: repository.state.id, name: basename(repository.state.path), path: repository.state.path,
+      publication: repository.database.publication, reused: clone.reused, existing };
+  })().finally(() => repositoryImports.delete(remote.identity));
+  repositoryImports.set(remote.identity, task);
+  return task;
 }
 
 const remoteInterval = setInterval(() => {
@@ -641,6 +706,23 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   if (expectedProject !== undefined && expectedProject !== projectId) {
     throw new RequestError(409, "기존 탭과 같은 프로젝트에서 World Map을 실행해 주세요.");
   }
+  if (request.method === "HEAD" && request.url === "/api/mcp/health" && mcp && expectedProject === projectId) {
+    response.writeHead(204).end();
+    return;
+  }
+  if (request.method === "POST" && request.url === "/api/mcp/tools" && mcp) {
+    if (request.headers.origin !== undefined || expectedProject !== projectId) {
+      throw new RequestError(403, "같은 프로젝트의 World Map MCP로 연결해 주세요.");
+    }
+    mcp.authenticate(request.headers.authorization);
+    const { name, arguments: input, clientSession, approvalMode } = await readJsonInput(request, 256 * 1024);
+    try { json(response, 200, await mcp.tool(name, input, clientSession, approvalMode)); }
+    catch (error) {
+      if (!(error instanceof RequestError)) throw error;
+      json(response, error.status, { code: "WORLD_MAP_REQUEST_REJECTED", error: error.message });
+    }
+    return;
+  }
   if (request.method === "POST" && request.headers.origin !== origin) {
     throw new RequestError(403, "World Map 화면에서 요청해 주세요.");
   }
@@ -657,6 +739,20 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     const repository = url.searchParams.get("repository") ?? "";
     const publication = url.searchParams.get("publication") ?? "";
     json(response, 200, { current: await finishObserver?.current(key, requestId, repository, publication) ?? false });
+    return;
+  }
+  if (route === "/api/mcp/view" && request.method === "POST" && mcp) {
+    if (expectedProject !== projectId) throw new RequestError(403, "같은 World Map 브라우저 탭을 확인해 주세요.");
+    json(response, 200, await mcp.browser(await readJsonInput(request)));
+    return;
+  }
+  if (route === "/api/tasks" && request.method === "POST") {
+    if (expectedProject !== projectId || !tasks) {
+      throw new RequestError(409, "계획을 저장할 World Map 프로젝트의 작업 화면을 다시 열어 주세요.");
+    }
+    const { task, phases } = await readJsonInput(request, 256 * 1024);
+    const result = await createTaskPlan(tasks.root, task, phases, new Set(repositories.keys()));
+    json(response, result.created ? 201 : 200, result);
     return;
   }
   if (route === "/api/task-completion" && (request.method === "GET" || request.method === "POST")) {
@@ -920,7 +1016,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   throw new RequestError(404, "요청한 페이지나 결과를 찾을 수 없습니다.");
 }
 
-await loadRegistration();
+loadRegistration(await registeredRepositories(registrationPath));
 try {
   tasks = await openTaskCatalog(project, config, process.argv.slice(2), () => {
     emitEvent("tasks");
@@ -1007,7 +1103,7 @@ async function stop(): Promise<void> {
   }, 60_000);
   timer.unref();
   try {
-    await Promise.all([preparation.close(), completion.close(), finishObserver?.close(), ...Array.from(repositories.values(), repository => repository.syncing?.catch(() => {}))]);
+    await Promise.all([mcp?.close(), preparation.close(), completion.close(), finishObserver?.close(), ...Array.from(repositories.values(), repository => repository.syncing?.catch(() => {}))]);
     await Promise.all([tasks?.close(),
       ...Array.from(repositories.values(), (repository) => repository.active)]);
   } finally {
@@ -1022,6 +1118,31 @@ async function stop(): Promise<void> {
 }
 async function start(): Promise<void> {
   if (registerCurrentRepository && repositories.size === 0) await registerRepository(".");
+  mcp = await createMcp(project, config, runId, {
+    catalog: () => tasks,
+    ensureProjectMap,
+    repositories: () => Array.from(repositories.values(), ({ state, database, remote }) => ({
+      id: state.id, name: basename(state.path), publication: database?.publication, remote,
+    })),
+    addRepository: addMcpRepository,
+    prepared: preparation.view,
+    busy: async plan => await implementationActivity(plan) === "busy",
+    async prepare(plan, latest) {
+      completion.checkPreparation(plan);
+      if (await implementationActivity(plan) === "busy") throw new Error("이 작업 공간의 구현이 끝난 뒤 다시 요청해 주세요.");
+      await preparation.approve(plan, plan.planVersion, async () => {
+        const current = await latest();
+        completion.checkPreparation(current);
+        return current;
+      });
+      return preparation.wait(plan);
+    },
+    changed: viewId => emitEvent("mcp-view", { viewId }),
+  }).catch(error => {
+    if (!(error instanceof FinishBusy) || startedByMcp) throw error;
+    console.error("같은 프로젝트에서 MCP를 제공 중입니다. MCP 연결은 먼저 실행한 World Map을 사용해 주세요.");
+    return undefined;
+  });
   const preferred = await previousPort();
   if (stopping) return;
   const port = await listen(preferred).catch((error: NodeJS.ErrnoException) => {
@@ -1030,7 +1151,7 @@ async function start(): Promise<void> {
     return listen(0);
   });
   origin = `http://127.0.0.1:${port}`;
-  if (port !== preferred) {
+  if (mcp && port !== preferred) {
     try {
       const temporary = join(work, "browser-port");
       await writeFile(temporary, `${port}\n`, { flag: "wx", mode: 0o600 });
@@ -1040,11 +1161,9 @@ async function start(): Promise<void> {
     }
   }
   if (!stopping) {
+    await mcp?.publish(origin);
     console.log(`World Map ${origin}`);
-    for (const repository of repositories.values()) {
-      begin(repository);
-      if (repository.remote) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
-    }
+    analyzeRegisteredRepositories();
     if (registerCurrentRepository) {
       const [program, args] = process.platform === "darwin" ? ["open", [origin]]
         : process.platform === "win32" ? ["rundll32.exe", ["url.dll,FileProtocolHandler", origin]]

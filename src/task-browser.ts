@@ -1,3 +1,4 @@
+import type { MapSelection, MapTaskProgress } from "./mcp-contract.js";
 import { showFloatingWindow } from "./source-window-browser.js";
 import type { CompletedTask, PhasePreview, TaskItem, TaskList, TaskPreview,
   TaskReview, TaskReviewAlternative } from "./plan.js";
@@ -129,6 +130,8 @@ export function showTaskPreviews(
   let repositoryNames = new Map<string, string>();
   let selected: TaskItem | undefined;
   let selectedPhase: string | undefined;
+  let viewingMcpMap = false;
+  let phaseProgress = new Map<string, MapTaskProgress["status"]>();
   let listRequest = 0;
   let previewRequest = 0;
   const cache = new Map<string, { revision: number; preview: TaskPreview }>();
@@ -151,6 +154,7 @@ export function showTaskPreviews(
       panel.hidden = !active;
       if (active) panel.prepend(notice, spinner);
     }
+    contextChanged();
   }
 
   function setTabHidden(tab: HTMLButtonElement, hidden: boolean): void {
@@ -431,6 +435,7 @@ export function showTaskPreviews(
         highlightedContext = active ? selectionFor(task, review) : undefined;
         article.toggleAttribute("data-highlighted", active);
         highlight.setAttribute("aria-pressed", String(active));
+        contextChanged();
       });
       article.addEventListener("click", event => {
         if (event.target instanceof Element && event.target.closest("a, button")) return;
@@ -589,9 +594,10 @@ export function showTaskPreviews(
         const taskKey = taskViewKey(task);
         taskFolder.dataset.taskKey = taskKey;
         taskHeading.dataset.navigationKey = JSON.stringify([repository, taskKey]);
-        taskFolder.open = expanded.get(taskHeading.dataset.navigationKey) ?? expandedTasks.has(taskKey);
         taskHeading.title = task.title;
         const sameTask = selected !== undefined && taskViewKey(selected) === taskKey;
+        taskFolder.open = (sameTask && selectedPhase !== undefined) ||
+          (expanded.get(taskHeading.dataset.navigationKey) ?? expandedTasks.has(taskKey));
         if (sameTask && selectedPhase === undefined) taskHeading.setAttribute("aria-current", "true");
         taskHeading.addEventListener("click", event => {
           event.preventDefault();
@@ -636,6 +642,13 @@ export function showTaskPreviews(
           label.className = "task-row-title";
           label.textContent = phase.title;
           row.replaceChildren(label);
+          const progress = phaseProgress.get(JSON.stringify([task.key, phase.id]));
+          if (progress) {
+            const state = document.createElement("span");
+            state.className = "task-row-status";
+            state.textContent = progress === "completed" ? "완료" : "작업 공간 준비됨";
+            row.append(state);
+          }
           phaseItem.append(row);
           phases.append(phaseItem);
         }
@@ -650,6 +663,7 @@ export function showTaskPreviews(
   }
 
   function close(): void {
+    viewingMcpMap = false;
     selected = undefined;
     selectedPhase = undefined;
     highlightedReview = highlightedContext = undefined;
@@ -661,9 +675,11 @@ export function showTaskPreviews(
     map.setAttribute("aria-labelledby", "map-heading");
     listView();
     showCompletion();
+    contextChanged();
   }
 
   function selectConversation(task: TaskItem, phaseId?: string): void {
+    viewingMcpMap = false;
     const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
     showTab(planTab);
     open(task, phaseId);
@@ -678,15 +694,17 @@ export function showTaskPreviews(
     }
     selected = task;
     selectedPhase = phaseId;
+    contextChanged();
     const key = taskViewKey(task);
     const cached = cache.get(key);
     const current = !task.error && cached?.revision === catalog.revision;
     selectChat(task, current ? cached.preview.planVersion : undefined, phaseId);
     const number = ++previewRequest;
     completionWindow.cancelDrag();
-    base.hidden = true;
-    taskMap.hidden = back.hidden = false;
-    map.setAttribute("aria-labelledby", "task-title");
+    base.hidden = !viewingMcpMap;
+    taskMap.hidden = viewingMcpMap;
+    back.hidden = false;
+    map.setAttribute("aria-labelledby", viewingMcpMap ? "map-heading" : "task-title");
     get("task-title").textContent = task.title;
     listView();
     showPlan();
@@ -761,10 +779,95 @@ export function showTaskPreviews(
     spinner.hidden = true;
   });
   events.addEventListener("tasks", () => void refresh());
+  events.addEventListener("mcp-task-progress", event => {
+    phaseProgress = new Map((event as CustomEvent<MapTaskProgress[]>).detail
+      .map(({ taskKey, phaseId, status }) => [JSON.stringify([taskKey, phaseId]), status]));
+    listView();
+  });
+  async function currentPreview(task: TaskItem): Promise<TaskPreview> {
+    const selection = previewRequest;
+    const params = new URLSearchParams({ task: task.key, revision: String(catalog.revision) });
+    const preview = await getJson<TaskPreview>(`/api/task?${params}`);
+    if (selection !== previewRequest || preview.stale) {
+      throw new Error("선택 또는 계획이 바뀌었습니다. 현재 선택을 다시 확인해 주세요.");
+    }
+    return preview;
+  }
+
+  async function readSelectedTask() {
+    const repositories = [...repositoryNames.keys()];
+    const task = selected;
+    if (!task || taskMap.hidden) return { repositories, selected: null };
+    const phaseId = selectedPhase;
+    const preview = await currentPreview(task);
+    if (!preview.review) throw new Error(preview.error ?? "선택한 작업의 계획을 확인할 수 없습니다.");
+    const identity = { key: task.key, id: task.id, title: task.title };
+    if (phaseId === undefined) return { repositories, selected: {
+      scope: "task", task: identity, review: preview.review, phases: task.phases, planVersion: preview.planVersion,
+    } };
+    const phase = preview.phases?.find(({ id }) => id === phaseId);
+    if (!phase) throw new Error("선택한 하위 단계의 계획을 확인할 수 없습니다.");
+    return { repositories, selected: { scope: "phase", task: identity, phaseId, phase } };
+  }
+
+  async function readSelectedPull() {
+    const task = selected;
+    const highlight = highlightedReview;
+    if (!task?.id || !highlight || taskMap.hidden || activeTab !== prTab) return { selected: null };
+    const preview = await currentPreview(task);
+    if (highlight !== highlightedReview || activeTab !== prTab) {
+      throw new Error("선택한 PR이 바뀌었습니다. 현재 선택을 다시 확인해 주세요.");
+    }
+    const review = preview.pullReviews?.find(({ repository, number }) => JSON.stringify([taskViewKey(task), repository, number]) === highlight);
+    if (!review) throw new Error(preview.error ?? "선택한 PR의 최신 검토 기록을 확인해 주세요.");
+    return { selected: { task: { key: task.key, id: task.id, title: task.title }, planVersion: preview.planVersion, review } };
+  }
+
+  function contextChanged() {
+    queueMicrotask(() => events.dispatchEvent(new Event("mcp-selection")));
+  }
+
+  function mapSelection(): MapSelection {
+    if (!selected?.id) return null;
+    const pr = activeTab === prTab && highlightedContext ?
+      { repository: highlightedContext.repository, number: highlightedContext.number } : undefined;
+    return { taskId: selected.id, phaseId: selectedPhase, pr };
+  }
+
+  async function restoreMapSelection(selection: MapSelection) {
+    if (!selection) return;
+    const before = previewRequest;
+    if (!catalog.tasks.some(item => item.id === selection.taskId)) await refresh();
+    if (before !== previewRequest) return;
+    const task = catalog.tasks.find(item => item.id === selection.taskId);
+    if (task) {
+      selectConversation(task, task.phases.some(phase => phase.id === selection.phaseId) ? selection.phaseId : undefined);
+      if (selection.pr && !selectedPhase) {
+        const preview = await currentPreview(task).catch(() => undefined);
+        const pr = selection.pr;
+        const matching = preview?.pullReviews?.find(pull => pull.repository === pr.repository && pull.number === pr.number);
+        if (matching && selected === task && !prTab.hidden) {
+          highlightedReview = JSON.stringify([taskViewKey(task), matching.repository, matching.number]);
+          highlightedContext = selectionFor(task, matching);
+          renderedPullReviews = "";
+          showPlan();
+          showTab(prTab);
+        }
+      }
+    }
+  }
+
+  function showMcpMap() {
+    viewingMcpMap = true;
+    base.hidden = false;
+    taskMap.hidden = true;
+    map.setAttribute("aria-labelledby", "map-heading");
+  }
+
   const updateTaskRepositories = (names: Map<string, string>) => {
     if (names.size === repositoryNames.size && Array.from(names).every(([id, name]) => repositoryNames.get(id) === name)) return;
     repositoryNames = names;
     listView();
   };
-  return { updateTaskRepositories, reviewContext };
+  return { updateTaskRepositories, reviewContext, readSelectedTask, readSelectedPull, mapSelection, restoreMapSelection, showMcpMap };
 }

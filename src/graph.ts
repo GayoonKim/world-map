@@ -82,7 +82,7 @@ interface SourceAnalysisRequest extends AnalysisTarget {
 }
 
 export type AnalysisRequest = SourceAnalysisRequest | (AnalysisTarget & (
-  | { mode: "initial" }
+  | { mode: "initial"; allowEmpty?: boolean }
   | { mode: "recover"; baseDatabasePath: string }
   | { mode: "update"; baseDatabasePath: string; changedPaths: string[] }
 ));

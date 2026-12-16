@@ -49,7 +49,7 @@ export async function observeFinishPr(config: string, options: {
       const ack: FinishAck = { request: state.request, attempt: state.attempt, version: state.version, map: state.map };
       if (state.state === "completed") {
         if (options.active(state.task.key)) return;
-        if (!shown.has(state.request)) {
+        if (!state.operationId && !shown.has(state.request)) {
           shown.add(state.request);
           options.completed(state.task);
         }

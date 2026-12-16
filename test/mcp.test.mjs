@@ -1,0 +1,744 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
+import { createServer } from "node:http";
+import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, join } from "node:path";
+import { createInterface } from "node:readline";
+import test from "node:test";
+import { setTimeout as pause } from "node:timers/promises";
+import { fileURLToPath } from "node:url";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { chromium } from "playwright-core";
+import { remoteRepositoryUrl } from "../dist/mcp-repository.js";
+
+const command = fileURLToPath(new URL("../scripts/world-map.mjs", import.meta.url));
+const serverEntry = fileURLToPath(new URL("../dist/server.js", import.meta.url));
+const driver = fileURLToPath(new URL("./support/finish-pr-github.mjs", import.meta.url));
+const repositoryName = "worldmap-fixture/photos";
+const git = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], { encoding: "utf8" }).trim();
+const exists = path => access(path).then(() => true, () => false);
+const json = (file, value) => writeFile(file, JSON.stringify(value));
+const uuid = () => randomUUID();
+
+async function until(read, match, description, timeout = 15_000) {
+  const deadline = Date.now() + timeout;
+  let result;
+  do {
+    result = await read();
+    if (match(result)) return result;
+    await pause(85);
+  } while (Date.now() < deadline);
+  assert.fail(description + " " + JSON.stringify(result));
+}
+
+async function fixture(t) {
+  const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-mcp-")));
+  const project = join(root, "map");
+  const config = join(project, ".worldmap");
+  const repo = join(root, "repo");
+  const remote = join(root, "remote.git");
+  const bin = join(root, "bin");
+  const pulls = join(root, "pulls.json");
+  const calls = join(root, "calls");
+  await Promise.all([mkdir(config, { recursive: true }), mkdir(repo), mkdir(bin), json(pulls, {}), writeFile(calls, "")]);
+  git(repo, "init", "-qb", "main");
+  git(repo, "config", "user.name", "World Map MCP Test");
+  git(repo, "config", "user.email", "fixture@example.invalid");
+  git(repo, "config", "core.hooksPath", "/dev/null");
+  await writeFile(join(repo, "main.ts"), "export function before() { return mapFixture(); }\nfunction mapFixture() { return 'fixture'; }\n");
+  git(repo, "add", ".");
+  git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "Initial");
+  const base = git(repo, "rev-parse", "HEAD");
+  git(root, "clone", "--bare", "--quiet", repo, remote);
+  const remoteUrl = "https://github.com/" + repositoryName + ".git";
+  git(repo, "remote", "add", "origin", remoteUrl);
+  git(repo, "config", "url." + remote + ".insteadOf", remoteUrl);
+  await json(join(config, "repository.json"), { id: "photos", path: repo, remote: { repository: repositoryName, branch: "main" } });
+  await writeFile(join(bin, "gh"), '#!/bin/sh\nexec "$TEST_NODE" "$TEST_DRIVER" "$@"\n', { mode: 0o700 });
+  const env = { ...process.env, PATH: bin + delimiter + process.env.PATH, TEST_NODE: process.execPath,
+    TEST_DRIVER: driver, TEST_PULLS: pulls, TEST_CALLS: calls, TEST_REMOTE: remote };
+  let server;
+  let exit;
+  async function start() {
+    server = spawn(process.execPath, [serverEntry], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
+    exit = once(server, "exit");
+    let errors = "";
+    server.stderr.on("data", data => { errors += data; });
+    const lines = createInterface({ input: server.stdout });
+    return Promise.race([
+      once(lines, "line", { signal: AbortSignal.timeout(10_000) }).then(([line]) => {
+        const url = line.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+        assert.ok(url, line);
+        return url;
+      }),
+      exit.then(() => assert.fail(errors)),
+    ]);
+  }
+  async function stop() {
+    if (server?.exitCode === null && server.signalCode === null) {
+      server.kill("SIGTERM");
+      await exit;
+    }
+  }
+  t.after(async () => { await stop(); await rm(root, { recursive: true, force: true }); });
+  const url = await start();
+  return { project, repo, remote, base, pulls, calls, url, start, stop, env };
+}
+
+const draft = base => ({
+  task: { schemaVersion: 2, id: "mcp-photo", title: "MCP 사진 계획", delivery: "separate",
+    workspaces: [{ id: "photos", repositoryId: "photos", path: "photos" }],
+    implementation: [{ workspace: "photos", baseCommit: base }],
+    phases: [{ id: "phase-1", title: "1단계 문서 검토", file: "worldmap-plan-first.json" },
+      { id: "phase-2", title: "2단계 사진 응답", file: "worldmap-plan-second.json" }],
+    review: { change: "사진 응답 변경", approach: { technology: "TypeScript", method: "MCP", reason: "통합 검증" },
+      examples: ["2단계 사진 응답"], acceptance: ["승인한 단계 worktree만 준비"] } },
+  phases: [{ id: "phase-1", summary: "별도 검토", changes: [] },
+    { id: "phase-2", summary: "사진 응답 준비", changes: [
+      { id: "photo", reason: "사진 응답 확인", pullRequests: [{ repository: repositoryName, number: 43 }] },
+      { id: "caption", reason: "사진 설명 확인", pullRequests: [{ repository: repositoryName, number: 43 }] },
+    ] }],
+});
+
+test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 같은 탭에 마무리 결과를 표시한다",
+  { timeout: 90_000 }, async t => {
+    const f = await fixture(t);
+    const client = new Client({ name: "world-map-mcp-integration", version: "1" });
+    const transport = new StdioClientTransport({ command: process.execPath, args: [command, "mcp", "--project", f.project], stderr: "pipe" });
+    await client.connect(transport);
+    t.after(() => client.close());
+    const actual = (await client.listTools()).tools.map(tool => tool.name);
+    assert.deepEqual(actual, ["open_world_map", "add_repository", "read_selected_task", "read_selected_pr", "create_task_plan",
+      "show_code_flow", "prepare_task", "finish_pr", "get_operation_status"]);
+    const call = (name, args) => client.callTool({ name, arguments: args });
+    const ok = async (name, args) => {
+      const reply = await call(name, args);
+      assert.notEqual(reply.isError, true, JSON.stringify(reply));
+      assert.deepEqual(JSON.parse(reply.content[0].text), reply.structuredContent);
+      return reply.structuredContent;
+    };
+    const browser = await chromium.launch({ channel: "chrome" });
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const a = await context.newPage();
+    const b = await context.newPage();
+    const open = { requestId: uuid() };
+    const launch = await ok("open_world_map", open);
+    assert.equal(launch.status, "awaiting_tab");
+    await a.goto(launch.url);
+    await b.goto(f.url);
+    const bound = await until(() => ok("open_world_map", open), value => value.status === "connected", "World Map 탭 연결");
+    assert.equal(bound.connectionId, launch.connectionId);
+    await a.waitForURL("**/#wmView=" + bound.viewId);
+    await b.waitForURL("**/#wmView=*");
+    const viewB = new URLSearchParams(new URL(b.url()).hash.slice(1)).get("wmView");
+    assert.notEqual(viewB, bound.viewId);
+    assert.equal(await b.getByRole("button", { name: "실행 승인" }).count(), 0);
+    const reuse = { requestId: uuid(), reuseViewId: viewB };
+    const reuseLaunch = await ok("open_world_map", reuse);
+    const competing = await ok("open_world_map", { requestId: uuid(), reuseViewId: viewB });
+    let documentNavigations = 0;
+    b.on("request", request => { if (request.isNavigationRequest()) documentNavigations++; });
+    await b.goto(reuseLaunch.url);
+    await b.waitForURL("**/#wmView=" + viewB);
+    const second = await ok("open_world_map", reuse);
+    assert.equal(second.status, "connected");
+    assert.equal(second.viewId, viewB);
+    assert.equal(documentNavigations, 0);
+    const [competingClaim] = await Promise.all([
+      b.waitForResponse(response => response.url().endsWith("/api/mcp/view") &&
+        response.request().postDataJSON()?.action === "claim"),
+      b.goto(competing.url),
+    ]);
+    assert.equal(competingClaim.status(), 409);
+    const denied = await call("open_world_map", { requestId: uuid(), reuseViewId: viewB });
+    assert.equal(denied.isError, true);
+    const baseCall = { connectionId: bound.connectionId };
+    const blank = await ok("read_selected_task", baseCall);
+    assert.equal(blank.selected, null);
+    const created = await ok("create_task_plan", { ...baseCall, selectionRevision: blank.selectionRevision, ...draft(f.base) });
+    assert.equal(created.created, true);
+    const taskFile = created.phaseFiles.find(phase => phase.phaseId === "phase-2").path;
+    await a.getByRole("tab", { name: "진행 중 작업" }).click();
+    const taskFolder = a.locator("details.task-folder").filter({ hasText: "MCP 사진 계획" });
+    const phaseRow = taskFolder.getByRole("button", { name: "2단계 사진 응답", exact: true });
+    await taskFolder.waitFor();
+    if (!await phaseRow.isVisible()) await taskFolder.locator(":scope > summary").click();
+    await phaseRow.click();
+    let selected = await until(() => ok("read_selected_task", baseCall), value => value.selected?.phaseId === "phase-2", "2단계 선택");
+    await a.route("**/api/mcp/view", route => route.request().postDataJSON()?.action === "release" ? route.abort() : route.continue());
+    await a.reload();
+    await a.getByRole("heading", { name: "2단계 사진 응답", exact: true }).waitFor();
+    await a.unroute("**/api/mcp/view");
+    assert.equal(new URL(a.url()).hash, "#wmView=" + bound.viewId);
+    const reachable = await ok("read_selected_task", baseCall);
+    assert.equal(reachable.selectionRevision, selected.selectionRevision);
+    assert.deepEqual(reachable.selected.linkedPulls, [{ repository: repositoryName, number: 43 }]);
+
+    const statuses = operationId => ok("get_operation_status", { ...baseCall, operationId });
+    const prepare = data => ok("prepare_task", {
+      ...baseCall, requestId: uuid(), selectionRevision: data.selectionRevision, taskId: "mcp-photo",
+      phaseId: "phase-2", planVersion: data.selected.planVersion,
+    });
+
+    const start = { repository: "photos", path: "main.ts", symbol: "before", line: 1 };
+    const end = { repository: "photos", path: "main.ts", symbol: "mapFixture", line: 2 };
+    const flowTitle = "사진 합성 코드 흐름";
+    const published = await until(() => ok("read_selected_task", baseCall), value => value.repositories[0]?.publication, "지도 공개본");
+    const flow = await ok("show_code_flow", { ...baseCall, requestId: uuid(), selectionRevision: published.selectionRevision,
+      publications: { photos: published.repositories[0].publication },
+      flow: { title: flowTitle, start, end, segments: [{ kind: "call", from: start, to: end }] } });
+    const shown = await until(() => statuses(flow.operationId), op => op.status === "succeeded", "코드 흐름 표시");
+    assert.equal(shown.result.connections, 1);
+    await a.getByText(flowTitle, { exact: true }).waitFor();
+    assert.equal(await b.getByText(flowTitle, { exact: true }).count(), 0);
+    await a.reload();
+    await a.getByText(flowTitle, { exact: true }).waitFor();
+    assert.equal((await ok("read_selected_task", baseCall)).selected.phaseId, "phase-2");
+
+    const stale = await prepare(selected);
+    const content = JSON.parse(await readFile(taskFile, "utf8"));
+    await json(taskFile, { ...content, summary: "사진 응답 최신 계획" });
+    await a.getByRole("button", { name: "실행 승인" }).click();
+    const rejected = await until(() => statuses(stale.operationId), op => op.status === "failed", "변경된 계획 차단");
+    assert.match(rejected.error, /계획/);
+    assert.equal(git(f.repo, "worktree", "list", "--porcelain").split("\n").filter(line => line.startsWith("worktree ")).length, 1);
+    selected = await until(() => ok("read_selected_task", baseCall), value =>
+      value.selected?.phase?.summary === "사진 응답 최신 계획", "최신 계획 읽기");
+    await a.getByText(flowTitle, { exact: true }).waitFor();
+    assert.equal(await a.getByRole("heading", { name: "2단계 사진 응답", exact: true }).isVisible(), false);
+    await a.getByRole("region", { name: "World Map MCP 실행" }).getByRole("button", { name: "닫기", exact: true }).click();
+    const confirmRender = Promise.withResolvers();
+    const renderPending = Promise.withResolvers();
+    const viewRoute = "**/api/mcp/view";
+    await a.route(viewRoute, async route => {
+      if (route.request().postDataJSON()?.action === "rendered") {
+        renderPending.resolve();
+        await confirmRender.promise;
+      }
+      await route.continue();
+    });
+    const secondFlowTitle = "사진 합성 코드 흐름 다시 보기";
+    try {
+      await ok("show_code_flow", { ...baseCall, requestId: uuid(), selectionRevision: selected.selectionRevision,
+        publications: { photos: selected.repositories[0].publication },
+        flow: { title: secondFlowTitle, start, end, segments: [{ kind: "call", from: start, to: end }] } });
+      await a.getByText(secondFlowTitle, { exact: true }).waitFor();
+      await renderPending.promise;
+      const dismissing = a.waitForResponse(response => response.url().endsWith("/api/mcp/view") &&
+        response.request().postDataJSON()?.action === "dismiss_flow");
+      await a.locator("#clear-map-focus").click({ timeout: 7000 });
+      confirmRender.resolve();
+      assert.equal((await dismissing).ok(), true);
+    } finally { confirmRender.resolve(); }
+    await a.unroute(viewRoute);
+    await a.reload();
+    await a.getByRole("heading", { name: "2단계 사진 응답", exact: true }).waitFor();
+    assert.equal(await a.getByText(secondFlowTitle, { exact: true }).count(), 0);
+    const prepared = await prepare(selected);
+    await a.getByRole("button", { name: "실행 승인" }).click();
+    const ready = await until(() => statuses(prepared.operationId), op => op.status === "succeeded", "2단계 worktree 준비");
+    assert.equal(ready.result.worktrees.length, 1);
+    assert.equal(ready.result.worktrees[0].phaseId, "phase-2");
+    const worktree = ready.result.worktrees[0].path;
+    assert.equal(await exists(worktree), true);
+    assert.equal(git(f.repo, "worktree", "list", "--porcelain").split("\n").filter(line => line.startsWith("worktree ")).length, 2);
+    await a.getByText("전용 worktree를 준비했습니다.", { exact: true }).waitFor();
+    assert.equal(await b.getByText("전용 worktree를 준비했습니다.", { exact: true }).count(), 0);
+
+    await writeFile(join(worktree, "photo.ts"), "export function afterApproval() { return 'merged'; }\n");
+    git(worktree, "add", ".");
+    git(worktree, "-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null", "commit", "-qm", "Phase 2");
+    const head = git(worktree, "rev-parse", "HEAD");
+    git(worktree, "push", "-q", f.remote, "HEAD:refs/heads/fixture-43");
+    await json(f.pulls, { 43: { head } });
+    const query = new URLSearchParams({ task: created.key, revision: String((await fetch(f.url + "/api/tasks").then(r => r.json())).revision) });
+    const whole = await fetch(f.url + "/api/task?" + query).then(r => r.json());
+    await json(join(created.taskFolder, "worldmap-pr-review.json"), {
+      schemaVersion: 3, planVersion: whole.planVersion, issues: [],
+      reviews: [{ repository: repositoryName, number: 43, head, base: f.base, baseRef: "main", status: "pass" }],
+    });
+    const pr = { repository: repositoryName, number: 43 };
+    async function finishInput() {
+      const target = await until(() => ok("read_selected_pr", { ...baseCall, pr }),
+        value => value.selected?.finishTarget?.pr?.head === head, "통과한 PR과 계획 확인");
+      return { ...baseCall, requestId: uuid(), selectionRevision: target.selectionRevision,
+        ...target.selected.finishTarget, mergeMethod: "squash" };
+    }
+    const originalPhase = JSON.parse(await readFile(taskFile, "utf8"));
+    const extra = { repository: repositoryName, number: 44 };
+    const withExtra = structuredClone(originalPhase);
+    withExtra.changes[1].pullRequests.push(extra);
+    await json(taskFile, withExtra);
+    await until(() => ok("read_selected_task", baseCall), value => value.selected?.linkedPulls.some(ref => ref.number === 44),
+      "두 PR이 연결된 계획");
+    const firstApproval = await finishInput();
+    const priorMapping = await ok("finish_pr", firstApproval);
+    withExtra.changes[0].pullRequests.push(extra);
+    await json(taskFile, withExtra);
+    await a.getByRole("button", { name: "실행 승인" }).click();
+    const relinked = await until(() => statuses(priorMapping.operationId), op => ["succeeded", "failed"].includes(op.status), "변경별 PR 연결 변경 차단");
+    assert.equal(relinked.status, "failed", JSON.stringify(relinked));
+    assert.match(relinked.error, /계획|PR 연결/);
+    assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+    const renewed = await finishInput();
+    assert.notEqual(renewed.completionVersion, firstApproval.completionVersion);
+
+    await json(f.pulls, { 43: { head, checksFail: true } });
+    const stoppedBeforeMerge = await ok("finish_pr", renewed);
+    await a.getByRole("button", { name: "실행 승인" }).click();
+    const failedCheck = await until(() => statuses(stoppedBeforeMerge.operationId), op => op.status === "failed", "병합 전 필수 검사 실패");
+    assert.match(failedCheck.error, /필수 검사/);
+    assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+
+    withExtra.changes[0].pullRequests.pop();
+    await json(taskFile, withExtra);
+    await json(f.pulls, { 43: { head } });
+    assert.throws(() => execFileSync(process.execPath, [command, "finish-pr", "--task", "mcp-photo", "--phase", "phase-2",
+      "--pr", repositoryName + "#43", "--plan-version", renewed.planVersion, "--expected-head", head, "--merge-method", "squash"],
+    { cwd: f.project, env: f.env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 8000 }),
+    error => /계획이나 연결된 PR/.test(error.stderr));
+    assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+
+    await json(taskFile, originalPhase);
+    await until(() => ok("read_selected_task", baseCall), value => value.selected?.linkedPulls.length === 1, "다시 승인할 현재 PR 연결");
+    await json(f.pulls, { 43: { head } });
+    const finish = await finishInput();
+    const priorHead = await ok("finish_pr", { ...finish, requestId: uuid() });
+    await json(f.pulls, { 43: { head: f.base } });
+    await a.getByRole("button", { name: "실행 승인" }).click();
+    const outdated = await until(() => statuses(priorHead.operationId), op => op.status === "failed", "변경된 PR 커밋 차단");
+    assert.match(outdated.error, /PR|검토/);
+    assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+    await json(f.pulls, { 43: { head, postMergeViewFailures: 100 } });
+    const finishing = await ok("finish_pr", finish);
+    assert.equal((await ok("finish_pr", finish)).operationId, finishing.operationId);
+    assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+    await a.getByRole("button", { name: "실행 승인" }).click();
+    const delayed = await until(() => statuses(finishing.operationId), op => op.status === "failed" || op.result?.status === "merge_pending", "병합 직후 조회 일시 실패");
+    assert.equal(delayed.status, "running");
+    const newer = await prepare(await ok("read_selected_task", baseCall));
+    await a.getByRole("button", { name: "거절" }).click();
+    await until(() => statuses(newer.operationId), op => op.status === "rejected", "같은 탭의 후속 요청 거절");
+    await a.getByText("실행 요청을 거절했습니다.", { exact: true }).waitFor();
+    const mergedState = JSON.parse(await readFile(f.pulls, "utf8"));
+    assert.equal(mergedState[43].merged, true);
+    mergedState[43].postMergeViewFailures = 0;
+    await json(f.pulls, mergedState);
+    const done = await until(() => statuses(finishing.operationId), op => ["succeeded", "failed"].includes(op.status), "PR 마무리", 25_000);
+    assert.equal(done.status, "succeeded", JSON.stringify(done));
+    assert.equal(done.result.mergeCommit, head);
+    assert.equal(done.result.phaseCompleted, true);
+    assert.equal(await exists(worktree), false);
+    assert.equal(git(f.remote, "rev-parse", "main"), head);
+    await a.getByText("지도에 반영하고 이 단계의 작업 공간을 정리했습니다.", { exact: true }).waitFor();
+    assert.equal(await b.getByText("지도에 반영하고 이 단계의 작업 공간을 정리했습니다.", { exact: true }).count(), 0);
+    const merged = (await readFile(f.calls, "utf8")).split("\n").filter(line => line.includes('"merge"'));
+    assert.equal(merged.length, 1);
+  });
+
+test("Codex 승인으로 실행하고 승인 카드 없이 연결 탭의 단계와 지도를 갱신한다", { timeout: 90_000 }, async t => {
+  const f = await fixture(t);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const a = await context.newPage();
+  const b = await context.newPage();
+
+  async function connect(approvalArgs) {
+    const client = new Client({ name: "world-map-approval-integration", version: "1" });
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [command, "mcp", "--project", f.project, ...approvalArgs], stderr: "pipe",
+    }));
+    t.after(() => client.close());
+    return (name, args) => client.callTool({ name, arguments: args });
+  }
+  const codex = await connect(["--approval", "codex"]);
+  const peer = await connect(["--approval", "codex"]);
+  const shared = await connect([]);
+  async function ok(name, args) {
+    const response = await codex(name, args);
+    assert.notEqual(response.isError, true, JSON.stringify(response));
+    return response.structuredContent;
+  }
+
+  const open = { requestId: uuid() };
+  const launch = await ok("open_world_map", open);
+  await a.goto(launch.url);
+  await b.goto(f.url);
+  const connected = await until(() => ok("open_world_map", open), value => value.status === "connected", "Codex 탭 연결");
+  const link = { connectionId: connected.connectionId };
+  const modeMismatch = await shared("open_world_map", { ...link, requestId: uuid() });
+  assert.equal(modeMismatch.isError, true);
+  assert.match(modeMismatch.structuredContent.error, /승인 방식/);
+  const created = await ok("create_task_plan", { ...link, selectionRevision: 0, ...draft(f.base) });
+  const taskFolder = page => page.locator("details.task-folder").filter({ hasText: "MCP 사진 계획" });
+  const phaseRow = page => taskFolder(page).getByRole("button", { name: /^2단계 사진 응답(?: |$)/ });
+  for (const page of [a, b]) {
+    await page.getByRole("tab", { name: "진행 중 작업" }).click();
+    await taskFolder(page).waitFor();
+    if (!await phaseRow(page).isVisible()) await taskFolder(page).locator(":scope > summary").click();
+  }
+  await phaseRow(a).click();
+  const selected = await until(() => ok("read_selected_task", link), value => value.selected?.phaseId === "phase-2", "Codex 2단계 선택");
+  const spec = { ...link, requestId: uuid(), selectionRevision: selected.selectionRevision, taskId: "mcp-photo",
+    phaseId: "phase-2", planVersion: selected.selected.planVersion };
+  assert.equal((await shared("prepare_task", spec)).isError, true);
+  assert.equal((await codex("prepare_task", { ...spec, approvalMode: "browser" })).isError, true);
+  assert.equal((await codex("prepare_task", { ...spec, planVersion: "0".repeat(64) })).isError, true);
+  assert.equal(git(f.repo, "worktree", "list", "--porcelain").split("\n").filter(line => line.startsWith("worktree ")).length, 1);
+  const prep = await ok("prepare_task", spec);
+  assert.equal(prep.status, "running");
+  const status = operationId => ok("get_operation_status", { ...link, operationId });
+  const ready = await until(() => status(prep.operationId), op => ["succeeded", "failed"].includes(op.status), "Codex 2단계 준비");
+  assert.equal(ready.status, "succeeded", JSON.stringify(ready));
+  assert.deepEqual(ready.result.worktrees.map(tree => tree.phaseId), ["phase-2"]);
+  await phaseRow(a).getByText("작업 공간 준비됨", { exact: true }).waitFor();
+  assert.equal(await phaseRow(b).getByText("작업 공간 준비됨", { exact: true }).count(), 0);
+  const card = page => page.locator(".mcp-operation-panel");
+  assert.equal(await card(a).isVisible(), false);
+
+  async function peerOk(name, args) {
+    const response = await peer(name, args);
+    assert.notEqual(response.isError, true, JSON.stringify(response));
+    return response.structuredContent;
+  }
+  await b.waitForURL("**/#wmView=*");
+  const peerOpen = { requestId: uuid(), reuseViewId: new URLSearchParams(new URL(b.url()).hash.slice(1)).get("wmView") };
+  const peerLaunch = await peerOk("open_world_map", peerOpen);
+  await b.goto(peerLaunch.url);
+  const peerConnected = await until(() => peerOk("open_world_map", peerOpen),
+    value => value.status === "connected", "다른 Codex 탭 연결");
+  const peerLink = { connectionId: peerConnected.connectionId };
+  await phaseRow(b).click();
+  const peerSelected = await until(() => peerOk("read_selected_task", peerLink),
+    value => value.selected?.phaseId === "phase-2", "다른 탭에서 같은 단계 선택");
+  const peerPrep = await peerOk("prepare_task", { ...spec, ...peerLink, requestId: uuid(), selectionRevision: peerSelected.selectionRevision });
+  const peerReady = await until(() => peerOk("get_operation_status", { ...peerLink, operationId: peerPrep.operationId }),
+    op => ["succeeded", "failed"].includes(op.status), "다른 탭에서 같은 작업 공간 확인");
+  assert.equal(peerReady.status, "succeeded", JSON.stringify(peerReady));
+  assert.equal(peerReady.result.worktrees[0].path, ready.result.worktrees[0].path);
+  await phaseRow(b).getByText("작업 공간 준비됨", { exact: true }).waitFor();
+
+  const worktree = ready.result.worktrees[0].path;
+  await writeFile(join(worktree, "codex-result.ts"), "export function result() { return 'Codex'; }\n");
+  git(worktree, "add", ".");
+  git(worktree, "-c", "commit.gpgsign=false", "commit", "-qm", "Codex result");
+  const head = git(worktree, "rev-parse", "HEAD");
+  git(worktree, "push", "-q", f.remote, "HEAD:refs/heads/fixture-43");
+  await json(f.pulls, { 43: { head } });
+  const query = new URLSearchParams({ task: created.key, revision: String((await fetch(f.url + "/api/tasks").then(res => res.json())).revision) });
+  const whole = await fetch(f.url + "/api/task?" + query).then(res => res.json());
+  const pr = { repository: repositoryName, number: 43 };
+  await json(join(created.taskFolder, "worldmap-pr-review.json"), {
+    schemaVersion: 3, planVersion: whole.planVersion, issues: [],
+    reviews: [{ ...pr, head, base: f.base, baseRef: "main", status: "pass" }],
+  });
+  const reviewed = await until(() => ok("read_selected_pr", { ...link, pr }),
+    value => value.selected?.finishTarget?.pr?.head === head, "Codex PR 검토");
+  const finishInput = { ...link, requestId: uuid(), selectionRevision: reviewed.selectionRevision,
+    ...reviewed.selected.finishTarget, mergeMethod: "squash" };
+  await json(f.pulls, { 43: { head: f.base } });
+  assert.equal((await codex("finish_pr", finishInput)).isError, true);
+  assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+  await json(f.pulls, { 43: { head } });
+  const finishing = await ok("finish_pr", finishInput);
+  assert.equal(finishing.status, "running");
+  const done = await until(() => status(finishing.operationId), op => ["succeeded", "failed"].includes(op.status), "Codex PR 마무리", 25_000);
+  assert.equal(done.status, "succeeded", JSON.stringify(done));
+  assert.equal(done.result.phaseCompleted, true);
+  assert.equal(done.result.mergeCommit, head);
+  assert.equal(await exists(worktree), false);
+  assert.equal(git(f.remote, "rev-parse", "main"), head);
+  await phaseRow(a).getByText("완료", { exact: true }).waitFor();
+  assert.equal(await phaseRow(b).getByText("완료", { exact: true }).count(), 0);
+  await phaseRow(b).getByText("작업 공간 준비됨", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await card(a).isVisible(), false);
+  assert.equal(await a.locator("#task-completion-summary").isVisible(), false);
+  await a.route("**/api/mcp/view", route => route.request().postDataJSON()?.action === "release" ? route.abort() : route.continue());
+  await a.reload();
+  await a.getByRole("heading", { name: "2단계 사진 응답", exact: true }).waitFor();
+  await a.getByRole("tab", { name: "진행 중 작업" }).click();
+  await phaseRow(a).getByText("완료", { exact: true }).waitFor();
+  assert.equal(new URL(a.url()).hash, "#wmView=" + connected.viewId);
+  assert.equal(await card(a).isVisible(), false);
+  await a.locator("#show-base-map").click();
+  await a.locator("#world-map").getByText("codex-result.ts", { exact: true }).waitFor();
+  assert.equal(await card(a).isVisible(), false);
+
+  const phasePath = created.phaseFiles.find(phase => phase.phaseId === "phase-2").path;
+  const phasePlan = JSON.parse(await readFile(phasePath, "utf8"));
+  for (const change of phasePlan.changes) change.pullRequests = [{ ...pr, number: 44 }];
+  await json(phasePath, phasePlan);
+  await a.getByRole("tab", { name: "진행 중 작업" }).click();
+  await phaseRow(a).getByText("완료", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await phaseRow(a).getByText("작업 공간 준비됨", { exact: true }).count(), 0);
+});
+
+test("앱 공통 MCP가 꺼진 프로젝트를 열고 URL 저장소를 같은 지도에 한 번만 추가한다",
+  { timeout: 60_000 }, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-mcp-start-")));
+    const temp = join(root, "temp");
+    const plain = join(root, "plain");
+    const empty = join(root, "empty");
+    const plainGitCalls = join(root, "plain-git-calls");
+    const source = join(root, "remote");
+    const untouched = join(root, "untouched");
+    const manualSource = join(root, "manual-source");
+    const stale = join(root, "stale");
+    let secondary;
+    let secondaryExit;
+    let warmServer;
+    let warmExit;
+    let unrelated;
+    const bin = join(root, "bin");
+    const uses = join(root, "clone-requests");
+    const remote = "https://github.com/worldmap-fixture/extra.git";
+    const gitBinary = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    await Promise.all([mkdir(temp), mkdir(plain), mkdir(empty), mkdir(source), mkdir(bin), mkdir(untouched), mkdir(stale),
+      mkdir(manualSource), writeFile(uses, ""), writeFile(plainGitCalls, "")]);
+    await writeFile(join(plain, "plain-project.ts"), "export function localFirstMap() { return currentFolder(); }\nfunction currentFolder() { return true; }\n");
+    t.after(async () => {
+      for (const [server, exit] of [[secondary, secondaryExit], [warmServer, warmExit]]) {
+        if (server?.exitCode === null && server.signalCode === null) {
+          server.kill("SIGTERM");
+          await exit;
+        }
+      }
+      if (unrelated?.listening) {
+        const close = once(unrelated, "close");
+        unrelated.close();
+        await close;
+      }
+      for (const project of [temp, plain]) {
+        const descriptor = await readFile(join(project, ".worldmap", "mcp", "server.json"), "utf8")
+          .then(JSON.parse, () => undefined);
+        if (!descriptor?.pid) continue;
+        const address = `http://127.0.0.1:${descriptor.port}/`;
+        if (await fetch(address, { method: "HEAD" }).then(r => r.headers.has("X-World-Map-Project"), () => false)) {
+          process.kill(descriptor.pid, "SIGTERM");
+          await until(() => fetch(address, { method: "HEAD" }).then(() => true, () => false), alive => !alive, "검증 서버 종료");
+        }
+      }
+      await rm(root, { recursive: true, force: true });
+    });
+    for (const [folder, name] of [[temp, "local-first.ts"], [source, "remote-added.ts"], [manualSource, "manual.ts"]]) {
+      git(folder, "init", "-qb", "main");
+      await writeFile(join(folder, name), "export function worldMapFixture() { return 1; }\n");
+      git(folder, "add", ".");
+      git(folder, "-c", "user.name=World Map Test", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Initial");
+    }
+    await json(join(bin, "fixture.json"), { gitBinary, source, remote, uses, plain, plainGitCalls });
+    await writeFile(join(bin, "git"), `#!/usr/bin/env node
+const fs = require('node:fs');
+const child = require('node:child_process');
+const config = require('./fixture.json');
+const args = process.argv.slice(2);
+if (process.cwd() === config.plain || args.includes(config.plain)) {
+  fs.appendFileSync(config.plainGitCalls, JSON.stringify(args) + '\\n');
+}
+if (args.includes('clone') && args.at(-2) === config.remote) {
+  const destination = args.at(-1);
+  fs.appendFileSync(config.uses, config.remote + '\\n');
+  child.execFileSync(config.gitBinary, ['clone', '--quiet', '--no-local', '--no-checkout', '--', config.source, destination], {
+    env: { ...process.env, GIT_ALLOW_PROTOCOL: 'file' },
+  });
+  child.execFileSync(config.gitBinary, ['-C', destination, 'remote', 'set-url', 'origin', config.remote]);
+} else {
+  const result = child.spawnSync(config.gitBinary, args, { stdio: 'inherit' });
+  process.exitCode = result.status ?? 1;
+}
+`, { mode: 0o700 });
+    const env = { ...process.env, PATH: bin + delimiter + process.env.PATH };
+    async function mcp(args) {
+      const client = new Client({ name: "world-map-project-start", version: "1" });
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [command, "mcp", ...args], env, stderr: "pipe" }));
+      t.after(() => client.close());
+      return client;
+    }
+    const [shared, fixed] = await Promise.all([mcp([]), mcp(["--project", temp])]);
+    assert.ok((await shared.listTools()).tools.every(tool => tool.inputSchema.required.includes("projectPath")));
+    assert.ok((await fixed.listTools()).tools.every(tool => !tool.inputSchema.required.includes("projectPath")));
+    const call = (client, name, args) => client.callTool({ name, arguments: args });
+    async function ok(client, name, args) {
+      const reply = await call(client, name, args);
+      assert.notEqual(reply.isError, true, JSON.stringify(reply));
+      return reply.structuredContent;
+    }
+    assert.equal((await call(shared, "open_world_map", { requestId: uuid() })).isError, true);
+    assert.equal((await call(fixed, "open_world_map", { requestId: uuid(), projectPath: plain })).isError, true);
+    const open = { projectPath: temp, requestId: uuid() };
+    const [launch, parallel] = await Promise.all([
+      ok(shared, "open_world_map", open),
+      ok(fixed, "open_world_map", { requestId: uuid() }),
+    ]);
+    assert.equal(new URL(launch.url).origin, new URL(parallel.url).origin);
+    assert.equal((await readFile(join(temp, ".worldmap", "repository.json"), "utf8").then(JSON.parse)).path, temp);
+
+    const browser = await chromium.launch({ channel: "chrome" });
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(launch.url);
+    const connected = await until(() => ok(shared, "open_world_map", open), result => result.status === "connected", "서버 자동 실행과 탭 연결");
+    assert.equal(connected.connectionId, launch.connectionId);
+    await page.waitForURL("**/#wmView=" + connected.viewId);
+    const address = page.url();
+    const codeGraph = page.getByRole("region", { name: "코드 그래프" });
+    await codeGraph.getByRole("button", { name: "local-first.ts", exact: true }).waitFor();
+    const target = { projectPath: temp, connectionId: connected.connectionId };
+    const misbound = await call(shared, "open_world_map", { ...target, projectPath: untouched, requestId: uuid() });
+    assert.equal(misbound.isError, true);
+    assert.equal((await call(shared, "open_world_map", { projectPath: untouched })).isError, true);
+    assert.equal(await exists(join(untouched, ".worldmap")), false);
+
+    const received = [];
+    unrelated = createServer((request, response) => {
+      received.push({ method: request.method, authentication: request.headers.authorization });
+      response.setHeader("X-World-Map-Project", "unrelated-project");
+      response.end();
+    });
+    unrelated.listen(0, "127.0.0.1");
+    await once(unrelated, "listening");
+    const staleConfig = join(stale, ".worldmap", "mcp");
+    await mkdir(staleConfig, { recursive: true });
+    await json(join(staleConfig, "server.json"), { port: unrelated.address().port, secret: "a".repeat(64), pid: process.pid });
+    const badPort = await call(shared, "add_repository", { ...target, projectPath: stale, url: remote, requestId: uuid() });
+    assert.equal(badPort.isError, true);
+    assert.deepEqual(received, [{ method: "HEAD", authentication: undefined }]);
+    assert.equal(remoteRepositoryUrl("ssh://ssh-host/team/repo.git").url, "ssh://ssh-host/team/repo.git");
+
+    secondary = spawn(process.execPath, [serverEntry], { cwd: temp, env, stdio: ["ignore", "pipe", "pipe"] });
+    secondaryExit = once(secondary, "exit");
+    secondary.stderr.resume();
+    const secondaryLines = createInterface({ input: secondary.stdout });
+    const [secondaryLine] = await once(secondaryLines, "line", { signal: AbortSignal.timeout(10_000) });
+    const manualAddress = secondaryLine.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+    assert.ok(manualAddress, secondaryLine);
+    assert.notEqual(manualAddress, new URL(address).origin);
+    const cachedPort = await readFile(join(temp, ".worldmap", "browser-port"), "utf8");
+    assert.equal(cachedPort.trim(), new URL(address).port);
+    const add = { ...target, requestId: uuid(), url: remote };
+    const invalid = await call(shared, "add_repository", { ...add, url: "file:///tmp/another-repository" });
+    assert.equal(invalid.isError, true);
+    const accepted = await ok(shared, "add_repository", add);
+    const again = await ok(shared, "add_repository", add);
+    assert.equal(again.operationId, accepted.operationId);
+    const status = operationId => ok(shared, "get_operation_status", { ...target, operationId });
+    const first = await until(() => status(accepted.operationId), operation => operation.status !== "running", "원격 저장소 첫 지도", 20_000);
+    assert.equal(first.status, "succeeded", JSON.stringify(first));
+    assert.equal(first.result.existing, false);
+    assert.ok(first.result.path.startsWith(join(temp, ".worldmap", "repositories") + "/"));
+    await codeGraph.getByRole("button", { name: "remote-added.ts", exact: true }).waitFor();
+    assert.ok(await codeGraph.getByRole("button", { name: "local-first.ts", exact: true }).isVisible());
+    await page.getByText("저장소를 지도에 추가했습니다.", { exact: true }).waitFor();
+    assert.equal(page.url(), address);
+    assert.equal(context.pages().length, 1);
+
+    const duplicate = await ok(shared, "add_repository", { ...add, requestId: uuid(), url: remote.replace("/extra.git", "/Extra") });
+    const reused = await until(() => status(duplicate.operationId), operation => operation.status !== "running", "같은 URL 재사용");
+    assert.equal(reused.status, "succeeded", JSON.stringify(reused));
+    assert.equal(reused.result.repositoryId, first.result.repositoryId);
+    assert.equal(reused.result.reused, true);
+    assert.equal(await readFile(uses, "utf8"), remote + "\n");
+    assert.equal((await readFile(join(temp, ".worldmap", "repository.json"), "utf8").then(JSON.parse)).repositories.length, 2);
+    const manual = await fetch(manualAddress + "/api/repository", { method: "POST",
+      headers: { Origin: manualAddress, "Content-Type": "application/json" }, body: JSON.stringify({ path: manualSource }) });
+    assert.equal(manual.status, 201);
+    const registration = await readFile(join(temp, ".worldmap", "repository.json"), "utf8").then(JSON.parse);
+    assert.deepEqual(new Set(registration.repositories.map(entry => entry.path)), new Set([temp, first.result.path, manualSource]));
+
+    const plainRequest = { requestId: uuid(), projectPath: plain };
+    const [plainOpen, repeatedOpen] = await Promise.all([
+      ok(shared, "open_world_map", plainRequest), ok(shared, "open_world_map", plainRequest),
+    ]);
+    assert.equal(repeatedOpen.connectionId, plainOpen.connectionId);
+    assert.notEqual(new URL(plainOpen.url).origin, new URL(launch.url).origin);
+    const plainPage = await context.newPage();
+    await plainPage.goto(plainOpen.url);
+    const plainBound = await until(() => ok(shared, "open_world_map", plainRequest),
+      result => result.status === "connected", "일반 폴더의 지도 탭 연결");
+    await plainPage.waitForURL("**/#wmView=" + plainBound.viewId);
+    const plainGraph = plainPage.getByRole("region", { name: "코드 그래프" });
+    await plainGraph.getByRole("button", { name: "plain-project.ts", exact: true }).waitFor({ timeout: 8_000 });
+    const group = await fetch(new URL("/api/group", plainOpen.url)).then(response => response.json());
+    assert.equal(group.repositories[0].repository.path, plain);
+    assert.ok(group.repositories[0].publication);
+    assert.ok(group.repositories[0].graph.relations.some(relation => relation.kind === "calls" && relation.path === "plain-project.ts"));
+    assert.equal(await exists(join(plain, ".git")), false);
+    assert.equal(await readFile(plainGitCalls, "utf8"), "");
+
+    const plainTarget = { projectPath: plain, connectionId: plainBound.connectionId };
+    const plainTask = draft("a".repeat(40));
+    plainTask.task.workspaces[0].repositoryId = group.repositories[0].repository.id;
+    plainTask.phases[1].changes = [{ id: "plain-source", reason: "일반 폴더 작업 공간 확인" }];
+    const noSelection = await ok(shared, "read_selected_task", plainTarget);
+    const created = await ok(shared, "create_task_plan", { ...plainTarget, selectionRevision: noSelection.selectionRevision, ...plainTask });
+    await plainPage.getByRole("tab", { name: "진행 중 작업" }).click();
+    const taskFolder = plainPage.locator("details.task-folder").filter({ hasText: plainTask.task.title });
+    const phase = taskFolder.getByRole("button", { name: plainTask.task.phases[1].title, exact: true });
+    await taskFolder.waitFor();
+    if (!await phase.isVisible()) await taskFolder.locator(":scope > summary").click();
+    await phase.click();
+    const selected = await until(() => ok(shared, "read_selected_task", plainTarget),
+      result => result.selected?.phaseId === "phase-2", "일반 폴더의 2단계 선택");
+    const preparation = await ok(shared, "prepare_task", { ...plainTarget, requestId: uuid(),
+      selectionRevision: selected.selectionRevision, taskId: plainTask.task.id, phaseId: "phase-2", planVersion: selected.selected.planVersion });
+    assert.equal(await readFile(plainGitCalls, "utf8"), "");
+    await plainPage.getByRole("button", { name: "실행 승인" }).click();
+    const denied = await until(() => ok(shared, "get_operation_status", { ...plainTarget, operationId: preparation.operationId }),
+      result => result.status === "failed", "승인 뒤 Git 저장소 확인");
+    assert.match(denied.error, /기준 커밋과 작업 공간 경로/);
+    const gitCalls = (await readFile(plainGitCalls, "utf8")).trim().split("\n").map(JSON.parse);
+    assert.ok(gitCalls.some(args => args.includes("rev-parse") && args.includes("--show-toplevel")));
+    assert.equal(gitCalls.some(args => args.includes("worktree") && args.includes("add")), false);
+    assert.equal(await exists(join(created.taskFolder, plainTask.task.workspaces[0].path)), false);
+    assert.equal(await exists(join(plain, ".git")), false);
+
+    warmServer = spawn(process.execPath, [serverEntry], { cwd: empty, env, stdio: ["ignore", "pipe", "pipe"] });
+    warmExit = once(warmServer, "exit");
+    warmServer.stderr.resume();
+    const warmLines = createInterface({ input: warmServer.stdout });
+    const [warmLine] = await once(warmLines, "line", { signal: AbortSignal.timeout(10_000) });
+    const warmAddress = warmLine.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+    assert.ok(warmAddress, warmLine);
+    const readEmpty = () => fetch(warmAddress + "/api/group").then(response => response.json());
+    assert.deepEqual((await readEmpty()).repositories, []);
+    const warmOpen = await ok(shared, "open_world_map", { requestId: uuid(), projectPath: empty });
+    assert.equal(new URL(warmOpen.url).origin, warmAddress);
+    const emptyGroup = await until(readEmpty, data => data.repositories[0]?.repository.status === "ready", "빈 프로젝트 첫 지도");
+    assert.deepEqual(emptyGroup.repositories[0].graph.nodes, []);
+    const warmPage = await context.newPage();
+    await warmPage.goto(warmOpen.url);
+    await writeFile(join(empty, "first-added.js"), "export function firstAdded() { return 2; }\n");
+    await warmPage.getByRole("region", { name: "코드 그래프" })
+      .getByRole("button", { name: "first-added.js", exact: true }).waitFor({ timeout: 8_000 });
+    assert.equal(await exists(join(empty, ".git")), false);
+    t.diagnostic("Git 초기화와 Git 명령 없이 일반 폴더의 TypeScript 파일 표시, 실행 중인 빈 폴더에 저장한 JavaScript 파일의 자동 표시를 확인했습니다.");
+    const wrongProject = await call(shared, "read_selected_task", { ...target, projectPath: plain });
+    assert.equal(wrongProject.isError, true);
+
+    const descriptorPath = join(temp, ".worldmap", "mcp", "server.json");
+    const initial = await readFile(descriptorPath, "utf8").then(JSON.parse);
+    process.kill(initial.pid, "SIGTERM");
+    await until(() => {
+      try { process.kill(initial.pid, 0); return true; }
+      catch (error) {
+        if (error.code !== "ESRCH") throw error;
+        return false;
+      }
+    }, running => !running, "검증 프로젝트 서버 종료");
+    const badReuse = await call(shared, "open_world_map", {
+      projectPath: temp, requestId: uuid(), reuseViewId: connected.viewId,
+    });
+    assert.equal(badReuse.isError, true);
+    assert.equal((await readFile(descriptorPath, "utf8").then(JSON.parse)).pid, initial.pid);
+    const resumed = await ok(shared, "open_world_map", { ...target, requestId: uuid() });
+    assert.equal(resumed.url, address);
+    assert.notEqual((await readFile(descriptorPath, "utf8").then(JSON.parse)).pid, initial.pid);
+  });

@@ -597,3 +597,23 @@ button:disabled { opacity: .65; cursor: default; }
   :is(.task-test-card, .task-tab-entry) dd { padding-block-start: 0; border-block-start: 0; }
 }
 .node-source-review-line { background: #284638; color: #c7f1df; }
+
+.mcp-operation-panel {
+  position: fixed;
+  inset-inline-end: 24px;
+  inset-block-end: 24px;
+  z-index: 12;
+  width: min(420px, calc(100vw - 48px));
+  max-height: 70vh;
+  overflow: auto;
+  padding: 16px;
+  border: 1px solid #526079;
+  border-radius: 8px;
+  background: #1c2536;
+  color: #f1f4fc;
+  box-shadow: 0 8px 24px #0006;
+  overflow-wrap: anywhere;
+}
+.mcp-operation-panel h2 { margin: 0 0 8px; font-size: 1rem; }
+.mcp-operation-panel ul { padding-inline-start: 20px; }
+.mcp-operation-panel button { margin-inline-end: 8px; }

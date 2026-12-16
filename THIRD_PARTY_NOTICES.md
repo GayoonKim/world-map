@@ -8,6 +8,7 @@ World Map 자체 코드의 라이선스는 [PolyForm Noncommercial 1.0.0](LICENS
 
 | 구성요소 | 버전 | 라이선스 | 원본 고지 |
 | --- | --- | --- | --- |
+| @modelcontextprotocol/sdk | 1.29.0 | MIT | LICENSE |
 | `@ladybugdb/core-<플랫폼>-<아키텍처>` | 0.23.1 | MIT | [`LICENSE`](https://github.com/LadybugDB/ladybug/blob/v0.23.1/LICENSE) |
 | `chokidar` | 4.0.3 | MIT | `LICENSE` |
 | `ignore` | 7.0.5 | MIT | `LICENSE-MIT` |

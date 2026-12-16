@@ -11,6 +11,11 @@ appendFileSync(process.env.TEST_CALLS, JSON.stringify([command, action, number ?
 if (!pull) process.exit(2);
 const url = "https://github.com/worldmap-fixture/photos/pull/" + number;
 if (command === "pr" && action === "view") {
+  if (pull.merged && pull.postMergeViewFailures > 0) {
+    pull.postMergeViewFailures--;
+    writeFileSync(path, JSON.stringify(states));
+    process.exit(1);
+  }
   console.log(JSON.stringify({ number: Number(number), url, state: pull.merged ? "MERGED" : "OPEN",
     mergedAt: pull.merged ? "2026-01-01T00:00:00Z" : null, headRefOid: pull.head, baseRefName: "main",
     mergeCommit: pull.merged ? { oid: pull.head } : null, reviewDecision: "APPROVED" }));

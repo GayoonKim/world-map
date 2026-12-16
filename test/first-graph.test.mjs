@@ -62,6 +62,112 @@ async function openTask(page, title) {
   await label.click();
 }
 
+test("Codex 탭 도구가 새 계획과 선택한 단계, PR, 코드 흐름을 같은 탭에 연결한다", { timeout: 36_000 }, async t => {
+  const { root, project, repository, after } = await makeFixture(t);
+  const git = (...args) => execFileSync("git", ["-C", repository, ...args], { env: gitEnvironment, encoding: "utf8" }).trim();
+  git("add", ".");
+  git("-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid", "commit", "--quiet", "--no-gpg-sign", "-m", "검증 기준");
+  const base = git("rev-parse", "HEAD");
+  git("remote", "add", "origin", "https://github.com/team/fixture.git");
+  const fixtureBin = join(root, "bin");
+  await mkdir(fixtureBin);
+  const pull = { number: 12, title: "접수 알림 검토", state: "OPEN", draft: false, headRefOid: base,
+    baseSha: base, baseRefName: "main", url: "https://github.com/team/fixture/pull/12" };
+  await writeFile(join(root, "pulls.json"), JSON.stringify({ 12: pull }));
+  await installPullCli(root);
+  const tasks = join(root, "tasks");
+  await mkdir(tasks);
+  const config = join(project, ".worldmap");
+  await mkdir(config);
+  await writeFile(join(config, "repository.json"), JSON.stringify({ id: "repo", path: repository }));
+  const server = await startServer(project, {
+    PATH: fixtureBin + ":" + process.env.PATH, WORLDMAP_CHAT_FIXTURE_ROOT: root,
+  }, ["--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage();
+  page.setDefaultTimeout(8_000);
+  await page.addInitScript(() => {
+    window.testTools = new Map();
+    Object.defineProperty(document, "modelContext", { value: { registerTool(tool) { window.testTools.set(tool.name, tool); } } });
+  });
+  const call = (name, input = {}) => page.evaluate(([name, input]) => window.testTools.get(name).execute(input), [name, input]);
+  const decoded = response => JSON.parse(response.content[0].text);
+  await page.goto(server.url);
+  await showTasks(page);
+  await page.getByText("진행 중 작업이 없습니다.").waitFor();
+  assert.equal(await page.locator("#chat-toggle").isEnabled(), false);
+  assert.equal(await page.locator("#chat-toggle").isVisible(), false);
+  assert.equal(await page.locator("#chat").isVisible(), false);
+  await page.waitForFunction(() => window.testTools?.has("create_task_plan"));
+  assert.equal(decoded(await call("read_selected_task")).selected, null);
+
+  const { task, phase } = photoPlan();
+  task.workspaces[0].repositoryId = "repo";
+  task.implementation = [{ workspace: "app", baseCommit: base }];
+  task.phases.push({ id: "receipt", title: "접수 알림", file: "worldmap-plan-receipt.json", dependsOn: [phase.id] });
+  const receipt = {
+    id: "receipt", summary: "src/photo.ts에서 접수 응답을 확인합니다.",
+    changes: [{ id: "notify", reason: "202 응답에서만 알림을 표시합니다.", pullRequests: [{ repository: "team/fixture", number: 12 }] }],
+    tests: [{ name: "접수 알림", steps: "202 응답을 반환합니다.", expected: "알림을 한 번 표시합니다." }],
+  };
+  const input = { task, phases: [phase, receipt] };
+  const invalid = structuredClone(input);
+  invalid.task.phases[1].dependsOn = ["missing"];
+  assert.equal((await call("create_task_plan", invalid)).isError, true);
+  assert.deepEqual(await readdir(tasks), []);
+  const wrongProject = await page.request.post(server.url + "/api/tasks", {
+    headers: { Origin: server.url, "X-World-Map-Project": "another-project" }, data: input,
+  });
+  assert.equal(wrongProject.status(), 409);
+  assert.deepEqual(await readdir(tasks), []);
+
+  const results = (await Promise.all([call("create_task_plan", input), call("create_task_plan", input)])).map(decoded);
+  assert.deepEqual(results.map(result => result.created).sort(), [false, true]);
+  const [{ key }] = results;
+  assert.equal(results[1].key, key);
+  await page.locator("#task-list").getByText(task.title, { exact: true }).waitFor();
+  assert.deepEqual((await readdir(tasks)).filter(name => !name.startsWith(".")), [key]);
+  assert.deepEqual(JSON.parse(await readFile(join(tasks, key, "worldmap-task.json"))), task);
+  assert.deepEqual(JSON.parse(await readFile(join(tasks, key, "worldmap-plan-receipt.json"))), receipt);
+  const changed = { ...input, task: { ...task, title: "다른 계획" } };
+  assert.equal((await call("create_task_plan", changed)).isError, true);
+  assert.deepEqual(JSON.parse(await readFile(join(tasks, key, "worldmap-task.json"))), task);
+  await openTask(page, task.title);
+  const commonScope = decoded(await call("read_selected_task")).selected;
+  assert.equal(commonScope.scope, "task");
+  assert.equal(commonScope.task.id, task.id);
+  await page.locator("#task-list").getByText("접수 알림", { exact: true }).click();
+  const receiptScope = decoded(await call("read_selected_task")).selected;
+  assert.equal(receiptScope.scope, "phase");
+  assert.equal(receiptScope.phaseId, receipt.id);
+  assert.equal(receiptScope.phase.summary, receipt.summary);
+  assert.deepEqual(receiptScope.phase.tests, receipt.tests);
+
+  const reason = "접수 응답과 전송 실패의 표시를 구분해야 합니다.";
+  await writeFile(join(tasks, key, "worldmap-pr-review.json"), JSON.stringify({ schemaVersion: 2,
+    planVersion: commonScope.planVersion, reviews: [{ repository: "team/fixture", number: 12, head: base, base, baseRef: "main",
+      status: "hold", reason, nextAction: "202 접수 알림을 확인합니다." }] }));
+  await openTask(page, task.title);
+  await page.getByRole("tab", { name: "PR 검토" }).click();
+  await page.getByRole("heading", { name: pull.title }).click();
+  const pullScope = decoded(await call("read_selected_pr")).selected;
+  assert.equal(pullScope.task.id, task.id);
+  assert.equal(pullScope.review.number, pull.number);
+  assert.equal(pullScope.review.reason, reason);
+
+  const from = { repository: "repo", path: callerPath, symbol: callerDeclaration, line: callerLine };
+  const to = { repository: "repo", path: targetPath, symbol: policyDeclaration, line: targetLine };
+  const title = "사진 업로드에서 크기 제한 검사로 이동";
+  const flow = decoded(await call("show_code_flow", { title, start: from, segments: [{ kind: "call", from, to }] }));
+  assert.equal(flow.title, title);
+  assert.equal(flow.connections, 1);
+  await page.getByRole("heading", { name: title, exact: true }).waitFor();
+  assert.equal(decoded(await call("read_selected_task")).selected, null);
+  assert.equal(decoded(await call("read_selected_pr")).selected, null);
+});
+
 async function approveTaskPlan(page, route, origin, planVersion) {
   const approved = await page.request.post(route, { headers: { Origin: origin }, data: { planVersion } });
   assert.equal(approved.status(), 202);
@@ -2077,7 +2183,9 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   const page = await browser.newPage();
   page.setDefaultTimeout(8_000);
   let navigations = 0;
-  page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   await page.goto(server.url);
   const endpoint = await chatEndpoint(server, page);
   const independent = endpoint.base !== endpoint.origin;
@@ -2689,7 +2797,9 @@ test("TypeScript 호출 지도에서 검색과 원문을 열고 저장과 삭제
   page.setDefaultTimeout(8_000);
   let navigations = 0;
   const errors = [];
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(server.url);
   const map = page.locator("#world-map");
@@ -2814,7 +2924,9 @@ test("TypeScript 객체 메서드의 호출 대상을 찾아 검색과 저장을
   page.setDefaultTimeout(8_000);
   let navigations = 0;
   const errors = [];
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(server.url);
   const map = page.locator("#world-map");
@@ -2922,7 +3034,9 @@ test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 �
   page.setDefaultTimeout(8_000);
   let navigations = 0;
   const errors = [];
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(server.url);
   const screenshots = process.env.WORLDMAP_JS_CALL_QA_DIR;
@@ -3020,7 +3134,9 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   after.unshift(() => browser.close());
   const page = await browser.newPage({ baseURL: server.url });
   let navigations = 0;
-  page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   await page.goto(server.url);
   const map = page.getByRole("region", { name: "코드 그래프" });
   const lines = page.locator("#map-relations li");
@@ -3455,7 +3571,7 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
     });
   }));
   assert.equal(await page.getByRole("button", { name: "저장소 등록" }).count(), 0);
-  assert.equal(await page.getByRole("button", { name: "대화", exact: true }).isDisabled(), true);
+  assert.equal(await page.getByRole("button", { name: "대화", exact: true }).count(), 0);
   assert.match(addRepository(server.url, repository), /저장소 등록 완료/);
   const persisted = JSON.parse(await readFile(join(project, ".worldmap", "repository.json"), "utf8"));
   assert.equal(persisted.path, repository);
@@ -3680,8 +3796,8 @@ async function startBrowserFixture(fixture, { environment, startProxy } = {}) {
   const url = proxy?.url ?? server.url;
   const page = await browser.newPage({ baseURL: url, viewport: { width: 1440, height: 900 } });
   let topLevelLoads = 0;
-  page.on("framenavigated", (frame) => {
-    if (frame === page.mainFrame()) topLevelLoads++;
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) topLevelLoads++;
   });
   await page.goto(url);
   addRepository(server.url, fixture.repository);
@@ -3856,7 +3972,9 @@ test("World Map 재실행 뒤 같은 탭의 기본 그래프를 복원하고 기
   const page = await browser.newPage({ baseURL: server.url });
   page.setDefaultTimeout(9_000);
   let navigations = 0;
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   await page.goto(server.url);
   addRepository(server.url, repository);
   await focusCaller(page);
@@ -4930,7 +5048,9 @@ test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱�
     if (legacyRoutes.includes(path)) legacyRequests.push(path);
   });
   let navigations = 0;
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   await page.goto(server.url);
   await page.locator("[data-search-repository]").filter({ hasText: /^frontend$/ }).click();
   const dialog = page.getByRole("dialog", { name: "코드 원문" });
@@ -5188,7 +5308,9 @@ console.log(JSON.stringify({ data: { repository: { pullRequest: {
   await panel.getByText("계획이나 PR의 최신 기준이 바뀌어 다시 검증해야 합니다.").waitFor();
   assert.deepEqual(await page.locator("#task-list .task-row-status").allTextContents(), ["검증 보류"]);
   assert.equal((await page.request.get(reviewRoute)).status(), 409);
-  assert.equal(page.url(), server.url + "/");
+  const address = new URL(page.url());
+  assert.equal(address.origin + address.pathname, server.url + "/");
+  assert.match(address.hash, /^#wmView=[a-f0-9-]{36}$/);
   await assert.rejects(access(writes), { code: "ENOENT" });
 });
 

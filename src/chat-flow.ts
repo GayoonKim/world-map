@@ -129,8 +129,13 @@ function parseResult(text: string, requestId: string): ChatFlowResult | undefine
   if (marker?.[1] !== requestId) return;
   const json = text.slice(marker.index + marker[0].length).trim();
   if (!json || json.length > maxResultLength) return;
-  let input: Record<string, unknown> | undefined;
-  try { input = record(JSON.parse(json)); } catch { return; }
+  let input: unknown;
+  try { input = JSON.parse(json); } catch { return; }
+  return parseFlowResult(input, requestId);
+}
+
+export function parseFlowResult(value: unknown, requestId: string): ChatFlowResult | undefined {
+  const input = record(value);
   if (!input || !shortText(input.title, 240)) return;
   const start = location(input.start);
   const end = location(input.end);

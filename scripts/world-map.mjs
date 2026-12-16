@@ -1,8 +1,11 @@
 #!/usr/bin/env node
 
-const finishing = process.argv[2] === "finish-pr";
+const command = process.argv[2];
 try {
-  if (finishing) {
+  if (command === "mcp") {
+    const { runMcp } = await import("../dist/mcp-cli.js");
+    await runMcp(process.argv.slice(3));
+  } else if (command === "finish-pr") {
     const { finishPr } = await import("../dist/finish-pr.js");
     await finishPr(process.argv.slice(3));
   } else {
@@ -10,6 +13,6 @@ try {
     await import("../dist/server.js");
   }
 } catch (error) {
-  console.error(finishing ? error.message : `World Map을 시작하지 못했습니다. ${error.message}`);
+  console.error(command === "finish-pr" ? error.message : `World Map을 시작하지 못했습니다. ${error.message}`);
   process.exitCode = 1;
 }
