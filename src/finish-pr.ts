@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { cleanBranch, finishPull, git, mergedPull, PullQueryError, validRepository } from "./remote-sync.js";
 import { currentPull, matchesPull } from "./pr-review.js";
-import { openTaskCatalog } from "./tasks.js";
+import { openTaskCatalog, type CompletionPlan } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
 import { registeredRepositories, verifyWorktree } from "./registered-repositories.js";
 import { completionSlot, remoteCompletion } from "./remote-completion.js";
@@ -100,12 +100,17 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
     const known = () => record?.pulls.find(pull => pull.repository === repository && pull.number === target.number);
     const scope = JSON.stringify(phase ?? null);
     if (approval?.resumeOnly && !record) throw new Error("이전 실행의 병합 기록이 없습니다. 최신 대상을 다시 확인해 주세요.");
-    if (approval && record?.scopes[scope] && record.scopes[scope].completion !== approval.completionVersion) {
-      throw new Error("승인한 계획이나 PR 연결이 바뀌었습니다. 다시 승인해 주세요.");
-    }
+    const savedScope = () => record?.scopes[scope];
+    const legacyResume = approval?.resumeOnly && !savedScope()?.approvedVersion &&
+      savedScope()?.completion === approval.completionVersion && (known() || record?.approvals[pullId]?.attempted);
+    const replaceable = Boolean(approval && !approval.resumeOnly) && record?.state === "waiting" && !record.pulls.length &&
+      !Object.keys(record.map).length && Object.values(record.approvals).every(value => value.attempted === false);
     if (known() && known()!.head !== expected) throw new Error("이미 병합을 확인한 커밋과 요청한 커밋이 다릅니다.");
     if (record?.state === "completed") {
-      if (!known() || record.scopes[scope]?.plan !== approvedVersion) throw new Error("완료를 확인한 요청의 PR과 계획 버전을 사용해 주세요.");
+      if (!known() || savedScope()?.plan !== approvedVersion ||
+          (approval && !legacyResume && savedScope()?.approvedVersion !== approval.completionVersion)) {
+        throw new Error("완료를 확인한 요청의 PR과 계획 버전을 사용해 주세요.");
+      }
       return await acknowledgment();
     }
 
@@ -122,24 +127,33 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
         throw new Error("단계별 PR은 --phase로 해당 단계를 지정하고 공유 PR은 작업 전체를 지정해 주세요.");
       }
       if (record && record.task.key !== task.key) throw new Error("마무리 중인 작업 폴더가 바뀌었습니다.");
-      const validate = async () => {
-        const latest = await catalog.completion(task.key, id, phase);
+      const latestPlan = () => catalog.completion(task.key, id, phase);
+      const scopeChanged = (latest: CompletionPlan) => {
+        const saved = savedScope();
+        return saved && (saved.completion !== latest.completionVersion ||
+          (saved.approvedVersion !== undefined && saved.approvedVersion !== latest.approvalVersion));
+      };
+      const validate = (latest: CompletionPlan, allowReplacement = false) => {
         if (latest.planVersion !== approvedVersion ||
-            (approval && latest.completionVersion !== approval.completionVersion) ||
-            (record?.scopes[scope] && record.scopes[scope].completion !== latest.completionVersion) ||
+            (approval && (legacyResume ? latest.completionVersion : latest.approvalVersion) !== approval.completionVersion) ||
+            (!allowReplacement && scopeChanged(latest)) ||
             !latest.references.some(ref => ref.repository === repository && ref.number === target.number)) {
           throw new Error("작업 계획이나 연결된 PR이 바뀌었습니다. 최신 범위를 다시 확인해 주세요.");
         }
         return latest;
       };
-      // A previous cleanup may have removed plan files. The existing engine verifies the removal record.
-      const plan = recovering ? await validate().catch(() => undefined) : await validate();
+      // The cleanup engine verifies its saved receipt if it already removed plan files.
+      const currentPlan = recovering ? await latestPlan().catch(() => undefined) : await latestPlan();
+      const plan = currentPlan && validate(currentPlan, replaceable);
       const remote = plan?.targets.map(entry => repos.get(entry.repositoryId)?.remote).find(entry => entry?.repository === repository);
       if (plan && !remote) throw new Error("이 PR의 저장소와 대상 브랜치를 지도 갱신 대상으로 등록해 주세요.");
       if (approval && remote && remote.branch !== approval.baseRef) {
         throw new Error("승인한 대상 브랜치가 바뀌었습니다. 다시 승인해 주세요.");
       }
-      if (!recovering && record && context && record.version !== context.planVersion) throw new Error("마무리 도중 작업 계획이 바뀌었습니다.");
+      if (!recovering && record && context && (record.version !== context.planVersion || (plan && scopeChanged(plan)))) {
+        if (!replaceable) throw new Error("마무리 도중 작업 계획이 바뀌었습니다.");
+        record = undefined;
+      }
       if (!record) {
         for (const phase of [undefined, ...context?.phaseVersions?.keys() ?? []]) {
           const prior = await legacyRecord(task.key, phase);
@@ -155,6 +169,7 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
       }
       if (plan) {
         record.scopes[scope] = { plan: plan.planVersion, completion: plan.completionVersion,
+          approvedVersion: approval && !legacyResume ? approval.completionVersion : savedScope()?.approvedVersion,
           pulls: plan.references.map(ref => JSON.stringify([ref.repository, ref.number])) };
         const whole = phase && await catalog.completion(task.key, id).catch(() => undefined);
         record.required = whole ? whole.references.length : new Set(Object.values(record.scopes).flatMap(value => value.pulls)).size;
@@ -169,7 +184,7 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
       if (!known()) {
         if (!plan || !remote) throw new Error("마무리할 PR과 작업 계획을 다시 확인해 주세요.");
         const recheck = async (attempted = false) => {
-          await validate();
+          validate(await latestPlan());
           const current = await currentPull(project, target);
           if (current.head !== expected || current.baseRef !== remote.branch || !current.open || current.draft ||
               (approval && current.base !== approval.base)) {
@@ -180,14 +195,16 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
               (await preparation.view(review.prepared)).status !== "ready") {
             throw new Error("현재 PR 커밋과 기준 브랜치에 대한 검토 통과를 확인해 주세요.");
           }
+          validate(await latestPlan());
+          const previous = record!.approvals[pullId];
           record!.approvals[pullId] = { head: expected, branch: remote.branch, completion: plan.completionVersion,
-            ...(approval ? { attempted } : {}) };
+            attempted: attempted || (previous ? previous.attempted : false) };
           await save();
         };
         const attempted = () => {
           const saved = record!.approvals[pullId];
           return approval && saved?.attempted && saved.head === expected && saved.branch === remote.branch &&
-            saved.completion === approval.completionVersion;
+            saved.completion === plan.completionVersion;
         };
         const readProof = async () => {
           try { return { proof: await mergedPull(project, target, remote.branch) }; }
@@ -224,7 +241,7 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
         record.pulls.push(proof);
         delete record.error;
         await save();
-        await validate();
+        validate(await latestPlan());
       }
 
       let saves = Promise.resolve();

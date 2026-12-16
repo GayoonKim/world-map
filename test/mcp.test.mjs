@@ -86,7 +86,7 @@ async function fixture(t) {
   }
   t.after(async () => { await stop(); await rm(root, { recursive: true, force: true }); });
   const url = await start();
-  return { project, repo, remote, base, pulls, calls, url, start, stop };
+  return { project, repo, remote, base, pulls, calls, url, start, stop, env };
 }
 
 const draft = base => ({
@@ -100,6 +100,7 @@ const draft = base => ({
   phases: [{ id: "phase-1", summary: "별도 검토", changes: [] },
     { id: "phase-2", summary: "사진 응답 준비", changes: [
       { id: "photo", reason: "사진 응답 확인", pullRequests: [{ repository: repositoryName, number: 43 }] },
+      { id: "caption", reason: "사진 설명 확인", pullRequests: [{ repository: repositoryName, number: 43 }] },
     ] }],
 });
 
@@ -143,9 +144,10 @@ test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 
     let documentNavigations = 0;
     b.on("request", request => { if (request.isNavigationRequest()) documentNavigations++; });
     await b.goto(reuseLaunch.url);
-    const second = await until(() => ok("open_world_map", reuse), value => value.status === "connected", "두 번째 World Map 탭 재사용");
-    assert.equal(second.viewId, viewB);
     await b.waitForURL("**/#wmView=" + viewB);
+    const second = await ok("open_world_map", reuse);
+    assert.equal(second.status, "connected");
+    assert.equal(second.viewId, viewB);
     assert.equal(documentNavigations, 0);
     const [competingClaim] = await Promise.all([
       b.waitForResponse(response => response.url().endsWith("/api/mcp/view") &&
@@ -261,23 +263,72 @@ test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 
       reviews: [{ repository: repositoryName, number: 43, head, base: f.base, baseRef: "main", status: "pass" }],
     });
     const pr = { repository: repositoryName, number: 43 };
-    const target = await until(() => ok("read_selected_pr", { ...baseCall, pr }),
-      value => value.selected?.finishTarget?.pr?.head === head, "통과한 PR과 계획 확인");
-    const finish = { ...baseCall, requestId: uuid(), selectionRevision: target.selectionRevision,
-      ...target.selected.finishTarget, mergeMethod: "squash" };
+    async function finishInput() {
+      const target = await until(() => ok("read_selected_pr", { ...baseCall, pr }),
+        value => value.selected?.finishTarget?.pr?.head === head, "통과한 PR과 계획 확인");
+      return { ...baseCall, requestId: uuid(), selectionRevision: target.selectionRevision,
+        ...target.selected.finishTarget, mergeMethod: "squash" };
+    }
+    const originalPhase = JSON.parse(await readFile(taskFile, "utf8"));
+    const extra = { repository: repositoryName, number: 44 };
+    const withExtra = structuredClone(originalPhase);
+    withExtra.changes[1].pullRequests.push(extra);
+    await json(taskFile, withExtra);
+    await until(() => ok("read_selected_task", baseCall), value => value.selected?.linkedPulls.some(ref => ref.number === 44),
+      "두 PR이 연결된 계획");
+    const firstApproval = await finishInput();
+    const priorMapping = await ok("finish_pr", firstApproval);
+    withExtra.changes[0].pullRequests.push(extra);
+    await json(taskFile, withExtra);
+    await a.getByRole("button", { name: "실행 승인" }).click();
+    const relinked = await until(() => statuses(priorMapping.operationId), op => ["succeeded", "failed"].includes(op.status), "변경별 PR 연결 변경 차단");
+    assert.equal(relinked.status, "failed", JSON.stringify(relinked));
+    assert.match(relinked.error, /계획|PR 연결/);
+    assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+    const renewed = await finishInput();
+    assert.notEqual(renewed.completionVersion, firstApproval.completionVersion);
+
+    await json(f.pulls, { 43: { head, checksFail: true } });
+    const stoppedBeforeMerge = await ok("finish_pr", renewed);
+    await a.getByRole("button", { name: "실행 승인" }).click();
+    const failedCheck = await until(() => statuses(stoppedBeforeMerge.operationId), op => op.status === "failed", "병합 전 필수 검사 실패");
+    assert.match(failedCheck.error, /필수 검사/);
+    assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+
+    withExtra.changes[0].pullRequests.pop();
+    await json(taskFile, withExtra);
+    await json(f.pulls, { 43: { head } });
+    assert.throws(() => execFileSync(process.execPath, [command, "finish-pr", "--task", "mcp-photo", "--phase", "phase-2",
+      "--pr", repositoryName + "#43", "--plan-version", renewed.planVersion, "--expected-head", head, "--merge-method", "squash"],
+    { cwd: f.project, env: f.env, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], timeout: 8000 }),
+    error => /계획이나 연결된 PR/.test(error.stderr));
+    assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+
+    await json(taskFile, originalPhase);
+    await until(() => ok("read_selected_task", baseCall), value => value.selected?.linkedPulls.length === 1, "다시 승인할 현재 PR 연결");
+    await json(f.pulls, { 43: { head } });
+    const finish = await finishInput();
     const priorHead = await ok("finish_pr", { ...finish, requestId: uuid() });
     await json(f.pulls, { 43: { head: f.base } });
     await a.getByRole("button", { name: "실행 승인" }).click();
     const outdated = await until(() => statuses(priorHead.operationId), op => op.status === "failed", "변경된 PR 커밋 차단");
     assert.match(outdated.error, /PR|검토/);
     assert.equal(git(f.remote, "rev-parse", "main"), f.base);
-    await json(f.pulls, { 43: { head, postMergeViewFailures: 2 } });
+    await json(f.pulls, { 43: { head, postMergeViewFailures: 100 } });
     const finishing = await ok("finish_pr", finish);
     assert.equal((await ok("finish_pr", finish)).operationId, finishing.operationId);
     assert.equal(git(f.remote, "rev-parse", "main"), f.base);
     await a.getByRole("button", { name: "실행 승인" }).click();
     const delayed = await until(() => statuses(finishing.operationId), op => op.status === "failed" || op.result?.status === "merge_pending", "병합 직후 조회 일시 실패");
     assert.equal(delayed.status, "running");
+    const newer = await prepare(await ok("read_selected_task", baseCall));
+    await a.getByRole("button", { name: "거절" }).click();
+    await until(() => statuses(newer.operationId), op => op.status === "rejected", "같은 탭의 후속 요청 거절");
+    await a.getByText("실행 요청을 거절했습니다.", { exact: true }).waitFor();
+    const mergedState = JSON.parse(await readFile(f.pulls, "utf8"));
+    assert.equal(mergedState[43].merged, true);
+    mergedState[43].postMergeViewFailures = 0;
+    await json(f.pulls, mergedState);
     const done = await until(() => statuses(finishing.operationId), op => ["succeeded", "failed"].includes(op.status), "PR 마무리", 25_000);
     assert.equal(done.status, "succeeded", JSON.stringify(done));
     assert.equal(done.result.mergeCommit, head);
@@ -487,7 +538,7 @@ if (args.includes('clone') && args.at(-2) === config.remote) {
     const plainTarget = { projectPath: plain, connectionId: plainBound.connectionId };
     const plainTask = draft("a".repeat(40));
     plainTask.task.workspaces[0].repositoryId = group.repositories[0].repository.id;
-    plainTask.phases[1].changes[0] = { id: "plain-source", reason: "일반 폴더 작업 공간 확인" };
+    plainTask.phases[1].changes = [{ id: "plain-source", reason: "일반 폴더 작업 공간 확인" }];
     const noSelection = await ok(shared, "read_selected_task", plainTarget);
     const created = await ok(shared, "create_task_plan", { ...plainTarget, selectionRevision: noSelection.selectionRevision, ...plainTask });
     await plainPage.getByRole("tab", { name: "진행 중 작업" }).click();

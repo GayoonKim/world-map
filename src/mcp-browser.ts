@@ -15,7 +15,7 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
   let pending = Promise.resolve();
   let selectionSnapshot = "";
   let installed = "";
-  let displayed = "";
+  const dismissed = new Map<string, MapOperation["status"]>();
   let renderedFlow = "";
   let visibleFlow: { operationId?: string } | undefined;
   let restoringFlow = false;
@@ -94,12 +94,13 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
   }
 
   function render(view: MapViewSnapshot) {
-    const candidates = view.operations.filter(op => op.kind !== "show_code_flow" || op.status === "failed" || op.status === "expired");
+    const candidates = view.operations.filter(op => dismissed.get(op.operationId) !== op.status &&
+      (op.kind !== "show_code_flow" || op.status === "failed" || op.status === "expired"));
     const operation = candidates.find(op => op.status === "awaiting_approval") ?? candidates.at(-1);
-    const fingerprint = JSON.stringify([view.connected, operation, displayed]);
+    const fingerprint = JSON.stringify([view.connected, operation]);
     if (fingerprint === installed) return;
     installed = fingerprint;
-    panel.hidden = !view.connected || !operation || [operation.operationId, operation.status].join(":") === displayed;
+    panel.hidden = !view.connected || !operation;
     panel.replaceChildren();
     if (panel.hidden || !operation) return;
     const heading = document.createElement("h2");
@@ -164,7 +165,7 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
     dismiss.type = "button";
     dismiss.textContent = "닫기";
     dismiss.addEventListener("click", () => {
-      displayed = [operation.operationId, operation.status].join(":");
+      dismissed.set(operation.operationId, operation.status);
       render(view);
     });
     panel.append(dismiss);

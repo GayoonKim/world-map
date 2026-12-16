@@ -42,6 +42,7 @@ export interface PreparationPlan {
 export interface CompletionPlan extends PreparationPlan {
   phaseId?: string;
   completionVersion: string;
+  approvalVersion: string;
   relinkVersion: string;
   reviewState?: TaskEntry["reviewState"];
   summary: TaskItem["summary"];
@@ -780,9 +781,12 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const requiredPulls = [...pullSlots.values()].map(planSource).sort();
       const relinkVersion = createHash("sha256").update(planSource([prepared.planVersion, requiredPulls])).digest("hex");
       const planPhases = entry.plan!.phases.filter(phase => phaseId === undefined || phase.id === phaseId);
-      return { ...prepared, phaseId, relinkVersion, reviewState: entry.reviewState, completionVersion: scoped
-        ? createHash("sha256").update(planSource([prepared.planVersion, linked])).digest("hex")
-        : entry.completionVersion!,
+      const completionVersion = scoped ? createHash("sha256").update(planSource([prepared.planVersion, linked])).digest("hex")
+        : entry.completionVersion!;
+      const assignments = [...pullSlots].map(([key, [, indexes]]) => planSource([key, indexes])).sort();
+      const approvalVersion = scoped ? createHash("sha256").update(planSource([prepared.planVersion, assignments])).digest("hex")
+        : completionVersion;
+      return { ...prepared, phaseId, relinkVersion, reviewState: entry.reviewState, completionVersion, approvalVersion,
         references: linked, summary: scoped ? { changes: [planPhases[0].title], locations: [] } : entry.item.summary,
         phases: planPhases.map(({ id, file }) => ({ id, file })) };
     },

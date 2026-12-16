@@ -20,7 +20,7 @@ export type FinishRecord = {
   attempt: string;
   operationId?: string;
   version: string;
-  scopes: Record<string, { plan: string; completion: string; pulls: string[] }>;
+  scopes: Record<string, { plan: string; completion: string; approvedVersion?: string; pulls: string[] }>;
   approvals: Record<string, { head: string; branch: string; completion: string; attempted?: boolean }>;
   pulls: MergedPull[];
   required: number;

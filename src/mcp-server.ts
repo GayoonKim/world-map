@@ -219,7 +219,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     return { selectionRevision: revision, selected: {
       taskId, phaseId, pr: ref, review: review ?? assessed?.review ?? null,
       finishTarget: linked && assessed?.review.status === "pass" ? {
-        taskId, phaseId, planVersion: plan!.planVersion, completionVersion: plan!.completionVersion,
+        taskId, phaseId, planVersion: plan!.planVersion, completionVersion: plan!.approvalVersion,
         pr: { ...ref, head: assessed.review.head, base: assessed.review.base, baseRef: assessed.review.baseRef },
       } : null,
     } };
@@ -303,7 +303,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     const plan = await catalog().completion(key, taskId, phaseId);
     const registered = dependencies.repositories().some(repo => plan.targets.some(target => target.repositoryId === repo.id) &&
       repo.remote?.repository === repository && repo.remote.branch === pr.baseRef);
-    if (!registered || plan.planVersion !== input.planVersion || plan.completionVersion !== input.completionVersion ||
+    if (!registered || plan.planVersion !== input.planVersion || plan.approvalVersion !== input.completionVersion ||
         !plan.references.some(pull => pull.repository === repository && pull.number === pr.number)) {
       return failure("계획, PR 연결 또는 대상 브랜치가 바뀌었습니다. 다시 확인해 주세요.");
     }
@@ -414,11 +414,14 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
 
   function snapshot(viewId: string): MapViewSnapshot {
     const view = state.views[viewId];
+    const operations = state.operations.filter(op => op.viewId === viewId);
+    for (const operation of operations) expire(operation);
+    operations.sort((a, b) => a.touched - b.touched);
     return {
       viewId, selection: view.selection, selectionRevision: view.selectionRevision, flow: view.flow, flowOperationId: view.flowOperationId,
       connected: alreadyConnected(viewId),
-      operations: state.operations.filter(op => op.viewId === viewId).slice(-30).map(op => ({
-        ...expire(op),
+      operations: operations.slice(-30).map(op => ({
+        ...viewOf(op),
         ...(op.kind === "show_code_flow" && op.status === "running" ? { flow: { ...record(op.input.flow), publications: op.input.publications } } : {}),
       })),
     };

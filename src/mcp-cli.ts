@@ -11,20 +11,23 @@ import { worldMapTools } from "./mcp-contract.js";
 import { readyServer, startMapServer } from "./mcp-launcher.js";
 import { readFinishFile } from "./finish-record.js";
 
+type OpenRequest = { requestId: string; connectionId?: string; reuseViewId?: string };
 const openTool = worldMapTools.find(tool => tool.name === "open_world_map")!;
-const validateOpen = new AjvJsonSchemaValidator().getValidator<{ connectionId?: string; reuseViewId?: string }>(openTool.inputSchema as JsonSchemaType);
+const validateOpen = new AjvJsonSchemaValidator().getValidator<OpenRequest>(openTool.inputSchema as JsonSchemaType);
 
-async function checkRequestedTab(project: string, input: { connectionId?: string; reuseViewId?: string }) {
+async function checkRequestedTab(project: string, input: OpenRequest, client: string) {
   if (!input.connectionId && !input.reuseViewId) return;
   const state = await readFinishFile<{
     views: Record<string, unknown>;
-    links: { id: string; viewId?: string; connected: boolean }[];
+    links: { id: string; client: string; requestId: string; targetView?: string; viewId?: string; connected: boolean }[];
   }>(join(project, ".worldmap", "mcp", "views.json"), 32 * 1024 * 1024);
   if (state) {
     const viewId = input.connectionId
       ? state.links.find(link => link.connected && link.id === input.connectionId)?.viewId : input.reuseViewId;
     if (viewId && Object.hasOwn(state.views, viewId)) {
-      if (!input.connectionId && state.links.some(link => link.connected && link.viewId === viewId)) {
+      const connected = state.links.find(link => link.connected && link.viewId === viewId);
+      if (!input.connectionId && connected &&
+          (connected.client !== client || connected.requestId !== input.requestId || connected.targetView !== viewId)) {
         throw new Error("이 탭은 이미 연결되어 있습니다. 현재 대화의 연결 ID를 사용해 주세요.");
       }
       return;
@@ -73,7 +76,7 @@ export async function runMcp(args: string[]): Promise<void> {
       if (params.name === "open_world_map") {
         const validated = validateOpen(input);
         if (!validated.valid) throw new Error("World Map 도구 입력 형식을 확인해 주세요.");
-        await checkRequestedTab(project, validated.data);
+        await checkRequestedTab(project, validated.data, clientSession);
       }
       const descriptor = params.name === "open_world_map" ? await startMapServer(project, projectId) : await readyServer(project, projectId);
       if (!descriptor) throw new Error("open_world_map으로 같은 프로젝트의 World Map을 먼저 열어 주세요.");
