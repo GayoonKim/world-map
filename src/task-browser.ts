@@ -1,4 +1,4 @@
-import type { MapSelection } from "./mcp-contract.js";
+import type { MapSelection, MapTaskProgress } from "./mcp-contract.js";
 import { showFloatingWindow } from "./source-window-browser.js";
 import type { CompletedTask, PhasePreview, TaskItem, TaskList, TaskPreview,
   TaskReview, TaskReviewAlternative } from "./plan.js";
@@ -131,6 +131,7 @@ export function showTaskPreviews(
   let selected: TaskItem | undefined;
   let selectedPhase: string | undefined;
   let viewingMcpMap = false;
+  let phaseProgress = new Map<string, MapTaskProgress["status"]>();
   let listRequest = 0;
   let previewRequest = 0;
   const cache = new Map<string, { revision: number; preview: TaskPreview }>();
@@ -593,9 +594,10 @@ export function showTaskPreviews(
         const taskKey = taskViewKey(task);
         taskFolder.dataset.taskKey = taskKey;
         taskHeading.dataset.navigationKey = JSON.stringify([repository, taskKey]);
-        taskFolder.open = expanded.get(taskHeading.dataset.navigationKey) ?? expandedTasks.has(taskKey);
         taskHeading.title = task.title;
         const sameTask = selected !== undefined && taskViewKey(selected) === taskKey;
+        taskFolder.open = (sameTask && selectedPhase !== undefined) ||
+          (expanded.get(taskHeading.dataset.navigationKey) ?? expandedTasks.has(taskKey));
         if (sameTask && selectedPhase === undefined) taskHeading.setAttribute("aria-current", "true");
         taskHeading.addEventListener("click", event => {
           event.preventDefault();
@@ -640,6 +642,13 @@ export function showTaskPreviews(
           label.className = "task-row-title";
           label.textContent = phase.title;
           row.replaceChildren(label);
+          const progress = phaseProgress.get(JSON.stringify([task.key, phase.id]));
+          if (progress) {
+            const state = document.createElement("span");
+            state.className = "task-row-status";
+            state.textContent = progress === "completed" ? "완료" : "작업 공간 준비됨";
+            row.append(state);
+          }
           phaseItem.append(row);
           phases.append(phaseItem);
         }
@@ -770,6 +779,11 @@ export function showTaskPreviews(
     spinner.hidden = true;
   });
   events.addEventListener("tasks", () => void refresh());
+  events.addEventListener("mcp-task-progress", event => {
+    phaseProgress = new Map((event as CustomEvent<MapTaskProgress[]>).detail
+      .map(({ taskKey, phaseId, status }) => [JSON.stringify([taskKey, phaseId]), status]));
+    listView();
+  });
   async function currentPreview(task: TaskItem): Promise<TaskPreview> {
     const selection = previewRequest;
     const params = new URLSearchParams({ task: task.key, revision: String(catalog.revision) });

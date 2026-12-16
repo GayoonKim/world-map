@@ -117,6 +117,14 @@ export type MapSelection = {
   pr?: { repository: string; number: number };
 } | null;
 
+export type McpApprovalMode = "browser" | "codex";
+
+export type MapTaskProgress = {
+  taskKey: string;
+  phaseId: string;
+  status: "ready" | "completed";
+};
+
 export type MapOperation = {
   operationId: string;
   kind: "prepare_task" | "finish_pr" | "show_code_flow" | "add_repository";
@@ -124,6 +132,7 @@ export type MapOperation = {
   title: string;
   details: string[];
   expiresAt?: number;
+  approvalMode?: McpApprovalMode;
   result?: Record<string, unknown>;
   error?: string;
 };
@@ -134,6 +143,7 @@ export type MapViewSnapshot = {
   selection: MapSelection;
   connected: boolean;
   operations: MapOperation[];
+  taskProgress?: MapTaskProgress[];
   flow?: Record<string, unknown>;
   flowOperationId?: string;
 };

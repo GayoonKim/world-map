@@ -715,8 +715,8 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       throw new RequestError(403, "같은 프로젝트의 World Map MCP로 연결해 주세요.");
     }
     mcp.authenticate(request.headers.authorization);
-    const { name, arguments: input, clientSession } = await readJsonInput(request, 256 * 1024);
-    try { json(response, 200, await mcp.tool(name, input, clientSession)); }
+    const { name, arguments: input, clientSession, approvalMode } = await readJsonInput(request, 256 * 1024);
+    try { json(response, 200, await mcp.tool(name, input, clientSession, approvalMode)); }
     catch (error) {
       if (!(error instanceof RequestError)) throw error;
       json(response, error.status, { code: "WORLD_MAP_REQUEST_REJECTED", error: error.message });

@@ -341,6 +341,136 @@ test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 
     assert.equal(merged.length, 1);
   });
 
+test("Codex 승인으로 실행하고 승인 카드 없이 연결 탭의 단계와 지도를 갱신한다", { timeout: 90_000 }, async t => {
+  const f = await fixture(t);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const context = await browser.newContext();
+  const a = await context.newPage();
+  const b = await context.newPage();
+
+  async function connect(approvalArgs) {
+    const client = new Client({ name: "world-map-approval-integration", version: "1" });
+    await client.connect(new StdioClientTransport({
+      command: process.execPath, args: [command, "mcp", "--project", f.project, ...approvalArgs], stderr: "pipe",
+    }));
+    t.after(() => client.close());
+    return (name, args) => client.callTool({ name, arguments: args });
+  }
+  const codex = await connect(["--approval", "codex"]);
+  const peer = await connect(["--approval", "codex"]);
+  const shared = await connect([]);
+  async function ok(name, args) {
+    const response = await codex(name, args);
+    assert.notEqual(response.isError, true, JSON.stringify(response));
+    return response.structuredContent;
+  }
+
+  const open = { requestId: uuid() };
+  const launch = await ok("open_world_map", open);
+  await a.goto(launch.url);
+  await b.goto(f.url);
+  const connected = await until(() => ok("open_world_map", open), value => value.status === "connected", "Codex 탭 연결");
+  const link = { connectionId: connected.connectionId };
+  const modeMismatch = await shared("open_world_map", { ...link, requestId: uuid() });
+  assert.equal(modeMismatch.isError, true);
+  assert.match(modeMismatch.structuredContent.error, /승인 방식/);
+  const created = await ok("create_task_plan", { ...link, selectionRevision: 0, ...draft(f.base) });
+  const taskFolder = page => page.locator("details.task-folder").filter({ hasText: "MCP 사진 계획" });
+  const phaseRow = page => taskFolder(page).getByRole("button", { name: /^2단계 사진 응답(?: |$)/ });
+  for (const page of [a, b]) {
+    await page.getByRole("tab", { name: "진행 중 작업" }).click();
+    await taskFolder(page).waitFor();
+    if (!await phaseRow(page).isVisible()) await taskFolder(page).locator(":scope > summary").click();
+  }
+  await phaseRow(a).click();
+  const selected = await until(() => ok("read_selected_task", link), value => value.selected?.phaseId === "phase-2", "Codex 2단계 선택");
+  const spec = { ...link, requestId: uuid(), selectionRevision: selected.selectionRevision, taskId: "mcp-photo",
+    phaseId: "phase-2", planVersion: selected.selected.planVersion };
+  assert.equal((await shared("prepare_task", spec)).isError, true);
+  assert.equal((await codex("prepare_task", { ...spec, approvalMode: "browser" })).isError, true);
+  assert.equal((await codex("prepare_task", { ...spec, planVersion: "0".repeat(64) })).isError, true);
+  assert.equal(git(f.repo, "worktree", "list", "--porcelain").split("\n").filter(line => line.startsWith("worktree ")).length, 1);
+  const prep = await ok("prepare_task", spec);
+  assert.equal(prep.status, "running");
+  const status = operationId => ok("get_operation_status", { ...link, operationId });
+  const ready = await until(() => status(prep.operationId), op => ["succeeded", "failed"].includes(op.status), "Codex 2단계 준비");
+  assert.equal(ready.status, "succeeded", JSON.stringify(ready));
+  assert.deepEqual(ready.result.worktrees.map(tree => tree.phaseId), ["phase-2"]);
+  await phaseRow(a).getByText("작업 공간 준비됨", { exact: true }).waitFor();
+  assert.equal(await phaseRow(b).getByText("작업 공간 준비됨", { exact: true }).count(), 0);
+  const card = page => page.locator(".mcp-operation-panel");
+  assert.equal(await card(a).isVisible(), false);
+
+  async function peerOk(name, args) {
+    const response = await peer(name, args);
+    assert.notEqual(response.isError, true, JSON.stringify(response));
+    return response.structuredContent;
+  }
+  await b.waitForURL("**/#wmView=*");
+  const peerOpen = { requestId: uuid(), reuseViewId: new URLSearchParams(new URL(b.url()).hash.slice(1)).get("wmView") };
+  const peerLaunch = await peerOk("open_world_map", peerOpen);
+  await b.goto(peerLaunch.url);
+  const peerConnected = await until(() => peerOk("open_world_map", peerOpen),
+    value => value.status === "connected", "다른 Codex 탭 연결");
+  const peerLink = { connectionId: peerConnected.connectionId };
+  await phaseRow(b).click();
+  const peerSelected = await until(() => peerOk("read_selected_task", peerLink),
+    value => value.selected?.phaseId === "phase-2", "다른 탭에서 같은 단계 선택");
+  const peerPrep = await peerOk("prepare_task", { ...spec, ...peerLink, requestId: uuid(), selectionRevision: peerSelected.selectionRevision });
+  const peerReady = await until(() => peerOk("get_operation_status", { ...peerLink, operationId: peerPrep.operationId }),
+    op => ["succeeded", "failed"].includes(op.status), "다른 탭에서 같은 작업 공간 확인");
+  assert.equal(peerReady.status, "succeeded", JSON.stringify(peerReady));
+  assert.equal(peerReady.result.worktrees[0].path, ready.result.worktrees[0].path);
+  await phaseRow(b).getByText("작업 공간 준비됨", { exact: true }).waitFor();
+
+  const worktree = ready.result.worktrees[0].path;
+  await writeFile(join(worktree, "codex-result.ts"), "export function result() { return 'Codex'; }\n");
+  git(worktree, "add", ".");
+  git(worktree, "-c", "commit.gpgsign=false", "commit", "-qm", "Codex result");
+  const head = git(worktree, "rev-parse", "HEAD");
+  git(worktree, "push", "-q", f.remote, "HEAD:refs/heads/fixture-43");
+  await json(f.pulls, { 43: { head } });
+  const query = new URLSearchParams({ task: created.key, revision: String((await fetch(f.url + "/api/tasks").then(res => res.json())).revision) });
+  const whole = await fetch(f.url + "/api/task?" + query).then(res => res.json());
+  const pr = { repository: repositoryName, number: 43 };
+  await json(join(created.taskFolder, "worldmap-pr-review.json"), {
+    schemaVersion: 3, planVersion: whole.planVersion, issues: [],
+    reviews: [{ ...pr, head, base: f.base, baseRef: "main", status: "pass" }],
+  });
+  const reviewed = await until(() => ok("read_selected_pr", { ...link, pr }),
+    value => value.selected?.finishTarget?.pr?.head === head, "Codex PR 검토");
+  const finishInput = { ...link, requestId: uuid(), selectionRevision: reviewed.selectionRevision,
+    ...reviewed.selected.finishTarget, mergeMethod: "squash" };
+  await json(f.pulls, { 43: { head: f.base } });
+  assert.equal((await codex("finish_pr", finishInput)).isError, true);
+  assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+  await json(f.pulls, { 43: { head } });
+  const finishing = await ok("finish_pr", finishInput);
+  assert.equal(finishing.status, "running");
+  const done = await until(() => status(finishing.operationId), op => ["succeeded", "failed"].includes(op.status), "Codex PR 마무리", 25_000);
+  assert.equal(done.status, "succeeded", JSON.stringify(done));
+  assert.equal(done.result.phaseCompleted, true);
+  assert.equal(done.result.mergeCommit, head);
+  assert.equal(await exists(worktree), false);
+  assert.equal(git(f.remote, "rev-parse", "main"), head);
+  await phaseRow(a).getByText("완료", { exact: true }).waitFor();
+  assert.equal(await phaseRow(b).getByText("완료", { exact: true }).count(), 0);
+  await phaseRow(b).getByText("작업 공간 준비됨", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await card(a).isVisible(), false);
+  assert.equal(await a.locator("#task-completion-summary").isVisible(), false);
+  await a.route("**/api/mcp/view", route => route.request().postDataJSON()?.action === "release" ? route.abort() : route.continue());
+  await a.reload();
+  await a.getByRole("heading", { name: "2단계 사진 응답", exact: true }).waitFor();
+  await a.getByRole("tab", { name: "진행 중 작업" }).click();
+  await phaseRow(a).getByText("완료", { exact: true }).waitFor();
+  assert.equal(new URL(a.url()).hash, "#wmView=" + connected.viewId);
+  assert.equal(await card(a).isVisible(), false);
+  await a.locator("#show-base-map").click();
+  await a.locator("#world-map").getByText("codex-result.ts", { exact: true }).waitFor();
+  assert.equal(await card(a).isVisible(), false);
+});
+
 test("앱 공통 MCP가 꺼진 프로젝트를 열고 URL 저장소를 같은 지도에 한 번만 추가한다",
   { timeout: 60_000 }, async t => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-mcp-start-")));

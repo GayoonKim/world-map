@@ -5,7 +5,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { FinishBusy, finishKey, readFinishFile, withFinishLock } from "./finish-record.js";
 
-type Descriptor = { port: number; secret: string; pid?: number };
+type Descriptor = { port: number; secret: string; pid?: number; codexApproval?: true };
 
 async function serverDescriptor(project: string): Promise<Descriptor | undefined> {
   const descriptor = await readFinishFile<Descriptor>(join(project, ".worldmap", "mcp", "server.json"));

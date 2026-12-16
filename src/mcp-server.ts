@@ -6,7 +6,7 @@ import { basename, join } from "node:path";
 import { readFinishFile, writeFinishFile, finishKey, withFinishLock, type FinishRecord } from "./finish-record.js";
 import { executeFinishPr } from "./finish-pr.js";
 import { RequestError } from "./local-http.js";
-import { mapViewLeaseMilliseconds, worldMapTools, type MapOperation, type MapSelection, type MapViewSnapshot } from "./mcp-contract.js";
+import { mapViewLeaseMilliseconds, worldMapTools, type MapOperation, type MapSelection, type MapTaskProgress, type MapViewSnapshot, type McpApprovalMode } from "./mcp-contract.js";
 import { createTaskPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
 import type { WorkspacePreparationView } from "./plan.js";
 import { currentPull, matchesPull, type ReviewBasis } from "./pr-review.js";
@@ -22,7 +22,7 @@ const tokenPattern = /^[a-f0-9]{64}$/;
 type ToolInput = Record<string, unknown>;
 type Repository = { id: string; name: string; publication?: string; remote?: { repository: string; branch: string } };
 type View = { credential: string; selection: MapSelection; selectionRevision: number; touched: number; flow?: ToolInput; flowOperationId?: string };
-type Link = { id: string; client: string; requestId: string; targetView?: string; viewId?: string; connected: boolean; expiry: number; run: string };
+type Link = { id: string; client: string; requestId: string; targetView?: string; viewId?: string; connected: boolean; expiry: number; run: string; approvalMode?: McpApprovalMode };
 type Operation = MapOperation & { viewId: string; connectionId: string; requestId: string; fingerprint: string;
   selectionRevision: number; input: ToolInput; touched: number };
 type State = { views: Record<string, View>; links: Link[]; operations: Operation[] };
@@ -83,8 +83,8 @@ function selectionFrom(value: unknown): MapSelection {
 }
 
 function viewOf(operation: Operation): MapOperation {
-  const { operationId, kind, status, title, details, expiresAt, result, error } = operation;
-  return { operationId, kind, status, title, details, expiresAt, result, error };
+  const { operationId, kind, status, title, details, expiresAt, approvalMode, result, error } = operation;
+  return { operationId, kind, status, title, details, expiresAt, approvalMode, result, error };
 }
 
 async function ownProject(config: string) {
@@ -285,14 +285,17 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       if (duplicate.fingerprint !== fingerprint) return failure("같은 요청 ID에는 같은 실행 대상을 사용해 주세요.");
       return viewOf(duplicate);
     }
+    const execution = kind === "prepare_task" || kind === "finish_pr";
+    const approvalMode = execution ? link.approvalMode : undefined;
+    const runNow = !execution || approvalMode === "codex";
     const operation: Operation = {
-      operationId: randomUUID(), kind, status: kind === "show_code_flow" || kind === "add_repository" ? "running" : "awaiting_approval",
-      title, details, expiresAt: Date.now() + approvalLife, viewId, connectionId: link.id,
+      operationId: randomUUID(), kind, status: runNow ? "running" : "awaiting_approval",
+      approvalMode, title, details, expiresAt: Date.now() + approvalLife, viewId, connectionId: link.id,
       selectionRevision: view.selectionRevision, requestId, input, fingerprint, touched: Date.now(),
     };
     state.operations.push(operation);
     await notify(operation);
-    if (kind === "add_repository") run(operation);
+    if (runNow && kind !== "show_code_flow") run(operation);
     return viewOf(operation);
   }
 
@@ -417,9 +420,32 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     const operations = state.operations.filter(op => op.viewId === viewId);
     for (const operation of operations) expire(operation);
     operations.sort((a, b) => a.touched - b.touched);
+    const taskProgress = new Map<string, MapTaskProgress>();
+    const current = dependencies.catalog();
+    const completions = new Map<string, Operation>();
+    for (const operation of state.operations) {
+      if (operation.kind !== "finish_pr" || operation.status !== "succeeded" || !operation.result?.phaseCompleted) continue;
+      const { taskKey, phaseId, planVersion } = operation.input;
+      const key = JSON.stringify([taskKey, phaseId, planVersion]);
+      if ((completions.get(key)?.touched ?? 0) <= operation.touched) completions.set(key, operation);
+    }
+    for (const operation of operations) {
+      if (operation.approvalMode !== "codex" || operation.status !== "succeeded") continue;
+      const { taskKey, taskId, phaseId, planVersion } = operation.input;
+      if (typeof taskKey !== "string" || typeof taskId !== "string" || typeof phaseId !== "string") continue;
+      const context = current?.chatTarget(taskKey, taskId, phaseId);
+      if (!context || context.phaseVersions?.get(phaseId) !== planVersion) continue;
+      const key = JSON.stringify([taskKey, phaseId]);
+      const completion = completions.get(JSON.stringify([taskKey, phaseId, planVersion]));
+      if (completion && completion.touched >= operation.touched) {
+        if (completion.viewId === viewId) taskProgress.set(key, { taskKey, phaseId, status: "completed" });
+      } else if (operation.kind === "prepare_task") {
+        taskProgress.set(key, { taskKey, phaseId, status: "ready" });
+      }
+    }
     return {
       viewId, selection: view.selection, selectionRevision: view.selectionRevision, flow: view.flow, flowOperationId: view.flowOperationId,
-      connected: alreadyConnected(viewId),
+      connected: alreadyConnected(viewId), taskProgress: [...taskProgress.values()],
       operations: operations.slice(-30).map(op => ({
         ...viewOf(op),
         ...(op.kind === "show_code_flow" && op.status === "running" ? { flow: { ...record(op.input.flow), publications: op.input.publications } } : {}),
@@ -433,7 +459,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     },
     async publish(address: string) {
       origin = address;
-      await writeFinishFile(join(directory, "server.json"), { port: Number(new URL(origin).port), secret, pid: process.pid });
+      await writeFinishFile(join(directory, "server.json"), { port: Number(new URL(origin).port), secret, pid: process.pid, codexApproval: true });
       for (const operation of state.operations) {
         if (operation.status === "running" && operation.kind !== "show_code_flow") run(operation, true);
       }
@@ -443,8 +469,17 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       await Promise.allSettled([...jobs.values(), writes]);
       await release();
     },
-    async tool(name: unknown, argumentsValue: unknown, clientSession: unknown) {
+    async tool(name: unknown, argumentsValue: unknown, clientSession: unknown, approval: unknown) {
       const client = required(clientSession, idPattern);
+      if (approval !== undefined && approval !== "browser" && approval !== "codex") {
+        throw new RequestError(400, "World Map 실행 승인 방식을 확인해 주세요.");
+      }
+      const approvalMode = approval ?? "browser";
+      const checkApproval = (link: Link) => {
+        if ((link.approvalMode ?? "browser") !== approvalMode) {
+          return failure("실행 승인 방식이 바뀌었습니다. 현재 설정으로 새 World Map 탭을 연결해 주세요.");
+        }
+      };
       if (typeof name !== "string") throw new RequestError(400, "World Map 도구 이름을 확인해 주세요.");
       const validate = validators.get(name);
       if (!validate) throw new RequestError(404, "World Map 도구를 찾을 수 없습니다.");
@@ -453,11 +488,13 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       if (name === "open_world_map") {
         if (input.connectionId !== undefined) {
           const { link } = connection(input);
+          checkApproval(link);
           return openResult(link);
         }
         const requestId = String(input.requestId);
         const previous = state.links.find(link => link.client === client && link.requestId === requestId);
         if (previous) {
+          checkApproval(previous);
           if (previous.targetView !== input.reuseViewId) return failure("같은 요청의 탭을 변경할 수 없습니다.");
           return openResult(previous);
         }
@@ -467,12 +504,14 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         }
         if (viewId && alreadyConnected(viewId)) return failure("이 탭은 이미 다른 연결을 갖고 있습니다. 현재 연결을 사용하거나 새 탭을 열어 주세요.");
         state.links = state.links.filter(link => link.connected || link.expiry + viewLife > Date.now());
-        const link: Link = { id: randomUUID(), client, requestId, targetView: viewId, viewId, connected: false, expiry: Date.now() + linkLife, run: runId };
+        const link: Link = { id: randomUUID(), client, requestId, targetView: viewId, viewId,
+          connected: false, expiry: Date.now() + linkLife, run: runId, approvalMode };
         state.links.push(link);
         await save();
         return openResult(link);
       }
       const { link, view, viewId } = connection(input);
+      checkApproval(link);
       if (name === "get_operation_status") {
         const operation = state.operations.find(op => op.operationId === input.operationId && op.connectionId === link.id);
         if (!operation) throw new RequestError(404, "이 연결에서 실행한 World Map 요청을 찾을 수 없습니다.");

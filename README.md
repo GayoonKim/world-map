@@ -33,13 +33,21 @@ npm이 설치 여부를 물으면 `y`를 입력하세요. 처음 실행하면 Wo
 world-map mcp
 ```
 
-Codex 사용자 설정의 `config.toml`에 다음을 추가하거나 데스크톱 MCP 설정에 같은 명령과 인수를 등록합니다.
+Codex 사용자 설정의 `config.toml`에 실행 명령과 두 도구의 승인 설정을 함께 등록합니다.
 
 ```toml
 [mcp_servers.world-map]
 command = "world-map"
-args = ["mcp"]
+args = ["mcp", "--approval", "codex"]
+
+[mcp_servers.world-map.tools.prepare_task]
+approval_mode = "prompt"
+
+[mcp_servers.world-map.tools.finish_pr]
+approval_mode = "prompt"
 ```
+
+Codex 대화의 권한에서 기본 승인이나 **나 대신 승인**을 선택하세요. 기존 등록의 승인 방식을 전환한 뒤에는 Codex 대화에서 World Map을 새 탭으로 연결하세요.
 
 Cursor는 사용자 설정의 `~/.cursor/mcp.json`에 다음을 추가하고 MCP 설정에서 해당 서버를 켭니다.
 
@@ -64,7 +72,7 @@ claude mcp add --transport stdio --scope user world-map -- world-map mcp
 
 **이 Git 저장소도 지도에 추가해줘**라고 말하면서 HTTPS 또는 SSH 저장소 주소를 전달할 수 있습니다. World Map이 `.worldmap/repositories`에 복제하고 같은 지도에 추가합니다. 비공개 저장소에 접근하려면 해당 저장소를 읽을 수 있는 로컬 Git 인증을 사용하세요.
 
-특정 폴더를 고정하려면 프로젝트 설정에 `world-map mcp --project /path/to/project`를 등록합니다. 전역과 프로젝트 설정에서 같은 서버를 등록할 경우 해당 앱의 설정 우선순위가 적용됩니다. 작업 준비와 병합은 연결한 World Map 탭에서 실행 대상을 확인합니다. [도구와 실행 흐름](docs/architecture.md#공통-mcp와-웹-탭)
+특정 폴더를 고정하려면 앱의 기존 인수 목록에 `--project`와 폴더의 절대 경로를 추가하세요. Codex에서는 위 승인 옵션과 두 도구의 설정도 함께 유지하세요. 전역과 프로젝트 설정에서 같은 서버를 등록할 경우 해당 앱의 설정 우선순위가 적용됩니다. Cursor와 Claude Code는 연결한 World Map 탭에서 작업 준비와 병합을 확인합니다. [도구와 실행 흐름](docs/architecture.md#공통-mcp와-웹-탭)
 
 ## Codex 연결
 

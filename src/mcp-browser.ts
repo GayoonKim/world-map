@@ -15,6 +15,7 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
   let pending = Promise.resolve();
   let selectionSnapshot = "";
   let installed = "";
+  let taskProgress = "";
   const dismissed = new Map<string, MapOperation["status"]>();
   let renderedFlow = "";
   let visibleFlow: { operationId?: string } | undefined;
@@ -90,11 +91,17 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
         }
       } catch { restoringFlow = false; }
     }
+    const progress = snapshot.taskProgress ?? [];
+    const serialized = JSON.stringify(progress);
+    if (serialized !== taskProgress) {
+      taskProgress = serialized;
+      events.dispatchEvent(new CustomEvent("mcp-task-progress", { detail: progress }));
+    }
     render(snapshot);
   }
 
   function render(view: MapViewSnapshot) {
-    const candidates = view.operations.filter(op => dismissed.get(op.operationId) !== op.status &&
+    const candidates = view.operations.filter(op => op.approvalMode !== "codex" && dismissed.get(op.operationId) !== op.status &&
       (op.kind !== "show_code_flow" || op.status === "failed" || op.status === "expired"));
     const operation = candidates.find(op => op.status === "awaiting_approval") ?? candidates.at(-1);
     const fingerprint = JSON.stringify([view.connected, operation]);
