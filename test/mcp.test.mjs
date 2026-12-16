@@ -469,6 +469,14 @@ test("Codex 승인으로 실행하고 승인 카드 없이 연결 탭의 단계�
   await a.locator("#show-base-map").click();
   await a.locator("#world-map").getByText("codex-result.ts", { exact: true }).waitFor();
   assert.equal(await card(a).isVisible(), false);
+
+  const phasePath = created.phaseFiles.find(phase => phase.phaseId === "phase-2").path;
+  const phasePlan = JSON.parse(await readFile(phasePath, "utf8"));
+  for (const change of phasePlan.changes) change.pullRequests = [{ ...pr, number: 44 }];
+  await json(phasePath, phasePlan);
+  await a.getByRole("tab", { name: "진행 중 작업" }).click();
+  await phaseRow(a).getByText("완료", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await phaseRow(a).getByText("작업 공간 준비됨", { exact: true }).count(), 0);
 });
 
 test("앱 공통 MCP가 꺼진 프로젝트를 열고 URL 저장소를 같은 지도에 한 번만 추가한다",

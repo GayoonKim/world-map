@@ -71,6 +71,7 @@ export interface TaskCatalog {
   list(): TaskList;
   preview(task: string, listRevision: number): TaskPreview;
   linkedPulls(key: string, id: string, phaseId?: string): PullRequestReference[];
+  phaseApprovalVersion(key: string, id: string, phaseId: string): string | undefined;
   preparation(key: string, id: string, phaseId?: string): Promise<PreparationPlan>;
   refreshPullReviews(): Promise<void>;
   review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; prepared: PreparationPlan; planVersion: string } | undefined>;
@@ -138,6 +139,24 @@ function phaseSequence(plan: TaskPlan, phases: TaskEntry["phases"], chosen: stri
     if (!phase) throw new Error(`${file}을 확인할 수 없습니다.`);
     return phase;
   });
+}
+
+function changePullSlots(changes: PhasePlan["changes"]) {
+  const pullSlots = new Map<string, [string, number[]]>();
+  for (const [index, change] of changes.entries()) {
+    for (const ref of change.pullRequests ?? []) {
+      const key = pullKey(ref);
+      const slot: [string, number[]] = pullSlots.get(key) ?? [ref.repository.toLowerCase(), []];
+      if (slot[1].at(-1) !== index) slot[1].push(index);
+      pullSlots.set(key, slot);
+    }
+  }
+  return pullSlots;
+}
+
+function phaseApprovalDigest(planVersion: string, pullSlots: ReturnType<typeof changePullSlots>) {
+  const assignments = [...pullSlots].map(([key, [, indexes]]) => planSource([key, indexes])).sort();
+  return createHash("sha256").update(planSource([planVersion, assignments])).digest("hex");
 }
 
 function references(entry: TaskEntry, phaseId?: string): PullRequestReference[] {
@@ -654,6 +673,14 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const entry = entries.get(key);
       return entry?.plan?.id === id ? references(entry, phaseId) : [];
     },
+    phaseApprovalVersion(key, id, phaseId) {
+      const entry = entries.get(key);
+      if (error || entry?.plan?.id !== id || entry.item.error || entry.plan.delivery !== "separate") return;
+      const version = entry.phaseVersions?.get(phaseId);
+      const phase = entry.phases.get(phaseId);
+      if (!version || !phase || typeof phase === "string") return;
+      return phaseApprovalDigest(version, changePullSlots(phase.changes));
+    },
     preview(key, listRevision) {
       if (listRevision !== publishedRevision) return { stale: true };
       const entry = entries.get(key);
@@ -769,23 +796,13 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const linked = references(entry, phaseId).map(({ repository, number }) => ({ repository: repository.toLowerCase(), number }));
       if (split) for (const ref of linked) reviewPhase(entry, ref);
       // PR 번호를 제외하고 어떤 변경들이 같은 저장소의 하나의 PR을 기다리는지 보존한다.
-      const pullSlots = new Map<string, [string, number[]]>();
-      for (const [index, change] of changes.entries()) {
-        for (const ref of change.pullRequests ?? []) {
-          const key = pullKey(ref);
-          const slot: [string, number[]] = pullSlots.get(key) ?? [ref.repository.toLowerCase(), []];
-          if (slot[1].at(-1) !== index) slot[1].push(index);
-          pullSlots.set(key, slot);
-        }
-      }
+      const pullSlots = changePullSlots(changes);
       const requiredPulls = [...pullSlots.values()].map(planSource).sort();
       const relinkVersion = createHash("sha256").update(planSource([prepared.planVersion, requiredPulls])).digest("hex");
       const planPhases = entry.plan!.phases.filter(phase => phaseId === undefined || phase.id === phaseId);
       const completionVersion = scoped ? createHash("sha256").update(planSource([prepared.planVersion, linked])).digest("hex")
         : entry.completionVersion!;
-      const assignments = [...pullSlots].map(([key, [, indexes]]) => planSource([key, indexes])).sort();
-      const approvalVersion = scoped ? createHash("sha256").update(planSource([prepared.planVersion, assignments])).digest("hex")
-        : completionVersion;
+      const approvalVersion = scoped ? phaseApprovalDigest(prepared.planVersion, pullSlots) : completionVersion;
       return { ...prepared, phaseId, relinkVersion, reviewState: entry.reviewState, completionVersion, approvalVersion,
         references: linked, summary: scoped ? { changes: [planPhases[0].title], locations: [] } : entry.item.summary,
         phases: planPhases.map(({ id, file }) => ({ id, file })) };

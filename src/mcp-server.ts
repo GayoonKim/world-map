@@ -438,7 +438,10 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       const key = JSON.stringify([taskKey, phaseId]);
       const completion = completions.get(JSON.stringify([taskKey, phaseId, planVersion]));
       if (completion && completion.touched >= operation.touched) {
-        if (completion.viewId === viewId) taskProgress.set(key, { taskKey, phaseId, status: "completed" });
+        if (completion.viewId === viewId && typeof completion.input.completionVersion === "string" &&
+            completion.input.completionVersion === current?.phaseApprovalVersion(taskKey, taskId, phaseId)) {
+          taskProgress.set(key, { taskKey, phaseId, status: "completed" });
+        }
       } else if (operation.kind === "prepare_task") {
         taskProgress.set(key, { taskKey, phaseId, status: "ready" });
       }
