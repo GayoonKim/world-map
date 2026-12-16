@@ -27,42 +27,44 @@ npm이 설치 여부를 물으면 `y`를 입력하세요. 처음 실행하면 Wo
 
 ## 에이전트 앱에서 World Map 사용하기
 
-World Map을 실행한 프로젝트에 아래 STDIO 명령을 등록합니다. 데스크톱 앱에서 명령을 찾지 못하면 설치한 실행 파일의 절대 경로를 지정하세요.
+앱마다 아래 명령을 한 번 등록합니다. 데스크톱 앱에서 명령을 찾지 못하면 설치한 실행 파일의 절대 경로를 지정하세요.
 
 ```sh
-world-map mcp --project /path/to/project
+world-map mcp
 ```
 
-Codex는 신뢰한 프로젝트의 `.codex/config.toml`에 다음 설정을 추가하거나 데스크톱 MCP 설정에 같은 명령과 인수를 등록합니다.
+Codex 사용자 설정의 `config.toml`에 다음을 추가하거나 데스크톱 MCP 설정에 같은 명령과 인수를 등록합니다.
 
 ```toml
 [mcp_servers.world-map]
 command = "world-map"
-args = ["mcp", "--project", "/path/to/project"]
+args = ["mcp"]
 ```
 
-Cursor는 프로젝트의 `.cursor/mcp.json`에 다음 설정을 추가하고 MCP 설정에서 해당 서버를 켭니다.
+Cursor는 사용자 설정의 `~/.cursor/mcp.json`에 다음을 추가하고 MCP 설정에서 해당 서버를 켭니다.
 
 ```json
 {
   "mcpServers": {
     "world-map": {
       "command": "world-map",
-      "args": ["mcp", "--project", "/path/to/project"]
+      "args": ["mcp"]
     }
   }
 }
 ```
 
-Claude Code는 분석할 프로젝트에서 아래 명령을 실행합니다.
+Claude Code는 사용자 범위에 등록합니다.
 
 ```sh
-claude mcp add --transport stdio --scope local world-map -- world-map mcp --project /path/to/project
+claude mcp add --transport stdio --scope user world-map -- world-map mcp
 ```
 
-`--project`에는 웹 서버를 실행한 World Map 프로젝트 폴더의 절대 경로를 지정합니다. 앱에서 MCP 도구 호출 확인이 나타나면 먼저 해당 호출을 허용하세요. 작업 준비와 병합은 이어서 World Map 탭에서 실행 대상을 승인합니다.
+앱에서 프로젝트를 연 뒤 대화에 **World Map 열어줘**라고 하세요. 에이전트가 도구에 현재 프로젝트의 실제 폴더 경로를 `projectPath`로 전달합니다. World Map은 필요하면 서버를 시작하고, 등록된 저장소 또는 현재 Git 저장소의 지도를 만듭니다. 연결 주소는 앱의 내장 브라우저에서 열고 이미 연결한 탭은 다시 사용할 수 있습니다.
 
-대화에서 World Map을 열어 달라고 요청하면 `open_world_map`이 반환한 주소를 앱의 내장 브라우저에서 엽니다. 이미 연결한 탭을 다시 사용하거나, 브라우저에서 지정한 기존 World Map 탭을 연결할 수 있습니다. 2단계처럼 단계별 전용 작업 공간의 구현을 준비하거나 PR을 마무리할 때는 연결한 World Map 탭에서 실행 대상을 확인하세요. [도구와 실행 흐름](docs/architecture.md#공통-mcp와-웹-탭)
+**이 Git 저장소도 지도에 추가해줘**라고 말하면서 HTTPS 또는 SSH 저장소 주소를 전달할 수 있습니다. World Map이 `.worldmap/repositories`에 복제하고 같은 지도에 추가합니다. 비공개 저장소에 접근하려면 해당 저장소를 읽을 수 있는 로컬 Git 인증을 사용하세요.
+
+특정 폴더를 고정하려면 프로젝트 설정에 `world-map mcp --project /path/to/project`를 등록합니다. 전역과 프로젝트 설정에서 같은 서버를 등록할 경우 해당 앱의 설정 우선순위가 적용됩니다. 작업 준비와 병합은 연결한 World Map 탭에서 실행 대상을 확인합니다. [도구와 실행 흐름](docs/architecture.md#공통-mcp와-웹-탭)
 
 ## Codex 연결
 

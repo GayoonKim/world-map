@@ -6,15 +6,15 @@ import { basename, join } from "node:path";
 import { readFinishFile, writeFinishFile, finishKey, withFinishLock, type FinishRecord } from "./finish-record.js";
 import { executeFinishPr } from "./finish-pr.js";
 import { RequestError } from "./local-http.js";
-import { worldMapTools, type MapOperation, type MapSelection, type MapViewSnapshot } from "./mcp-contract.js";
+import { mapViewLeaseMilliseconds, worldMapTools, type MapOperation, type MapSelection, type MapViewSnapshot } from "./mcp-contract.js";
 import { createTaskPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
 import type { WorkspacePreparationView } from "./plan.js";
 import { currentPull, matchesPull, type ReviewBasis } from "./pr-review.js";
 import { git } from "./remote-sync.js";
+import { remoteRepositoryUrl } from "./mcp-repository.js";
 
 const linkLife = 5 * 60_000;
 const approvalLife = 10 * 60_000;
-const leaseLife = 12_000;
 const viewLife = 30 * 24 * 60 * 60_000;
 const idPattern = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
 const tokenPattern = /^[a-f0-9]{64}$/;
@@ -30,6 +30,7 @@ type RunPreparation = (plan: PreparationPlan, latest: () => Promise<PreparationP
 type Dependencies = {
   catalog(): TaskCatalog | undefined;
   repositories(): Repository[];
+  addRepository(url: string): Promise<Record<string, unknown>>;
   prepare: RunPreparation;
   prepared(plan: PreparationPlan): Promise<WorkspacePreparationView>;
   busy(plan: PreparationPlan): Promise<boolean>;
@@ -228,10 +229,14 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       if (prior.fingerprint !== fingerprint) return failure("같은 요청 ID에는 같은 실행 대상을 사용해 주세요.");
       return viewOf(prior);
     }
-    selectionVersion(view, input.selectionRevision);
+    if (kind !== "add_repository") selectionVersion(view, input.selectionRevision);
     let title: string;
     let details: string[];
-    if (kind === "show_code_flow") {
+    if (kind === "add_repository") {
+      const remote = remoteRepositoryUrl(String(input.url));
+      title = remote.name;
+      details = [remote.url];
+    } else if (kind === "show_code_flow") {
       const flow = record(input.flow);
       const publications = record(input.publications);
       const repositories = new Set<string>();
@@ -270,19 +275,20 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       }
       input = { ...input, taskKey: item.key, taskTitle: item.title };
     }
-    selectionVersion(view, input.selectionRevision);
+    if (kind !== "add_repository") selectionVersion(view, input.selectionRevision);
     const duplicate = state.operations.find(op => op.connectionId === link.id && op.requestId === requestId);
     if (duplicate) {
       if (duplicate.fingerprint !== fingerprint) return failure("같은 요청 ID에는 같은 실행 대상을 사용해 주세요.");
       return viewOf(duplicate);
     }
     const operation: Operation = {
-      operationId: randomUUID(), kind, status: kind === "show_code_flow" ? "running" : "awaiting_approval",
+      operationId: randomUUID(), kind, status: kind === "show_code_flow" || kind === "add_repository" ? "running" : "awaiting_approval",
       title, details, expiresAt: Date.now() + approvalLife, viewId, connectionId: link.id,
       selectionRevision: view.selectionRevision, requestId, input, fingerprint, touched: Date.now(),
     };
     state.operations.push(operation);
     await notify(operation);
+    if (kind === "add_repository") run(operation);
     return viewOf(operation);
   }
 
@@ -321,6 +327,9 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
 
   async function execute(operation: Operation, recovering = false) {
     const { input } = operation;
+    if (operation.kind === "add_repository") {
+      return complete(operation, await dependencies.addRepository(String(input.url)));
+    }
     const key = String(input.taskKey);
     const taskId = String(input.taskId);
     const phaseId = typeof input.phaseId === "string" ? input.phaseId : undefined;
@@ -417,7 +426,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     },
     async publish(address: string) {
       origin = address;
-      await writeFinishFile(join(directory, "server.json"), { port: Number(new URL(origin).port), secret });
+      await writeFinishFile(join(directory, "server.json"), { port: Number(new URL(origin).port), secret, pid: process.pid });
       for (const operation of state.operations) {
         if (operation.status === "running" && operation.kind !== "show_code_flow") run(operation, true);
       }
@@ -481,7 +490,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         return { ...result, taskId: result.id, taskFolder,
           phaseFiles: (record(input.task).phases as { id: string; file: string }[]).map(phase => ({ phaseId: phase.id, path: join(taskFolder, phase.file) })) };
       }
-      if (name === "prepare_task" || name === "finish_pr" || name === "show_code_flow") {
+      if (name === "prepare_task" || name === "finish_pr" || name === "show_code_flow" || name === "add_repository") {
         return makeOperation(input, name, link, view, viewId);
       }
       throw new RequestError(404, "World Map 도구를 찾을 수 없습니다.");
@@ -493,7 +502,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         const id = randomUUID();
         const token = randomBytes(32).toString("hex");
         state.views[id] = { credential: digest(token), selection: null, selectionRevision: 0, touched: Date.now() };
-        leases.set(id, { documentId, expiresAt: Date.now() + leaseLife });
+        leases.set(id, { documentId, expiresAt: Date.now() + mapViewLeaseMilliseconds });
         await save();
         return { token, ...snapshot(id) };
       }
@@ -509,7 +518,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         if (lease?.documentId === documentId) leases.delete(viewId);
         return {};
       }
-      leases.set(viewId, { documentId, expiresAt: Date.now() + leaseLife });
+      leases.set(viewId, { documentId, expiresAt: Date.now() + mapViewLeaseMilliseconds });
       view.touched = Date.now();
       if (action === "claim") {
         const pairing = required(input.pairing, tokenPattern);

@@ -9,7 +9,7 @@ if (error !== undefined) {
   const module = `export default { load: () => ({ func: () => () => -1, unload() {} }), errno: () => ${error} };`;
   registerHooks({
     resolve(specifier, context, nextResolve) {
-      if (specifier !== "koffi") return nextResolve(specifier, context);
+      if (specifier !== "koffi" || !context.parentURL?.endsWith("/replica.js")) return nextResolve(specifier, context);
       return { url: "data:text/javascript," + encodeURIComponent(module), shortCircuit: true };
     },
   });

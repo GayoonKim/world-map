@@ -26,10 +26,12 @@ import { registeredRepositories, verifyWorktree } from "./registered-repositorie
 import { FinishBusy, finishKey, readFinish, withFinishLock } from "./finish-record.js";
 import { observeFinishPr } from "./finish-pr-observer.js";
 import { createMcp } from "./mcp-server.js";
+import { prepareMcpRepository, remoteRepositoryUrl } from "./mcp-repository.js";
 import { cleanBranch, git, githubRepository, includesCommit, syncRemote, validBranch, validRepository, type RemoteBranch } from "./remote-sync.js";
 
 const project = await realpath(process.cwd());
 const registerCurrentRepository = process.argv.slice(2).includes("--register-current-repository");
+const startedByMcp = process.argv.slice(2).includes("--mcp-start");
 const projectId = createHash("sha256").update(project).digest("hex");
 const runId = randomUUID();
 const config = join(project, ".worldmap");
@@ -135,12 +137,13 @@ async function repositoryRoot(input: string): Promise<string> {
   return candidate;
 }
 
-async function persist(repository: Entry): Promise<void> {
+type Registration = Awaited<ReturnType<typeof registeredRepositories>>;
+
+async function persist(repository: Entry, latest: Registration): Promise<void> {
   const temporary = join(config, `repository-${randomUUID()}.tmp`);
   try {
-    const entries = [...repositories.values()].filter(item => item.state.id !== repository.state.id);
-    entries.push(repository);
-    const records = entries.map(({ state: { id, path }, remote }) => ({ id, path, remote }));
+    latest.set(repository.state.id, { path: repository.state.path, remote: repository.remote });
+    const records = Array.from(latest, ([id, record]) => ({ id, ...record }));
     const registration = records.length === 1 ? records[0] : { repositories: records };
     await writeFile(temporary, JSON.stringify(registration) + "\n", { flag: "wx", mode: 0o600 });
     await rename(temporary, registrationPath);
@@ -149,28 +152,41 @@ async function persist(repository: Entry): Promise<void> {
   }
 }
 
-async function registerRepository(input: string, branch?: string): Promise<{ repository: Entry; existing: boolean }> {
+let registration = Promise.resolve();
+
+function registerRepository(input: string, branch?: string) {
+  const result = registration.then(() => saveRegistration(input, branch));
+  registration = result.then(() => {}, () => {});
+  return result;
+}
+
+async function saveRegistration(input: string, branch?: string): Promise<{ repository: Entry; existing: boolean }> {
   const path = await repositoryRoot(input);
-  const registered = Array.from(repositories.values()).find(item => item.state.path === path);
-  if (registered && !branch) return { repository: registered, existing: true };
-
-  const repository = registered ?? repositoryEntry({ id: randomUUID(), path, status: "pending" });
-  if (branch) {
-    if (repository.syncing) throw new RequestError(409, "현재 저장소의 갱신이 끝난 뒤 기준 브랜치를 지정해 주세요.");
-    const url = await git(path, "config", "--get", "remote.origin.url").catch(() => "");
-    const name = githubRepository(url);
-    if (!name) throw new RequestError(400, "지도용 폴더의 origin에 GitHub 저장소를 지정해 주세요.");
-    const updated = { ...repository, remote: { repository: name, branch } };
-    await persist(updated);
-    repository.remote = updated.remote;
-    if (registered) {
-      void refreshRemote(repository).catch(error => setRemoteError(repository, error));
-      return { repository, existing: true };
+  const key = finishKey("world-map:repository-registration");
+  return withFinishLock(config, key, async () => {
+    const latest = await registeredRepositories(registrationPath);
+    const saved = Array.from(latest).find(([, entry]) => entry.path === path);
+    const id = saved?.[0] ?? randomUUID();
+    const live = repositories.get(id);
+    const repository = live ?? repositoryEntry({ id, path, status: "pending" });
+    let remote = saved?.[1].remote;
+    if (branch) {
+      if (repository.syncing) throw new RequestError(409, "현재 저장소의 갱신이 끝난 뒤 기준 브랜치를 지정해 주세요.");
+      const url = await git(path, "config", "--get", "remote.origin.url").catch(() => "");
+      const name = githubRepository(url);
+      if (!name) throw new RequestError(400, "지도용 폴더의 origin에 GitHub 저장소를 지정해 주세요.");
+      remote = { repository: name, branch };
     }
-  } else await persist(repository);
-  repositories.set(repository.state.id, repository);
-
-  return { repository, existing: false };
+    if (branch || !saved) await persist({ ...repository, remote }, latest);
+    repository.remote = remote;
+    repositories.set(id, repository);
+    if (saved && !live) begin(repository);
+    if (remote && saved && (branch || !live)) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
+    return { repository, existing: Boolean(saved) };
+  }).catch(error => {
+    if (error instanceof FinishBusy) throw new RequestError(409, "같은 World Map 프로젝트에서 저장소를 등록하고 있습니다. 잠시 뒤 다시 시도해 주세요.");
+    throw error;
+  });
 }
 
 const listeners = new Set<ServerResponse>();
@@ -530,6 +546,28 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
   });
 }
 
+const repositoryImports = new Map<string, Promise<Record<string, unknown>>>();
+
+function addMcpRepository(url: string) {
+  const remote = remoteRepositoryUrl(url);
+  const prior = repositoryImports.get(remote.identity);
+  if (prior) return prior;
+  const task = (async () => {
+    const clone = await prepareMcpRepository(config, url, shutdown.signal);
+    shutdown.signal.throwIfAborted();
+    const { repository, existing } = await registerRepository(clone.path);
+    if (!repository.database) {
+      begin(repository);
+      await repository.active;
+    }
+    if (!repository.database) throw new Error(repository.state.error ?? "저장소의 코드 지도 생성을 확인할 수 없습니다.");
+    return { repositoryId: repository.state.id, name: basename(repository.state.path), path: repository.state.path,
+      publication: repository.database.publication, reused: clone.reused, existing };
+  })().finally(() => repositoryImports.delete(remote.identity));
+  repositoryImports.set(remote.identity, task);
+  return task;
+}
+
 const remoteInterval = setInterval(() => {
   for (const repository of repositories.values()) {
     if (repository.remote) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
@@ -647,6 +685,10 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   const expectedProject = request.headers["x-world-map-project"];
   if (expectedProject !== undefined && expectedProject !== projectId) {
     throw new RequestError(409, "기존 탭과 같은 프로젝트에서 World Map을 실행해 주세요.");
+  }
+  if (request.method === "HEAD" && request.url === "/api/mcp/health" && mcp && expectedProject === projectId) {
+    response.writeHead(204).end();
+    return;
   }
   if (request.method === "POST" && request.url === "/api/mcp/tools" && mcp) {
     if (request.headers.origin !== undefined || expectedProject !== projectId) {
@@ -1055,12 +1097,18 @@ async function stop(): Promise<void> {
   }
 }
 async function start(): Promise<void> {
-  if (registerCurrentRepository && repositories.size === 0) await registerRepository(".");
+  if (repositories.size === 0 && (registerCurrentRepository || startedByMcp)) {
+    try { await registerRepository("."); }
+    catch (error) {
+      if (!startedByMcp || !(error instanceof RequestError) || error.status !== 400) throw error;
+    }
+  }
   mcp = await createMcp(project, config, runId, {
     catalog: () => tasks,
     repositories: () => Array.from(repositories.values(), ({ state, database, remote }) => ({
       id: state.id, name: basename(state.path), publication: database?.publication, remote,
     })),
+    addRepository: addMcpRepository,
     prepared: preparation.view,
     busy: async plan => await implementationActivity(plan) === "busy",
     async prepare(plan, latest) {
@@ -1075,7 +1123,7 @@ async function start(): Promise<void> {
     },
     changed: viewId => emitEvent("mcp-view", { viewId }),
   }).catch(error => {
-    if (!(error instanceof FinishBusy)) throw error;
+    if (!(error instanceof FinishBusy) || startedByMcp) throw error;
     console.error("같은 프로젝트에서 MCP를 제공 중입니다. MCP 연결은 먼저 실행한 World Map을 사용해 주세요.");
     return undefined;
   });
@@ -1087,7 +1135,7 @@ async function start(): Promise<void> {
     return listen(0);
   });
   origin = `http://127.0.0.1:${port}`;
-  if (port !== preferred) {
+  if (mcp && port !== preferred) {
     try {
       const temporary = join(work, "browser-port");
       await writeFile(temporary, `${port}\n`, { flag: "wx", mode: 0o600 });

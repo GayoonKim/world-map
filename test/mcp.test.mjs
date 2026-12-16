@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
+import { createServer } from "node:http";
 import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
@@ -12,6 +13,7 @@ import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { chromium } from "playwright-core";
+import { remoteRepositoryUrl } from "../dist/mcp-repository.js";
 
 const command = fileURLToPath(new URL("../scripts/world-map.mjs", import.meta.url));
 const serverEntry = fileURLToPath(new URL("../dist/server.js", import.meta.url));
@@ -109,7 +111,7 @@ test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 
     await client.connect(transport);
     t.after(() => client.close());
     const actual = (await client.listTools()).tools.map(tool => tool.name);
-    assert.deepEqual(actual, ["open_world_map", "read_selected_task", "read_selected_pr", "create_task_plan",
+    assert.deepEqual(actual, ["open_world_map", "add_repository", "read_selected_task", "read_selected_pr", "create_task_plan",
       "show_code_flow", "prepare_task", "finish_pr", "get_operation_status"]);
     const call = (name, args) => client.callTool({ name, arguments: args });
     const ok = async (name, args) => {
@@ -166,8 +168,11 @@ test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 
     if (!await phaseRow.isVisible()) await taskFolder.locator(":scope > summary").click();
     await phaseRow.click();
     let selected = await until(() => ok("read_selected_task", baseCall), value => value.selected?.phaseId === "phase-2", "2단계 선택");
+    await a.route("**/api/mcp/view", route => route.request().postDataJSON()?.action === "release" ? route.abort() : route.continue());
     await a.reload();
     await a.getByRole("heading", { name: "2단계 사진 응답", exact: true }).waitFor();
+    await a.unroute("**/api/mcp/view");
+    assert.equal(new URL(a.url()).hash, "#wmView=" + bound.viewId);
     const reachable = await ok("read_selected_task", baseCall);
     assert.equal(reachable.selectionRevision, selected.selectionRevision);
     assert.deepEqual(reachable.selected.linkedPulls, [{ repository: repositoryName, number: 43 }]);
@@ -283,4 +288,196 @@ test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 
     assert.equal(await b.getByText("지도에 반영하고 이 단계의 작업 공간을 정리했습니다.", { exact: true }).count(), 0);
     const merged = (await readFile(f.calls, "utf8")).split("\n").filter(line => line.includes('"merge"'));
     assert.equal(merged.length, 1);
+  });
+
+test("앱 공통 MCP가 꺼진 프로젝트를 열고 URL 저장소를 같은 지도에 한 번만 추가한다",
+  { timeout: 60_000 }, async t => {
+    const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-mcp-start-")));
+    const temp = join(root, "temp");
+    const empty = join(root, "empty");
+    const source = join(root, "remote");
+    const untouched = join(root, "untouched");
+    const manualSource = join(root, "manual-source");
+    const stale = join(root, "stale");
+    let secondary;
+    let secondaryExit;
+    let unrelated;
+    const bin = join(root, "bin");
+    const uses = join(root, "clone-requests");
+    const remote = "https://github.com/worldmap-fixture/extra.git";
+    const gitBinary = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    await Promise.all([mkdir(temp), mkdir(empty), mkdir(source), mkdir(bin), mkdir(untouched), mkdir(stale),
+      mkdir(manualSource), writeFile(uses, "")]);
+    t.after(async () => {
+      if (secondary?.exitCode === null && secondary.signalCode === null) {
+        secondary.kill("SIGTERM");
+        await secondaryExit;
+      }
+      if (unrelated?.listening) {
+        const close = once(unrelated, "close");
+        unrelated.close();
+        await close;
+      }
+      for (const project of [temp, empty]) {
+        const descriptor = await readFile(join(project, ".worldmap", "mcp", "server.json"), "utf8")
+          .then(JSON.parse, () => undefined);
+        if (!descriptor?.pid) continue;
+        const address = `http://127.0.0.1:${descriptor.port}/`;
+        if (await fetch(address, { method: "HEAD" }).then(r => r.headers.has("X-World-Map-Project"), () => false)) {
+          process.kill(descriptor.pid, "SIGTERM");
+          await until(() => fetch(address, { method: "HEAD" }).then(() => true, () => false), alive => !alive, "검증 서버 종료");
+        }
+      }
+      await rm(root, { recursive: true, force: true });
+    });
+    for (const [folder, name] of [[temp, "local-first.ts"], [source, "remote-added.ts"], [manualSource, "manual.ts"]]) {
+      git(folder, "init", "-qb", "main");
+      await writeFile(join(folder, name), "export function worldMapFixture() { return 1; }\n");
+      git(folder, "add", ".");
+      git(folder, "-c", "user.name=World Map Test", "-c", "user.email=fixture@example.invalid",
+        "-c", "commit.gpgsign=false", "commit", "-qm", "Initial");
+    }
+    await json(join(bin, "fixture.json"), { gitBinary, source, remote, uses });
+    await writeFile(join(bin, "git"), `#!/usr/bin/env node
+const fs = require('node:fs');
+const child = require('node:child_process');
+const config = require('./fixture.json');
+const args = process.argv.slice(2);
+if (args.includes('clone') && args.at(-2) === config.remote) {
+  const destination = args.at(-1);
+  fs.appendFileSync(config.uses, config.remote + '\\n');
+  child.execFileSync(config.gitBinary, ['clone', '--quiet', '--no-local', '--no-checkout', '--', config.source, destination], {
+    env: { ...process.env, GIT_ALLOW_PROTOCOL: 'file' },
+  });
+  child.execFileSync(config.gitBinary, ['-C', destination, 'remote', 'set-url', 'origin', config.remote]);
+} else {
+  const result = child.spawnSync(config.gitBinary, args, { stdio: 'inherit' });
+  process.exitCode = result.status ?? 1;
+}
+`, { mode: 0o700 });
+    const env = { ...process.env, PATH: bin + delimiter + process.env.PATH };
+    async function mcp(args) {
+      const client = new Client({ name: "world-map-project-start", version: "1" });
+      await client.connect(new StdioClientTransport({ command: process.execPath, args: [command, "mcp", ...args], env, stderr: "pipe" }));
+      t.after(() => client.close());
+      return client;
+    }
+    const [shared, fixed] = await Promise.all([mcp([]), mcp(["--project", temp])]);
+    assert.ok((await shared.listTools()).tools.every(tool => tool.inputSchema.required.includes("projectPath")));
+    assert.ok((await fixed.listTools()).tools.every(tool => !tool.inputSchema.required.includes("projectPath")));
+    const call = (client, name, args) => client.callTool({ name, arguments: args });
+    async function ok(client, name, args) {
+      const reply = await call(client, name, args);
+      assert.notEqual(reply.isError, true, JSON.stringify(reply));
+      return reply.structuredContent;
+    }
+    assert.equal((await call(shared, "open_world_map", { requestId: uuid() })).isError, true);
+    assert.equal((await call(fixed, "open_world_map", { requestId: uuid(), projectPath: empty })).isError, true);
+    const open = { projectPath: temp, requestId: uuid() };
+    const [launch, parallel] = await Promise.all([
+      ok(shared, "open_world_map", open),
+      ok(fixed, "open_world_map", { requestId: uuid() }),
+    ]);
+    assert.equal(new URL(launch.url).origin, new URL(parallel.url).origin);
+    assert.equal((await readFile(join(temp, ".worldmap", "repository.json"), "utf8").then(JSON.parse)).path, temp);
+
+    const browser = await chromium.launch({ channel: "chrome" });
+    t.after(() => browser.close());
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    await page.goto(launch.url);
+    const connected = await until(() => ok(shared, "open_world_map", open), result => result.status === "connected", "서버 자동 실행과 탭 연결");
+    assert.equal(connected.connectionId, launch.connectionId);
+    await page.waitForURL("**/#wmView=" + connected.viewId);
+    const address = page.url();
+    const codeGraph = page.getByRole("region", { name: "코드 그래프" });
+    await codeGraph.getByRole("button", { name: "local-first.ts", exact: true }).waitFor();
+    const target = { projectPath: temp, connectionId: connected.connectionId };
+    const misbound = await call(shared, "open_world_map", { ...target, projectPath: untouched, requestId: uuid() });
+    assert.equal(misbound.isError, true);
+    assert.equal((await call(shared, "open_world_map", { projectPath: untouched })).isError, true);
+    assert.equal(await exists(join(untouched, ".worldmap")), false);
+
+    const received = [];
+    unrelated = createServer((request, response) => {
+      received.push({ method: request.method, authentication: request.headers.authorization });
+      response.setHeader("X-World-Map-Project", "unrelated-project");
+      response.end();
+    });
+    unrelated.listen(0, "127.0.0.1");
+    await once(unrelated, "listening");
+    const staleConfig = join(stale, ".worldmap", "mcp");
+    await mkdir(staleConfig, { recursive: true });
+    await json(join(staleConfig, "server.json"), { port: unrelated.address().port, secret: "a".repeat(64), pid: process.pid });
+    const badPort = await call(shared, "add_repository", { ...target, projectPath: stale, url: remote, requestId: uuid() });
+    assert.equal(badPort.isError, true);
+    assert.deepEqual(received, [{ method: "HEAD", authentication: undefined }]);
+    assert.equal(remoteRepositoryUrl("ssh://ssh-host/team/repo.git").url, "ssh://ssh-host/team/repo.git");
+
+    secondary = spawn(process.execPath, [serverEntry], { cwd: temp, env, stdio: ["ignore", "pipe", "pipe"] });
+    secondaryExit = once(secondary, "exit");
+    secondary.stderr.resume();
+    const secondaryLines = createInterface({ input: secondary.stdout });
+    const [secondaryLine] = await once(secondaryLines, "line", { signal: AbortSignal.timeout(10_000) });
+    const manualAddress = secondaryLine.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+    assert.ok(manualAddress, secondaryLine);
+    assert.notEqual(manualAddress, new URL(address).origin);
+    const cachedPort = await readFile(join(temp, ".worldmap", "browser-port"), "utf8");
+    assert.equal(cachedPort.trim(), new URL(address).port);
+    const add = { ...target, requestId: uuid(), url: remote };
+    const invalid = await call(shared, "add_repository", { ...add, url: "file:///tmp/another-repository" });
+    assert.equal(invalid.isError, true);
+    const accepted = await ok(shared, "add_repository", add);
+    const again = await ok(shared, "add_repository", add);
+    assert.equal(again.operationId, accepted.operationId);
+    const status = operationId => ok(shared, "get_operation_status", { ...target, operationId });
+    const first = await until(() => status(accepted.operationId), operation => operation.status !== "running", "원격 저장소 첫 지도", 20_000);
+    assert.equal(first.status, "succeeded", JSON.stringify(first));
+    assert.equal(first.result.existing, false);
+    assert.ok(first.result.path.startsWith(join(temp, ".worldmap", "repositories") + "/"));
+    await codeGraph.getByRole("button", { name: "remote-added.ts", exact: true }).waitFor();
+    assert.ok(await codeGraph.getByRole("button", { name: "local-first.ts", exact: true }).isVisible());
+    await page.getByText("저장소를 지도에 추가했습니다.", { exact: true }).waitFor();
+    assert.equal(page.url(), address);
+    assert.equal(context.pages().length, 1);
+
+    const duplicate = await ok(shared, "add_repository", { ...add, requestId: uuid(), url: remote.replace("/extra.git", "/Extra") });
+    const reused = await until(() => status(duplicate.operationId), operation => operation.status !== "running", "같은 URL 재사용");
+    assert.equal(reused.status, "succeeded", JSON.stringify(reused));
+    assert.equal(reused.result.repositoryId, first.result.repositoryId);
+    assert.equal(reused.result.reused, true);
+    assert.equal(await readFile(uses, "utf8"), remote + "\n");
+    assert.equal((await readFile(join(temp, ".worldmap", "repository.json"), "utf8").then(JSON.parse)).repositories.length, 2);
+    const manual = await fetch(manualAddress + "/api/repository", { method: "POST",
+      headers: { Origin: manualAddress, "Content-Type": "application/json" }, body: JSON.stringify({ path: manualSource }) });
+    assert.equal(manual.status, 201);
+    const registration = await readFile(join(temp, ".worldmap", "repository.json"), "utf8").then(JSON.parse);
+    assert.deepEqual(new Set(registration.repositories.map(entry => entry.path)), new Set([temp, first.result.path, manualSource]));
+
+    const emptyOpen = await ok(shared, "open_world_map", { requestId: uuid(), projectPath: empty });
+    assert.notEqual(new URL(emptyOpen.url).origin, new URL(launch.url).origin);
+    const emptyGroup = await fetch(new URL("/api/group", emptyOpen.url)).then(response => response.json());
+    assert.deepEqual(emptyGroup.repositories, []);
+    assert.equal(await exists(join(empty, ".worldmap", "repository.json")), false);
+    const wrongProject = await call(shared, "read_selected_task", { ...target, projectPath: empty });
+    assert.equal(wrongProject.isError, true);
+
+    const descriptorPath = join(temp, ".worldmap", "mcp", "server.json");
+    const initial = await readFile(descriptorPath, "utf8").then(JSON.parse);
+    process.kill(initial.pid, "SIGTERM");
+    await until(() => {
+      try { process.kill(initial.pid, 0); return true; }
+      catch (error) {
+        if (error.code !== "ESRCH") throw error;
+        return false;
+      }
+    }, running => !running, "검증 프로젝트 서버 종료");
+    const badReuse = await call(shared, "open_world_map", {
+      projectPath: temp, requestId: uuid(), reuseViewId: connected.viewId,
+    });
+    assert.equal(badReuse.isError, true);
+    assert.equal((await readFile(descriptorPath, "utf8").then(JSON.parse)).pid, initial.pid);
+    const resumed = await ok(shared, "open_world_map", { ...target, requestId: uuid() });
+    assert.equal(resumed.url, address);
+    assert.notEqual((await readFile(descriptorPath, "utf8").then(JSON.parse)).pid, initial.pid);
   });

@@ -1,4 +1,4 @@
-import type { MapOperation, MapSelection, MapViewSnapshot } from "./mcp-contract.js";
+import { mapViewLeaseMilliseconds, type MapOperation, type MapSelection, type MapViewSnapshot } from "./mcp-contract.js";
 
 type Page = {
   selection(): MapSelection;
@@ -104,7 +104,8 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
     if (panel.hidden || !operation) return;
     const heading = document.createElement("h2");
     heading.textContent = operation.kind === "prepare_task" ? "작업 공간 준비" :
-      operation.kind === "finish_pr" ? "PR 마무리" : "코드 흐름";
+      operation.kind === "finish_pr" ? "PR 마무리" :
+      operation.kind === "add_repository" ? "저장소 추가" : "코드 흐름";
     const body = document.createElement("p");
     body.textContent = operation.title;
     panel.append(heading, body);
@@ -140,10 +141,11 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
     message.setAttribute("role", operation.status === "failed" ? "alert" : "status");
     message.textContent = operation.error ?? (
       operation.status === "running" ? (typeof operation.result?.reason === "string" ? operation.result.reason :
-        "승인한 작업을 실행하고 있습니다.") :
+        operation.kind === "add_repository" ? "저장소를 복제해 지도를 만들고 있습니다." : "승인한 작업을 실행하고 있습니다.") :
       operation.status === "expired" ? "승인 시간이 지났습니다. 대화에서 다시 요청해 주세요." :
       operation.status === "rejected" ? "실행 요청을 거절했습니다." :
       operation.kind === "prepare_task" ? "전용 worktree를 준비했습니다." :
+      operation.kind === "add_repository" ? "저장소를 지도에 추가했습니다." :
       operation.result?.taskCompleted ? "지도 반영과 작업 정리를 마쳤습니다." :
       operation.result?.phaseCompleted ? "지도에 반영하고 이 단계의 작업 공간을 정리했습니다." : "PR을 병합했습니다. 남은 PR을 확인해 주세요.");
     panel.append(message);
@@ -187,10 +189,19 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
       catch (error) {
         if (!(error instanceof BrowserRequestError)) throw error;
         if (error.status === 409 && !initialized && !fragment().has("wmConnect")) {
-          // A restored document may briefly overlap its predecessor's browser lease.
-          await new Promise<void>(resolve => { retry = window.setTimeout(resolve, 750); });
-          try { await update(await call("snapshot"), true); }
-          catch {
+          const navigation = performance.getEntriesByType("navigation")[0] as PerformanceNavigationTiming | undefined;
+          const waitUntil = Date.now() + (navigation?.type === "reload" ? mapViewLeaseMilliseconds + 1000 : 750);
+          let restored = false;
+          do {
+            await new Promise<void>(resolve => { retry = window.setTimeout(resolve, 500); });
+            try {
+              await update(await call("snapshot"), true);
+              restored = true;
+            } catch (retryError) {
+              if (!(retryError instanceof BrowserRequestError) || retryError.status !== 409) throw retryError;
+            }
+          } while (!restored && Date.now() < waitUntil);
+          if (!restored) {
             const created = await call("create");
             if (!created.token) throw error;
             credentials = { viewId: created.viewId, token: created.token };

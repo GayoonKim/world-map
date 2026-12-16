@@ -1,3 +1,5 @@
+export const mapViewLeaseMilliseconds = 12_000;
+
 const identifier = { type: "string", minLength: 1 };
 const strings = { type: "array", items: identifier };
 export const commonPlan = {
@@ -87,8 +89,10 @@ function tool(name: string, description: string, inputSchema: ReturnType<typeof 
 }
 export const worldMapTools = [
   tool("open_world_map",
-    "대화에 연결할 World Map을 엽니다. 새 호출에 UUID requestId를 사용하고, 이미 연결된 탭은 connectionId로 재사용합니다. 이미 열린 미연결 탭을 재사용하려면 브라우저에서 사용자가 가리킨 탭의 URL에서 wmView 값을 읽고 reuseViewId로 지정하세요. awaiting_tab이면 반환한 URL을 앱의 내장 브라우저로 엽니다. 재사용할 때는 기존 탭에서 fragment만 바꿉니다. 같은 requestId로 다시 조회해 connected를 확인하세요. 주소에서 fragment가 지워지는 것은 정상 동작입니다.",
+    "대화에 연결할 World Map을 엽니다. 해당 프로젝트 서버가 꺼져 있으면 시작합니다. 새 호출에 UUID requestId를 사용하고, 이미 연결된 탭은 connectionId로 재사용합니다. 이미 열린 미연결 탭을 재사용하려면 브라우저에서 사용자가 가리킨 탭의 URL에서 wmView 값을 읽고 reuseViewId로 지정하세요. awaiting_tab이면 반환한 URL을 앱의 내장 브라우저로 엽니다. 재사용할 때는 기존 탭에서 fragment만 바꿉니다. 같은 requestId로 다시 조회해 connected를 확인하세요. 주소에서 fragment가 지워지는 것은 정상 동작입니다.",
     object({ ...request, ...connection, reuseViewId: uuid }, ["requestId"])),
+  tool("add_repository", "사용자가 지정한 HTTPS 또는 SSH Git 저장소를 복제해 같은 World Map 프로젝트의 지도에 추가합니다. 결과는 get_operation_status에서 확인합니다.",
+    object({ ...connection, ...request, url: { type: "string", minLength: 1, maxLength: 2048 } })),
   tool("read_selected_task", "연결된 World Map 탭의 선택과 최신 작업 또는 단계 계획을 읽습니다.",
     object(connection), true),
   tool("read_selected_pr", "탭에서 강조한 PR이나 선택한 작업에 이미 연결한 PR의 검토와 승인에 필요한 최신 식별값을 읽습니다.",
@@ -115,7 +119,7 @@ export type MapSelection = {
 
 export type MapOperation = {
   operationId: string;
-  kind: "prepare_task" | "finish_pr" | "show_code_flow";
+  kind: "prepare_task" | "finish_pr" | "show_code_flow" | "add_repository";
   status: "awaiting_approval" | "running" | "rejected" | "expired" | "failed" | "succeeded";
   title: string;
   details: string[];

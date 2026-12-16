@@ -1,40 +1,89 @@
 import { createHash, randomUUID } from "node:crypto";
-import { realpath } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { realpath, stat } from "node:fs/promises";
+import { isAbsolute, join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation/types.js";
 import { StdioServerTransport } from "@modelcontextprotocol/sdk/server/stdio.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import { readFinishFile } from "./finish-record.js";
 import { worldMapTools } from "./mcp-contract.js";
+import { readyServer, startMapServer } from "./mcp-launcher.js";
+import { readFinishFile } from "./finish-record.js";
+
+const openTool = worldMapTools.find(tool => tool.name === "open_world_map")!;
+const validateOpen = new AjvJsonSchemaValidator().getValidator<{ connectionId?: string; reuseViewId?: string }>(openTool.inputSchema as JsonSchemaType);
+
+async function checkRequestedTab(project: string, input: { connectionId?: string; reuseViewId?: string }) {
+  if (!input.connectionId && !input.reuseViewId) return;
+  const state = await readFinishFile<{
+    views: Record<string, unknown>;
+    links: { id: string; viewId?: string; connected: boolean }[];
+  }>(join(project, ".worldmap", "mcp", "views.json"), 32 * 1024 * 1024);
+  if (state) {
+    const viewId = input.connectionId
+      ? state.links.find(link => link.connected && link.id === input.connectionId)?.viewId : input.reuseViewId;
+    if (viewId && Object.hasOwn(state.views, viewId)) {
+      if (!input.connectionId && state.links.some(link => link.connected && link.viewId === viewId)) {
+        throw new Error("이 탭은 이미 연결되어 있습니다. 현재 대화의 연결 ID를 사용해 주세요.");
+      }
+      return;
+    }
+  }
+  throw new Error("이 프로젝트에 연결된 World Map 탭을 다시 확인해 주세요.");
+}
+
+async function projectDirectory(path: string) {
+  const project = await realpath(path).catch(() => undefined);
+  if (!project || !(await stat(project)).isDirectory()) throw new Error("World Map 프로젝트 폴더의 실제 경로를 확인해 주세요.");
+  return project;
+}
 
 export async function runMcp(args: string[]): Promise<void> {
   const { values } = parseArgs({ args, options: { project: { type: "string" }, help: { type: "boolean" } } });
-  const usage = "사용법: world-map mcp --project World_Map_프로젝트_경로";
+  const usage = "사용법: world-map mcp [--project World_Map_프로젝트_경로]";
   if (values.help) { console.error(usage); return; }
-  if (!values.project) throw new Error(usage);
-  const project = await realpath(resolve(values.project));
-  const projectId = createHash("sha256").update(project).digest("hex");
+  if (values.project === "") throw new Error(usage);
+  const fixedProject = values.project === undefined ? undefined : await projectDirectory(resolve(values.project));
   const clientSession = randomUUID();
-  const config = join(project, ".worldmap", "mcp");
   const instructions = [
-    "사용자가 World Map을 열어 달라면 open_world_map으로 연결 주소를 받으세요. awaiting_tab이면 앱의 내장 브라우저로 그 주소를 여세요.",
-    "기존 World Map 탭은 사용자가 가리킨 탭의 wmView를 reuseViewId로 전달하고 같은 탭을 사용하세요. 주소를 본 뒤 같은 requestId로 다시 조회해 connected를 확인하세요.",
-    "이후 같은 대화의 connectionId를 사용하세요. 작업 실행 승인은 연결한 World Map 화면에서 받습니다.",
+    fixedProject ? "이 MCP는 등록된 World Map 프로젝트를 사용합니다." :
+      "각 도구에 현재 에이전트 프로젝트 폴더의 절대 경로를 projectPath로 전달하세요. 프로젝트를 확인할 수 없으면 사용자에게 물어보세요.",
+    "사용자가 World Map을 열어 달라면 open_world_map을 호출하세요. 실행 중인 서버가 없으면 World Map이 시작합니다. awaiting_tab이면 반환한 주소를 내장 브라우저에서 여세요.",
+    "기존 World Map 탭은 현재 대화의 connectionId를 사용하거나, 사용자가 가리킨 미연결 탭의 wmView를 reuseViewId로 전달하세요. 같은 요청을 조회해 connected를 확인하세요.",
+    "원격 저장소 URL을 지도에 추가해 달라는 요청에는 add_repository를 사용하세요. 구현 준비와 PR 마무리의 실행 승인은 연결한 World Map 탭에서 받습니다.",
   ].join(" ");
+  const tools = fixedProject ? worldMapTools : worldMapTools.map(tool => ({ ...tool, inputSchema: {
+    ...tool.inputSchema,
+    properties: { ...tool.inputSchema.properties, projectPath: { type: "string", minLength: 1, description: "현재 프로젝트 폴더의 절대 경로" } },
+    required: [...tool.inputSchema.required, "projectPath"],
+  } }));
   const server = new Server({ name: "world-map", version: "0.1.0" }, { capabilities: { tools: {} }, instructions });
-  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools: worldMapTools }));
+  server.setRequestHandler(ListToolsRequestSchema, () => ({ tools }));
   server.setRequestHandler(CallToolRequestSchema, async ({ params }) => {
     let value: Record<string, unknown>;
     let isError = false;
     try {
-      const descriptor = await readFinishFile<{ port: number; secret: string }>(join(config, "server.json"));
-      if (!descriptor || !Number.isSafeInteger(descriptor.port) || descriptor.port < 1024 || descriptor.port > 65535 ||
-          !/^[a-f0-9]{64}$/.test(descriptor.secret)) throw new Error("같은 프로젝트에서 World Map을 먼저 실행해 주세요.");
-      const response = await fetch("http://127.0.0.1:" + descriptor.port + "/api/mcp/tools", {
+      const { projectPath, ...input } = params.arguments ?? {};
+      let project = fixedProject;
+      if (typeof projectPath === "string" && isAbsolute(projectPath)) project = await projectDirectory(projectPath);
+      else if (projectPath !== undefined || !project) throw new Error("현재 프로젝트 폴더의 절대 경로를 projectPath에 지정해 주세요.");
+      if (fixedProject && project !== fixedProject) throw new Error("등록된 World Map 프로젝트와 같은 폴더를 지정해 주세요.");
+      const projectId = createHash("sha256").update(project).digest("hex");
+      if (params.name === "open_world_map") {
+        const validated = validateOpen(input);
+        if (!validated.valid) throw new Error("World Map 도구 입력 형식을 확인해 주세요.");
+        await checkRequestedTab(project, validated.data);
+      }
+      const descriptor = params.name === "open_world_map" ? await startMapServer(project, projectId) : await readyServer(project, projectId);
+      if (!descriptor) throw new Error("open_world_map으로 같은 프로젝트의 World Map을 먼저 열어 주세요.");
+      if (params.name === "add_repository" && descriptor.pid === undefined) {
+        throw new Error("저장소를 추가하려면 실행 중인 World Map을 현재 패키지로 다시 시작해 주세요.");
+      }
+      const response = await fetch(`http://127.0.0.1:${descriptor.port}/api/mcp/tools`, {
         method: "POST", redirect: "error", signal: AbortSignal.timeout(20_000),
         headers: { "Content-Type": "application/json", Authorization: "Bearer " + descriptor.secret, "X-World-Map-Project": projectId },
-        body: JSON.stringify({ name: params.name, arguments: params.arguments ?? {}, clientSession }),
+        body: JSON.stringify({ name: params.name, arguments: input, clientSession }),
       });
       if (response.headers.get("X-World-Map-Project") !== projectId) throw new Error("World Map 프로젝트 연결을 확인해 주세요.");
       value = await response.json() as Record<string, unknown>;
