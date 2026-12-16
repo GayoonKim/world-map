@@ -29,6 +29,7 @@ type State = { views: Record<string, View>; links: Link[]; operations: Operation
 type RunPreparation = (plan: PreparationPlan, latest: () => Promise<PreparationPlan>) => Promise<WorkspacePreparationView>;
 type Dependencies = {
   catalog(): TaskCatalog | undefined;
+  ensureProjectMap(): Promise<void>;
   repositories(): Repository[];
   addRepository(url: string): Promise<Record<string, unknown>>;
   prepare: RunPreparation;
@@ -150,12 +151,15 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
   const linkToken = (id: string) => createHmac("sha256", secret).update(id).digest("hex");
   const alreadyConnected = (viewId: string) => state.links.some(link => link.connected && link.viewId === viewId);
 
-  function openResult(link: Link) {
+  async function openResult(link: Link) {
+    if (!link.connected && (link.run !== runId || link.expiry <= Date.now())) {
+      return { connectionId: link.id, status: "expired" };
+    }
+    await dependencies.ensureProjectMap();
     if (link.connected && link.viewId) return {
       connectionId: link.id, viewId: link.viewId, status: "connected", url: tabUrl(link.viewId),
       active: (leases.get(link.viewId)?.expiresAt ?? 0) > Date.now(),
     };
-    if (link.run !== runId || link.expiry <= Date.now()) return { connectionId: link.id, status: "expired" };
     return { connectionId: link.id, viewId: link.viewId, status: "awaiting_tab",
       url: tabUrl(link.viewId ?? "", linkToken(link.id)), expiresAt: link.expiry };
   }

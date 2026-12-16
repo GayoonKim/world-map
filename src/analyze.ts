@@ -89,7 +89,9 @@ process.once("message", async (request: AnalysisRequest) => {
     const previous = update ? await readSourceSnapshot(databasePath) : undefined;
     const previousRulePaths = request.mode === "recover" ? await readSwiftRulePaths(request.baseDatabasePath) : previous?.rulePaths;
     const sources = await discoverSources(sourcePath, isAnalyzedSource, previousRulePaths);
-    if (!sources.files.size && request.mode === "initial") throw new Error("분석할 Swift 또는 JavaScript 및 TypeScript 파일이 없습니다.");
+    if (!sources.files.size && request.mode === "initial" && !request.allowEmpty) {
+      throw new Error("분석할 Swift 또는 JavaScript 및 TypeScript 파일이 없습니다.");
+    }
     const swift = await collectSwiftFacts(sourcePath, sources, update && previous ? { previous, changedPaths: update.changedPaths } : undefined);
     const http = [...sources.files.keys()].some(isScriptSource)
       ? await (await import("./http.js")).collectHttpFacts(sourcePath, sources.files, previous?.httpFiles, update?.changedPaths)

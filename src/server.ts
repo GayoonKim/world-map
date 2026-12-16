@@ -115,8 +115,10 @@ let activeAnalyses = 0;
 const retiring = new Set<Promise<void>>();
 let origin: string;
 
-async function loadRegistration(): Promise<void> {
-  for (const [id, item] of await registeredRepositories(registrationPath)) {
+type Registration = Awaited<ReturnType<typeof registeredRepositories>>;
+
+function loadRegistration(registration: Registration): void {
+  for (const [id, item] of registration) {
     const entry = repositoryEntry({ id, path: item.path, status: "pending" });
     entry.remote = item.remote;
     repositories.set(id, entry);
@@ -137,8 +139,6 @@ async function repositoryRoot(input: string): Promise<string> {
   return candidate;
 }
 
-type Registration = Awaited<ReturnType<typeof registeredRepositories>>;
-
 async function persist(repository: Entry, latest: Registration): Promise<void> {
   const temporary = join(config, `repository-${randomUUID()}.tmp`);
   try {
@@ -154,38 +154,56 @@ async function persist(repository: Entry, latest: Registration): Promise<void> {
 
 let registration = Promise.resolve();
 
-function registerRepository(input: string, branch?: string) {
-  const result = registration.then(() => saveRegistration(input, branch));
+function updateRegistration<T>(update: (latest: Registration) => Promise<T>) {
+  const result = registration.then(() => withFinishLock(config, finishKey("world-map:repository-registration"), async () =>
+    update(await registeredRepositories(registrationPath))));
   registration = result.then(() => {}, () => {});
-  return result;
-}
-
-async function saveRegistration(input: string, branch?: string): Promise<{ repository: Entry; existing: boolean }> {
-  const path = await repositoryRoot(input);
-  const key = finishKey("world-map:repository-registration");
-  return withFinishLock(config, key, async () => {
-    const latest = await registeredRepositories(registrationPath);
-    const saved = Array.from(latest).find(([, entry]) => entry.path === path);
-    const id = saved?.[0] ?? randomUUID();
-    const live = repositories.get(id);
-    const repository = live ?? repositoryEntry({ id, path, status: "pending" });
-    let remote = saved?.[1].remote;
-    if (branch) {
-      if (repository.syncing) throw new RequestError(409, "현재 저장소의 갱신이 끝난 뒤 기준 브랜치를 지정해 주세요.");
-      const url = await git(path, "config", "--get", "remote.origin.url").catch(() => "");
-      const name = githubRepository(url);
-      if (!name) throw new RequestError(400, "지도용 폴더의 origin에 GitHub 저장소를 지정해 주세요.");
-      remote = { repository: name, branch };
-    }
-    if (branch || !saved) await persist({ ...repository, remote }, latest);
-    repository.remote = remote;
-    repositories.set(id, repository);
-    if (saved && !live) begin(repository);
-    if (remote && saved && (branch || !live)) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
-    return { repository, existing: Boolean(saved) };
-  }).catch(error => {
+  return result.catch(error => {
     if (error instanceof FinishBusy) throw new RequestError(409, "같은 World Map 프로젝트에서 저장소를 등록하고 있습니다. 잠시 뒤 다시 시도해 주세요.");
     throw error;
+  });
+}
+
+async function registerRepository(input: string, branch?: string) {
+  const path = await repositoryRoot(input);
+  return updateRegistration(latest => saveRegistration(path, latest, branch));
+}
+
+async function saveRegistration(path: string, latest: Registration, branch?: string): Promise<{ repository: Entry; existing: boolean }> {
+  const saved = Array.from(latest).find(([, entry]) => entry.path === path);
+  const id = saved?.[0] ?? randomUUID();
+  const live = repositories.get(id);
+  const repository = live ?? repositoryEntry({ id, path, status: "pending" });
+  let remote = saved?.[1].remote;
+  if (branch) {
+    if (repository.syncing) throw new RequestError(409, "현재 저장소의 갱신이 끝난 뒤 기준 브랜치를 지정해 주세요.");
+    const url = await git(path, "config", "--get", "remote.origin.url").catch(() => "");
+    const name = githubRepository(url);
+    if (!name) throw new RequestError(400, "지도용 폴더의 origin에 GitHub 저장소를 지정해 주세요.");
+    remote = { repository: name, branch };
+  }
+  if (branch || !saved) await persist({ ...repository, remote }, latest);
+  repository.remote = remote;
+  repositories.set(id, repository);
+  if (saved && !live) begin(repository);
+  if (remote && saved && (branch || !live)) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
+  return { repository, existing: Boolean(saved) };
+}
+
+function analyzeRegisteredRepositories(): void {
+  for (const repository of repositories.values()) {
+    begin(repository);
+    if (repository.remote) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
+  }
+}
+
+async function ensureProjectMap(): Promise<void> {
+  if (repositories.size) return;
+  await updateRegistration(async latest => {
+    if (repositories.size) return;
+    if (latest.size) loadRegistration(latest);
+    else await saveRegistration(project, latest);
+    analyzeRegisteredRepositories();
   });
 }
 
@@ -492,7 +510,9 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       await mkdir(dir);
       const databasePath = join(dir, "graph.lbug");
       const target = { analysisId, sourcePath: repository.state.path, databasePath };
-      let request: Exclude<AnalysisRequest, { mode: "implementation" | "source" }> = { ...target, mode: "initial" };
+      let request: Exclude<AnalysisRequest, { mode: "implementation" | "source" }> = {
+        ...target, mode: "initial", allowEmpty: repository.state.path === project && !repository.remote,
+      };
       if (previous) request = recovering || commit
         ? { ...target, mode: "recover", baseDatabasePath: previous.path }
         : { ...target, mode: "update", baseDatabasePath: previous.path, changedPaths: [...paths] };
@@ -996,7 +1016,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   throw new RequestError(404, "요청한 페이지나 결과를 찾을 수 없습니다.");
 }
 
-await loadRegistration();
+loadRegistration(await registeredRepositories(registrationPath));
 try {
   tasks = await openTaskCatalog(project, config, process.argv.slice(2), () => {
     emitEvent("tasks");
@@ -1097,14 +1117,10 @@ async function stop(): Promise<void> {
   }
 }
 async function start(): Promise<void> {
-  if (repositories.size === 0 && (registerCurrentRepository || startedByMcp)) {
-    try { await registerRepository("."); }
-    catch (error) {
-      if (!startedByMcp || !(error instanceof RequestError) || error.status !== 400) throw error;
-    }
-  }
+  if (registerCurrentRepository && repositories.size === 0) await registerRepository(".");
   mcp = await createMcp(project, config, runId, {
     catalog: () => tasks,
+    ensureProjectMap,
     repositories: () => Array.from(repositories.values(), ({ state, database, remote }) => ({
       id: state.id, name: basename(state.path), publication: database?.publication, remote,
     })),
@@ -1147,10 +1163,7 @@ async function start(): Promise<void> {
   if (!stopping) {
     await mcp?.publish(origin);
     console.log(`World Map ${origin}`);
-    for (const repository of repositories.values()) {
-      begin(repository);
-      if (repository.remote) void refreshRemote(repository).catch(error => setRemoteError(repository, error));
-    }
+    analyzeRegisteredRepositories();
     if (registerCurrentRepository) {
       const [program, args] = process.platform === "darwin" ? ["open", [origin]]
         : process.platform === "win32" ? ["rundll32.exe", ["url.dll,FileProtocolHandler", origin]]

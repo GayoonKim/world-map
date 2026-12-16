@@ -294,31 +294,38 @@ test("앱 공통 MCP가 꺼진 프로젝트를 열고 URL 저장소를 같은 �
   { timeout: 60_000 }, async t => {
     const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-mcp-start-")));
     const temp = join(root, "temp");
+    const plain = join(root, "plain");
     const empty = join(root, "empty");
+    const plainGitCalls = join(root, "plain-git-calls");
     const source = join(root, "remote");
     const untouched = join(root, "untouched");
     const manualSource = join(root, "manual-source");
     const stale = join(root, "stale");
     let secondary;
     let secondaryExit;
+    let warmServer;
+    let warmExit;
     let unrelated;
     const bin = join(root, "bin");
     const uses = join(root, "clone-requests");
     const remote = "https://github.com/worldmap-fixture/extra.git";
     const gitBinary = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
-    await Promise.all([mkdir(temp), mkdir(empty), mkdir(source), mkdir(bin), mkdir(untouched), mkdir(stale),
-      mkdir(manualSource), writeFile(uses, "")]);
+    await Promise.all([mkdir(temp), mkdir(plain), mkdir(empty), mkdir(source), mkdir(bin), mkdir(untouched), mkdir(stale),
+      mkdir(manualSource), writeFile(uses, ""), writeFile(plainGitCalls, "")]);
+    await writeFile(join(plain, "plain-project.ts"), "export function localFirstMap() { return currentFolder(); }\nfunction currentFolder() { return true; }\n");
     t.after(async () => {
-      if (secondary?.exitCode === null && secondary.signalCode === null) {
-        secondary.kill("SIGTERM");
-        await secondaryExit;
+      for (const [server, exit] of [[secondary, secondaryExit], [warmServer, warmExit]]) {
+        if (server?.exitCode === null && server.signalCode === null) {
+          server.kill("SIGTERM");
+          await exit;
+        }
       }
       if (unrelated?.listening) {
         const close = once(unrelated, "close");
         unrelated.close();
         await close;
       }
-      for (const project of [temp, empty]) {
+      for (const project of [temp, plain]) {
         const descriptor = await readFile(join(project, ".worldmap", "mcp", "server.json"), "utf8")
           .then(JSON.parse, () => undefined);
         if (!descriptor?.pid) continue;
@@ -337,12 +344,15 @@ test("앱 공통 MCP가 꺼진 프로젝트를 열고 URL 저장소를 같은 �
       git(folder, "-c", "user.name=World Map Test", "-c", "user.email=fixture@example.invalid",
         "-c", "commit.gpgsign=false", "commit", "-qm", "Initial");
     }
-    await json(join(bin, "fixture.json"), { gitBinary, source, remote, uses });
+    await json(join(bin, "fixture.json"), { gitBinary, source, remote, uses, plain, plainGitCalls });
     await writeFile(join(bin, "git"), `#!/usr/bin/env node
 const fs = require('node:fs');
 const child = require('node:child_process');
 const config = require('./fixture.json');
 const args = process.argv.slice(2);
+if (process.cwd() === config.plain || args.includes(config.plain)) {
+  fs.appendFileSync(config.plainGitCalls, JSON.stringify(args) + '\\n');
+}
 if (args.includes('clone') && args.at(-2) === config.remote) {
   const destination = args.at(-1);
   fs.appendFileSync(config.uses, config.remote + '\\n');
@@ -372,7 +382,7 @@ if (args.includes('clone') && args.at(-2) === config.remote) {
       return reply.structuredContent;
     }
     assert.equal((await call(shared, "open_world_map", { requestId: uuid() })).isError, true);
-    assert.equal((await call(fixed, "open_world_map", { requestId: uuid(), projectPath: empty })).isError, true);
+    assert.equal((await call(fixed, "open_world_map", { requestId: uuid(), projectPath: plain })).isError, true);
     const open = { projectPath: temp, requestId: uuid() };
     const [launch, parallel] = await Promise.all([
       ok(shared, "open_world_map", open),
@@ -454,12 +464,74 @@ if (args.includes('clone') && args.at(-2) === config.remote) {
     const registration = await readFile(join(temp, ".worldmap", "repository.json"), "utf8").then(JSON.parse);
     assert.deepEqual(new Set(registration.repositories.map(entry => entry.path)), new Set([temp, first.result.path, manualSource]));
 
-    const emptyOpen = await ok(shared, "open_world_map", { requestId: uuid(), projectPath: empty });
-    assert.notEqual(new URL(emptyOpen.url).origin, new URL(launch.url).origin);
-    const emptyGroup = await fetch(new URL("/api/group", emptyOpen.url)).then(response => response.json());
-    assert.deepEqual(emptyGroup.repositories, []);
-    assert.equal(await exists(join(empty, ".worldmap", "repository.json")), false);
-    const wrongProject = await call(shared, "read_selected_task", { ...target, projectPath: empty });
+    const plainRequest = { requestId: uuid(), projectPath: plain };
+    const [plainOpen, repeatedOpen] = await Promise.all([
+      ok(shared, "open_world_map", plainRequest), ok(shared, "open_world_map", plainRequest),
+    ]);
+    assert.equal(repeatedOpen.connectionId, plainOpen.connectionId);
+    assert.notEqual(new URL(plainOpen.url).origin, new URL(launch.url).origin);
+    const plainPage = await context.newPage();
+    await plainPage.goto(plainOpen.url);
+    const plainBound = await until(() => ok(shared, "open_world_map", plainRequest),
+      result => result.status === "connected", "일반 폴더의 지도 탭 연결");
+    await plainPage.waitForURL("**/#wmView=" + plainBound.viewId);
+    const plainGraph = plainPage.getByRole("region", { name: "코드 그래프" });
+    await plainGraph.getByRole("button", { name: "plain-project.ts", exact: true }).waitFor({ timeout: 8_000 });
+    const group = await fetch(new URL("/api/group", plainOpen.url)).then(response => response.json());
+    assert.equal(group.repositories[0].repository.path, plain);
+    assert.ok(group.repositories[0].publication);
+    assert.ok(group.repositories[0].graph.relations.some(relation => relation.kind === "calls" && relation.path === "plain-project.ts"));
+    assert.equal(await exists(join(plain, ".git")), false);
+    assert.equal(await readFile(plainGitCalls, "utf8"), "");
+
+    const plainTarget = { projectPath: plain, connectionId: plainBound.connectionId };
+    const plainTask = draft("a".repeat(40));
+    plainTask.task.workspaces[0].repositoryId = group.repositories[0].repository.id;
+    plainTask.phases[1].changes[0] = { id: "plain-source", reason: "일반 폴더 작업 공간 확인" };
+    const noSelection = await ok(shared, "read_selected_task", plainTarget);
+    const created = await ok(shared, "create_task_plan", { ...plainTarget, selectionRevision: noSelection.selectionRevision, ...plainTask });
+    await plainPage.getByRole("tab", { name: "진행 중 작업" }).click();
+    const taskFolder = plainPage.locator("details.task-folder").filter({ hasText: plainTask.task.title });
+    const phase = taskFolder.getByRole("button", { name: plainTask.task.phases[1].title, exact: true });
+    await taskFolder.waitFor();
+    if (!await phase.isVisible()) await taskFolder.locator(":scope > summary").click();
+    await phase.click();
+    const selected = await until(() => ok(shared, "read_selected_task", plainTarget),
+      result => result.selected?.phaseId === "phase-2", "일반 폴더의 2단계 선택");
+    const preparation = await ok(shared, "prepare_task", { ...plainTarget, requestId: uuid(),
+      selectionRevision: selected.selectionRevision, taskId: plainTask.task.id, phaseId: "phase-2", planVersion: selected.selected.planVersion });
+    assert.equal(await readFile(plainGitCalls, "utf8"), "");
+    await plainPage.getByRole("button", { name: "실행 승인" }).click();
+    const denied = await until(() => ok(shared, "get_operation_status", { ...plainTarget, operationId: preparation.operationId }),
+      result => result.status === "failed", "승인 뒤 Git 저장소 확인");
+    assert.match(denied.error, /기준 커밋과 작업 공간 경로/);
+    const gitCalls = (await readFile(plainGitCalls, "utf8")).trim().split("\n").map(JSON.parse);
+    assert.ok(gitCalls.some(args => args.includes("rev-parse") && args.includes("--show-toplevel")));
+    assert.equal(gitCalls.some(args => args.includes("worktree") && args.includes("add")), false);
+    assert.equal(await exists(join(created.taskFolder, plainTask.task.workspaces[0].path)), false);
+    assert.equal(await exists(join(plain, ".git")), false);
+
+    warmServer = spawn(process.execPath, [serverEntry], { cwd: empty, env, stdio: ["ignore", "pipe", "pipe"] });
+    warmExit = once(warmServer, "exit");
+    warmServer.stderr.resume();
+    const warmLines = createInterface({ input: warmServer.stdout });
+    const [warmLine] = await once(warmLines, "line", { signal: AbortSignal.timeout(10_000) });
+    const warmAddress = warmLine.match(/http:\/\/127\.0\.0\.1:\d+/)?.[0];
+    assert.ok(warmAddress, warmLine);
+    const readEmpty = () => fetch(warmAddress + "/api/group").then(response => response.json());
+    assert.deepEqual((await readEmpty()).repositories, []);
+    const warmOpen = await ok(shared, "open_world_map", { requestId: uuid(), projectPath: empty });
+    assert.equal(new URL(warmOpen.url).origin, warmAddress);
+    const emptyGroup = await until(readEmpty, data => data.repositories[0]?.repository.status === "ready", "빈 프로젝트 첫 지도");
+    assert.deepEqual(emptyGroup.repositories[0].graph.nodes, []);
+    const warmPage = await context.newPage();
+    await warmPage.goto(warmOpen.url);
+    await writeFile(join(empty, "first-added.js"), "export function firstAdded() { return 2; }\n");
+    await warmPage.getByRole("region", { name: "코드 그래프" })
+      .getByRole("button", { name: "first-added.js", exact: true }).waitFor({ timeout: 8_000 });
+    assert.equal(await exists(join(empty, ".git")), false);
+    t.diagnostic("Git 초기화와 Git 명령 없이 일반 폴더의 TypeScript 파일 표시, 실행 중인 빈 폴더에 저장한 JavaScript 파일의 자동 표시를 확인했습니다.");
+    const wrongProject = await call(shared, "read_selected_task", { ...target, projectPath: plain });
     assert.equal(wrongProject.isError, true);
 
     const descriptorPath = join(temp, ".worldmap", "mcp", "server.json");
