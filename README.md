@@ -25,6 +25,45 @@ npm이 설치 여부를 물으면 `y`를 입력하세요. 처음 실행하면 Wo
 
 합성 사진 업로드 예제에서는 사진 크기 검사 함수를 찾아 호출 대상을 바꾸고, 열린 지도가 갱신되는 것을 확인할 수 있습니다. [예제 따라 하기](https://github.com/GayoonKim/world-map/blob/main/docs/examples/photo-upload.md)
 
+## 에이전트 앱에서 World Map 사용하기
+
+World Map을 실행한 프로젝트에 아래 STDIO 명령을 등록합니다. 데스크톱 앱에서 명령을 찾지 못하면 설치한 실행 파일의 절대 경로를 지정하세요.
+
+```sh
+world-map mcp --project /path/to/project
+```
+
+Codex는 신뢰한 프로젝트의 `.codex/config.toml`에 다음 설정을 추가하거나 데스크톱 MCP 설정에 같은 명령과 인수를 등록합니다.
+
+```toml
+[mcp_servers.world-map]
+command = "world-map"
+args = ["mcp", "--project", "/path/to/project"]
+```
+
+Cursor는 프로젝트의 `.cursor/mcp.json`에 다음 설정을 추가하고 MCP 설정에서 해당 서버를 켭니다.
+
+```json
+{
+  "mcpServers": {
+    "world-map": {
+      "command": "world-map",
+      "args": ["mcp", "--project", "/path/to/project"]
+    }
+  }
+}
+```
+
+Claude Code는 분석할 프로젝트에서 아래 명령을 실행합니다.
+
+```sh
+claude mcp add --transport stdio --scope local world-map -- world-map mcp --project /path/to/project
+```
+
+`--project`에는 웹 서버를 실행한 World Map 프로젝트 폴더의 절대 경로를 지정합니다. 앱에서 MCP 도구 호출 확인이 나타나면 먼저 해당 호출을 허용하세요. 작업 준비와 병합은 이어서 World Map 탭에서 실행 대상을 승인합니다.
+
+대화에서 World Map을 열어 달라고 요청하면 `open_world_map`이 반환한 주소를 앱의 내장 브라우저에서 엽니다. 이미 연결한 탭을 다시 사용하거나, 브라우저에서 지정한 기존 World Map 탭을 연결할 수 있습니다. 2단계처럼 단계별 전용 작업 공간의 구현을 준비하거나 PR을 마무리할 때는 연결한 World Map 탭에서 실행 대상을 확인하세요. [도구와 실행 흐름](docs/architecture.md#공통-mcp와-웹-탭)
+
 ## Codex 연결
 
 Codex 내장 브라우저에서 실행 중인 World Map을 열면 WebMCP로 계획을 저장하고, 선택한 작업이나 PR의 맥락을 읽고, 코드 흐름을 같은 탭의 지도에 표시할 수 있습니다. [Codex 탭에서 계획 저장과 탐색](https://github.com/GayoonKim/world-map/blob/main/docs/architecture.md#codex-탭에서-작성한-계획은-world-map이-저장)

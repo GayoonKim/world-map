@@ -1,0 +1,569 @@
+import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv";
+import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation/types.js";
+import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
+import { mkdir, realpath } from "node:fs/promises";
+import { basename, join } from "node:path";
+import { readFinishFile, writeFinishFile, finishKey, withFinishLock, type FinishRecord } from "./finish-record.js";
+import { executeFinishPr } from "./finish-pr.js";
+import { RequestError } from "./local-http.js";
+import { worldMapTools, type MapOperation, type MapSelection, type MapViewSnapshot } from "./mcp-contract.js";
+import { createTaskPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
+import type { WorkspacePreparationView } from "./plan.js";
+import { currentPull, matchesPull, type ReviewBasis } from "./pr-review.js";
+import { git } from "./remote-sync.js";
+
+const linkLife = 5 * 60_000;
+const approvalLife = 10 * 60_000;
+const leaseLife = 12_000;
+const viewLife = 30 * 24 * 60 * 60_000;
+const idPattern = /^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$/;
+const tokenPattern = /^[a-f0-9]{64}$/;
+
+type ToolInput = Record<string, unknown>;
+type Repository = { id: string; name: string; publication?: string; remote?: { repository: string; branch: string } };
+type View = { credential: string; selection: MapSelection; selectionRevision: number; touched: number; flow?: ToolInput; flowOperationId?: string };
+type Link = { id: string; client: string; requestId: string; targetView?: string; viewId?: string; connected: boolean; expiry: number; run: string };
+type Operation = MapOperation & { viewId: string; connectionId: string; requestId: string; fingerprint: string;
+  selectionRevision: number; input: ToolInput; touched: number };
+type State = { views: Record<string, View>; links: Link[]; operations: Operation[] };
+type RunPreparation = (plan: PreparationPlan, latest: () => Promise<PreparationPlan>) => Promise<WorkspacePreparationView>;
+type Dependencies = {
+  catalog(): TaskCatalog | undefined;
+  repositories(): Repository[];
+  prepare: RunPreparation;
+  prepared(plan: PreparationPlan): Promise<WorkspacePreparationView>;
+  busy(plan: PreparationPlan): Promise<boolean>;
+  changed(viewId: string): void;
+};
+
+const ajv = new AjvJsonSchemaValidator();
+const validators = new Map(worldMapTools.map(tool => [
+  tool.name, ajv.getValidator<ToolInput>(tool.inputSchema as JsonSchemaType),
+]));
+const digest = (value: string) => createHash("sha256").update(value).digest("hex");
+
+function exact(left: string, right: string) {
+  return left.length === right.length && timingSafeEqual(Buffer.from(digest(left), "hex"), Buffer.from(digest(right), "hex"));
+}
+
+function canonical(value: unknown): string {
+  return JSON.stringify(value, (_key, item) => {
+    if (!item || typeof item !== "object" || Array.isArray(item)) return item as unknown;
+    return Object.fromEntries(Object.entries(item).sort(([a], [b]) => a.localeCompare(b)));
+  });
+}
+
+function record(value: unknown): ToolInput {
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw new RequestError(400, "World Map 요청 형식을 확인해 주세요.");
+  return value as ToolInput;
+}
+
+function required(value: unknown, pattern: RegExp) {
+  if (typeof value !== "string" || !pattern.test(value)) throw new RequestError(400, "World Map 연결 요청을 확인해 주세요.");
+  return value;
+}
+
+function failure(message: string): never { throw new RequestError(409, message); }
+function safeError(error: unknown) {
+  return error instanceof Error && !("code" in error) ? error.message : "World Map 작업 요청을 처리할 수 없습니다. 프로젝트와 권한을 확인해 주세요.";
+}
+
+function selectionFrom(value: unknown): MapSelection {
+  if (value === null) return null;
+  const item = record(value);
+  const taskId = required(item.taskId, /^.{1,180}$/u);
+  const phaseId = item.phaseId === undefined ? undefined : required(item.phaseId, /^.{1,180}$/u);
+  if (item.pr === undefined) return { taskId, phaseId };
+  const pr = record(item.pr);
+  const repository = required(pr.repository, /^[a-z0-9-]+\/[a-z0-9_.-]+$/i);
+  if (!Number.isSafeInteger(pr.number) || Number(pr.number) < 1) throw new RequestError(400, "선택한 PR 번호를 확인해 주세요.");
+  return { taskId, phaseId, pr: { repository: repository.toLowerCase(), number: Number(pr.number) } };
+}
+
+function viewOf(operation: Operation): MapOperation {
+  const { operationId, kind, status, title, details, expiresAt, result, error } = operation;
+  return { operationId, kind, status, title, details, expiresAt, result, error };
+}
+
+async function ownProject(config: string) {
+  let release!: () => void;
+  let entered!: () => void;
+  const ready = new Promise<void>(resolve => { entered = resolve; });
+  const held = withFinishLock(config, finishKey("world-map:mcp-server"), async () => {
+    await new Promise<void>(resolve => { release = resolve; entered(); });
+  });
+  await Promise.race([ready, held]);
+  return async () => { release(); await held; };
+}
+
+export async function createMcp(project: string, config: string, runId: string, dependencies: Dependencies) {
+  const release = await ownProject(config);
+  try {
+    const directory = join(config, "mcp");
+    await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    if (await realpath(directory) !== directory) throw new Error("World Map 연결 기록 폴더를 확인해 주세요.");
+    const path = join(directory, "views.json");
+    const state = await readFinishFile<State>(path, 32 * 1024 * 1024) ?? { views: {}, links: [], operations: [] };
+    return manageMcp(project, directory, path, runId, state, dependencies, release);
+  } catch (error) {
+    await release();
+    throw error;
+  }
+}
+
+function manageMcp(project: string, directory: string, path: string, runId: string, state: State, dependencies: Dependencies,
+  release: () => Promise<void>) {
+  const secret = randomBytes(32).toString("hex");
+  const leases = new Map<string, { documentId: string; expiresAt: number }>();
+  const jobs = new Map<string, Promise<void>>();
+  let writes = Promise.resolve();
+  let stopping = false;
+  let origin = "";
+  const now = Date.now();
+  for (const [id, view] of Object.entries(state.views)) {
+    if (now - view.touched > viewLife && !state.operations.some(op => op.viewId === id && op.status === "running")) delete state.views[id];
+  }
+  state.links = state.links.filter(link => link.viewId && state.views[link.viewId]);
+  state.operations = state.operations.filter(op => state.views[op.viewId] && (op.status === "running" || now - op.touched <= viewLife));
+
+  function save() {
+    const snapshot = structuredClone(state);
+    writes = writes.catch(() => {}).then(() => writeFinishFile(path, snapshot));
+    return writes;
+  }
+
+  function catalog() {
+    const current = dependencies.catalog();
+    if (!current) return failure("World Map의 작업 폴더를 열 수 없습니다.");
+    return current;
+  }
+
+  function tabUrl(viewId: string, token?: string) {
+    const url = new URL(origin);
+    url.hash = new URLSearchParams(token ? { wmView: viewId, wmConnect: token } : { wmView: viewId }).toString();
+    return url.toString();
+  }
+
+  const linkToken = (id: string) => createHmac("sha256", secret).update(id).digest("hex");
+  const alreadyConnected = (viewId: string) => state.links.some(link => link.connected && link.viewId === viewId);
+
+  function openResult(link: Link) {
+    if (link.connected && link.viewId) return {
+      connectionId: link.id, viewId: link.viewId, status: "connected", url: tabUrl(link.viewId),
+      active: (leases.get(link.viewId)?.expiresAt ?? 0) > Date.now(),
+    };
+    if (link.run !== runId || link.expiry <= Date.now()) return { connectionId: link.id, status: "expired" };
+    return { connectionId: link.id, viewId: link.viewId, status: "awaiting_tab",
+      url: tabUrl(link.viewId ?? "", linkToken(link.id)), expiresAt: link.expiry };
+  }
+
+  function connection(input: ToolInput) {
+    const link = state.links.find(item => item.id === input.connectionId && item.connected);
+    const view = link?.viewId && state.views[link.viewId];
+    if (!link?.viewId || !view) return failure("World Map 탭을 먼저 연결해 주세요.");
+    return { link, view, viewId: link.viewId };
+  }
+
+  function selectionVersion(view: View, revision: unknown) {
+    if (view.selectionRevision !== revision) return failure("World Map 탭의 선택이 바뀌었습니다. 현재 선택을 다시 읽어 주세요.");
+  }
+
+  function selected(view: View) {
+    if (!view.selection) return failure("진행 중 작업을 World Map 탭에서 선택해 주세요.");
+    const list = catalog().list();
+    const item = list.tasks.find(item => item.id === view.selection?.taskId && !item.error);
+    if (!item || !item.id) return failure("진행 중 작업을 다시 선택해 주세요.");
+    const chat = catalog().chatTarget(item.key, item.id, view.selection.phaseId);
+    if (!chat) return failure("최신 작업과 단계를 확인해 주세요.");
+    return { list, item, taskId: item.id, chat, selection: view.selection };
+  }
+
+  function readTask(view: View) {
+    const result = { selectionRevision: view.selectionRevision, repositories: dependencies.repositories() };
+    if (!view.selection) return { ...result, selected: null };
+    const { list, item, taskId, chat, selection } = selected(view);
+    const preview = catalog().preview(item.key, list.revision);
+    if (preview.stale || !preview.review) return failure(preview.error ?? "현재 계획을 다시 확인해 주세요.");
+    return { ...result, selected: {
+      task: { key: item.key, id: taskId, title: item.title, folder: chat.folder },
+      scope: selection.phaseId ? "phase" : "task", phaseId: selection.phaseId,
+      planVersion: selection.phaseId ? chat.phaseVersions?.get(selection.phaseId) : chat.planVersion,
+      review: preview.review, phases: preview.phases, linkedPulls: catalog().linkedPulls(item.key, taskId, selection.phaseId),
+      phase: preview.phases?.find(phase => phase.id === selection.phaseId), delivery: chat.delivery ?? "shared",
+    } };
+  }
+
+  async function readPull(view: View, input: ToolInput) {
+    const revision = view.selectionRevision;
+    const { list, item, taskId, chat, selection } = selected(view);
+    const given = input.pr as { repository: string; number: number } | undefined;
+    const chosen = given ?? selection.pr;
+    if (!chosen) return { selected: null, selectionRevision: revision };
+    const ref = { ...chosen, repository: chosen.repository.toLowerCase() };
+    const assessed = await catalog().review(item.key, taskId, ref);
+    const preview = catalog().preview(item.key, list.revision);
+    if (preview.stale) return failure("작업 계획이 바뀌었습니다. 다시 선택해 주세요.");
+    const review = preview.pullReviews?.find(pull => pull.repository === ref.repository && pull.number === ref.number);
+    const phaseId = chat.delivery === "separate" ? assessed?.prepared.targets[0]?.phaseId ?? selection.phaseId : undefined;
+    const plan = phaseId || chat.delivery !== "separate" ? await catalog().completion(item.key, taskId, phaseId).catch(() => undefined) : undefined;
+    const linked = plan?.references.some(pull => pull.repository === ref.repository && pull.number === ref.number);
+    if (!linked && !review && !assessed) return failure("현재 작업에 연결된 PR과 검토 기록을 확인해 주세요.");
+    selectionVersion(view, revision);
+    return { selectionRevision: revision, selected: {
+      taskId, phaseId, pr: ref, review: review ?? assessed?.review ?? null,
+      finishTarget: linked && assessed?.review.status === "pass" ? {
+        taskId, phaseId, planVersion: plan!.planVersion, completionVersion: plan!.completionVersion,
+        pr: { ...ref, head: assessed.review.head, base: assessed.review.base, baseRef: assessed.review.baseRef },
+      } : null,
+    } };
+  }
+
+  async function makeOperation(input: ToolInput, kind: Operation["kind"], link: Link, view: View, viewId: string) {
+    const requestId = String(input.requestId);
+    const fingerprint = digest(canonical({ kind, input }));
+    const prior = state.operations.find(op => op.connectionId === link.id && op.requestId === requestId);
+    if (prior) {
+      if (prior.fingerprint !== fingerprint) return failure("같은 요청 ID에는 같은 실행 대상을 사용해 주세요.");
+      return viewOf(prior);
+    }
+    selectionVersion(view, input.selectionRevision);
+    let title: string;
+    let details: string[];
+    if (kind === "show_code_flow") {
+      const flow = record(input.flow);
+      const publications = record(input.publications);
+      const repositories = new Set<string>();
+      function locations(value: unknown) {
+        if (!value || typeof value !== "object") return;
+        if ("repository" in value && typeof value.repository === "string") repositories.add(value.repository);
+        for (const child of Object.values(value)) locations(child);
+      }
+      locations(flow);
+      for (const repository of repositories) {
+        const current = dependencies.repositories().find(entry => entry.id === repository)?.publication;
+        if (!current || publications[repository] !== current) return failure("코드 지도가 갱신됐습니다. 최신 위치를 다시 확인해 주세요.");
+      }
+      title = String(flow.title);
+      details = [];
+    } else {
+      const { item, taskId, selection, chat } = selected(view);
+      if (taskId !== input.taskId) return failure("탭에서 선택한 작업을 다시 확인해 주세요.");
+      const phaseId = typeof input.phaseId === "string" ? input.phaseId : undefined;
+      if (selection.phaseId && selection.phaseId !== phaseId) return failure("탭에서 선택한 단계와 요청한 단계가 다릅니다.");
+      if (kind === "prepare_task") {
+        if (chat.delivery !== "separate" || phaseId !== selection.phaseId || !phaseId) {
+          return failure("단계별 PR 계획에서 준비할 단계를 선택해 주세요.");
+        }
+        const plan = await catalog().preparation(item.key, taskId, phaseId);
+        if (plan.planVersion !== input.planVersion) return failure("단계 계획이 바뀌었습니다. 최신 계획을 다시 승인해 주세요.");
+        title = item.title + " / " + (item.phases.find(phase => phase.id === phaseId)?.title ?? phaseId);
+        details = plan.targets.map(target => target.repositoryId + " / " + target.path + " / " + target.baseCommit);
+      } else {
+        if ((chat.delivery === "separate") !== Boolean(phaseId)) return failure("단계별 PR과 공유 PR의 마무리 범위를 확인해 주세요.");
+        const pr = input.pr as ReviewBasis;
+        const plan = await finishTarget(item.key, taskId, phaseId, input);
+        title = item.title + (phaseId ? " / " + (item.phases.find(phase => phase.id === phaseId)?.title ?? phaseId) : "");
+        details = [pr.repository + " #" + pr.number, "병합 방식 " + String(input.mergeMethod),
+          "승인할 PR 커밋 " + pr.head, "대상 브랜치 " + pr.baseRef, "검토 기준 커밋 " + pr.base, "계획 버전 " + plan.planVersion];
+      }
+      input = { ...input, taskKey: item.key, taskTitle: item.title };
+    }
+    selectionVersion(view, input.selectionRevision);
+    const duplicate = state.operations.find(op => op.connectionId === link.id && op.requestId === requestId);
+    if (duplicate) {
+      if (duplicate.fingerprint !== fingerprint) return failure("같은 요청 ID에는 같은 실행 대상을 사용해 주세요.");
+      return viewOf(duplicate);
+    }
+    const operation: Operation = {
+      operationId: randomUUID(), kind, status: kind === "show_code_flow" ? "running" : "awaiting_approval",
+      title, details, expiresAt: Date.now() + approvalLife, viewId, connectionId: link.id,
+      selectionRevision: view.selectionRevision, requestId, input, fingerprint, touched: Date.now(),
+    };
+    state.operations.push(operation);
+    await notify(operation);
+    return viewOf(operation);
+  }
+
+  async function finishTarget(key: string, taskId: string, phaseId: string | undefined, input: ToolInput) {
+    const pr = input.pr as ReviewBasis;
+    const repository = pr.repository.toLowerCase();
+    const ref = { repository, number: pr.number };
+    const plan = await catalog().completion(key, taskId, phaseId);
+    const registered = dependencies.repositories().some(repo => plan.targets.some(target => target.repositoryId === repo.id) &&
+      repo.remote?.repository === repository && repo.remote.branch === pr.baseRef);
+    if (!registered || plan.planVersion !== input.planVersion || plan.completionVersion !== input.completionVersion ||
+        !plan.references.some(pull => pull.repository === repository && pull.number === pr.number)) {
+      return failure("계획, PR 연결 또는 대상 브랜치가 바뀌었습니다. 다시 확인해 주세요.");
+    }
+    const [assessment, remote] = await Promise.all([catalog().review(key, taskId, ref), currentPull(project, ref)]);
+    if (!remote.open || remote.draft || !matchesPull(pr, remote) || !assessment ||
+        assessment.review.status !== "pass" || !matchesPull(assessment.review, remote) ||
+        (await dependencies.prepared(plan)).status !== "ready") {
+      return failure("승인 대상 PR의 최신 커밋, 기준 브랜치, 검토 통과와 작업 공간을 확인해 주세요.");
+    }
+    return plan;
+  }
+
+  async function notify(operation: Operation) {
+    operation.touched = Date.now();
+    await save();
+    dependencies.changed(operation.viewId);
+  }
+
+  async function complete(operation: Operation, result: Record<string, unknown>) {
+    operation.status = "succeeded";
+    operation.result = result;
+    delete operation.error;
+    await notify(operation);
+  }
+
+  async function execute(operation: Operation, recovering = false) {
+    const { input } = operation;
+    const key = String(input.taskKey);
+    const taskId = String(input.taskId);
+    const phaseId = typeof input.phaseId === "string" ? input.phaseId : undefined;
+    if (operation.kind === "prepare_task") {
+      const getPlan = async () => {
+        const plan = await catalog().preparation(key, taskId, phaseId);
+        if (plan.planVersion !== input.planVersion || plan.targets.some(target => target.phaseId !== phaseId)) {
+          return failure("단계 계획 또는 준비 대상이 바뀌었습니다. 다시 승인해 주세요.");
+        }
+        return plan;
+      };
+      const plan = await getPlan();
+      const result = recovering ? await dependencies.prepared(plan) : await dependencies.prepare(plan, getPlan);
+      if (result.status !== "ready") return failure(result.error ?? "작업 공간 준비를 확인해 주세요. 최신 범위를 다시 승인해 주세요.");
+      const worktrees = await Promise.all(result.workspaces.map(async (workspace, index) => {
+        const path = join(plan.folder, workspace.path);
+        const branch = await git(path, "branch", "--show-current");
+        return { ...workspace, repositoryId: plan.targets[index].repositoryId, path, branch };
+      }));
+      return complete(operation, { taskId, phaseId, worktrees });
+    }
+    if (!recovering) {
+      const plan = await finishTarget(key, taskId, phaseId, input);
+      if (await dependencies.busy(plan)) return failure("작업 공간에서 진행 중인 구현을 먼저 마쳐 주세요.");
+    }
+    const pr = input.pr as ReviewBasis;
+    const target = { repository: pr.repository.toLowerCase(), number: pr.number };
+    const result = await executeFinishPr({
+      project, id: taskId, phase: phaseId, target, expected: pr.head, approvedVersion: String(input.planVersion),
+      method: input.mergeMethod as "merge" | "squash" | "rebase",
+    }, {
+      operationId: operation.operationId, base: pr.base, baseRef: pr.baseRef,
+      completionVersion: String(input.completionVersion), resumeOnly: recovering,
+      completed: async (finish: FinishRecord) => complete(operation, {
+        taskId, phaseId, pr: target, mergeCommit: finish.pulls.find(pull =>
+          pull.repository === target.repository && pull.number === target.number)?.merge,
+        merged: finish.pulls.length, required: finish.required, map: finish.map, cleanup: "completed",
+        taskCompleted: true, task: finish.task,
+      }),
+    });
+    if (operation.result?.taskCompleted) return;
+    if (result.status === "merge_pending" || result.status === "awaiting_world_map") {
+      operation.result = { taskId, phaseId, ...result };
+      await notify(operation);
+      return;
+    }
+    if (result.status === "pending" && "reason" in result && result.reason) {
+      operation.result = { taskId, phaseId, pr: target, ...result, cleanup: "preserved", taskCompleted: false };
+      if (!("mergeCommit" in result) || !result.mergeCommit) {
+        operation.status = "failed";
+        operation.error = result.reason;
+      }
+      return notify(operation);
+    }
+    await complete(operation, { taskId, phaseId, pr: target, ...result,
+      cleanup: "phaseCompleted" in result && result.phaseCompleted ? "phase_completed" : "waiting_for_other_prs", taskCompleted: false });
+  }
+
+  function run(operation: Operation, recovering = false) {
+    if (jobs.has(operation.operationId) || stopping) return;
+    const job = execute(operation, recovering).catch(async error => {
+      if (operation.status === "succeeded") return;
+      operation.status = "failed";
+      operation.error = safeError(error);
+      await notify(operation);
+    }).catch(() => console.error("World Map MCP 실행 결과를 저장하지 못했습니다.")).finally(() => jobs.delete(operation.operationId));
+    jobs.set(operation.operationId, job);
+  }
+
+  function expire(operation: Operation) {
+    if ((operation.status === "awaiting_approval" || (operation.kind === "show_code_flow" && operation.status === "running")) &&
+        operation.expiresAt !== undefined && operation.expiresAt <= Date.now()) {
+      operation.status = "expired";
+      void notify(operation).catch(() => console.error("World Map 승인 만료를 저장하지 못했습니다."));
+    }
+    return viewOf(operation);
+  }
+
+  function snapshot(viewId: string): MapViewSnapshot {
+    const view = state.views[viewId];
+    return {
+      viewId, selection: view.selection, selectionRevision: view.selectionRevision, flow: view.flow, flowOperationId: view.flowOperationId,
+      connected: alreadyConnected(viewId),
+      operations: state.operations.filter(op => op.viewId === viewId).slice(-30).map(op => ({
+        ...expire(op),
+        ...(op.kind === "show_code_flow" && op.status === "running" ? { flow: { ...record(op.input.flow), publications: op.input.publications } } : {}),
+      })),
+    };
+  }
+
+  return {
+    authenticate(header: unknown) {
+      if (typeof header !== "string" || !exact(header, "Bearer " + secret)) throw new RequestError(403, "World Map MCP 연결을 확인해 주세요.");
+    },
+    async publish(address: string) {
+      origin = address;
+      await writeFinishFile(join(directory, "server.json"), { port: Number(new URL(origin).port), secret });
+      for (const operation of state.operations) {
+        if (operation.status === "running" && operation.kind !== "show_code_flow") run(operation, true);
+      }
+    },
+    async close() {
+      stopping = true;
+      await Promise.allSettled([...jobs.values(), writes]);
+      await release();
+    },
+    async tool(name: unknown, argumentsValue: unknown, clientSession: unknown) {
+      const client = required(clientSession, idPattern);
+      if (typeof name !== "string") throw new RequestError(400, "World Map 도구 이름을 확인해 주세요.");
+      const validate = validators.get(name);
+      if (!validate) throw new RequestError(404, "World Map 도구를 찾을 수 없습니다.");
+      const input = record(argumentsValue);
+      if (!validate(input).valid) throw new RequestError(400, "World Map 도구 입력 형식을 확인해 주세요.");
+      if (name === "open_world_map") {
+        if (input.connectionId !== undefined) {
+          const { link } = connection(input);
+          return openResult(link);
+        }
+        const requestId = String(input.requestId);
+        const previous = state.links.find(link => link.client === client && link.requestId === requestId);
+        if (previous) {
+          if (previous.targetView !== input.reuseViewId) return failure("같은 요청의 탭을 변경할 수 없습니다.");
+          return openResult(previous);
+        }
+        const viewId = input.reuseViewId === undefined ? undefined : String(input.reuseViewId);
+        if (viewId && (!state.views[viewId] || (leases.get(viewId)?.expiresAt ?? 0) <= Date.now())) {
+          return failure("재사용할 World Map 탭을 다시 확인해 주세요.");
+        }
+        if (viewId && alreadyConnected(viewId)) return failure("이 탭은 이미 다른 연결을 갖고 있습니다. 현재 연결을 사용하거나 새 탭을 열어 주세요.");
+        state.links = state.links.filter(link => link.connected || link.expiry + viewLife > Date.now());
+        const link: Link = { id: randomUUID(), client, requestId, targetView: viewId, viewId, connected: false, expiry: Date.now() + linkLife, run: runId };
+        state.links.push(link);
+        await save();
+        return openResult(link);
+      }
+      const { link, view, viewId } = connection(input);
+      if (name === "get_operation_status") {
+        const operation = state.operations.find(op => op.operationId === input.operationId && op.connectionId === link.id);
+        if (!operation) throw new RequestError(404, "이 연결에서 실행한 World Map 요청을 찾을 수 없습니다.");
+        if (operation.status === "running" && operation.kind === "finish_pr" && operation.result && Date.now() - operation.touched >= 2_000) {
+          run(operation, true);
+        }
+        return expire(operation);
+      }
+      if (name === "read_selected_task") return readTask(view);
+      if (name === "read_selected_pr") return readPull(view, input);
+      if (name === "create_task_plan") {
+        selectionVersion(view, input.selectionRevision);
+        const current = catalog();
+        const result = await createTaskPlan(current.root, input.task, input.phases, new Set(dependencies.repositories().map(repo => repo.id)));
+        const taskFolder = join(current.root, result.key);
+        if (result.created && view.selectionRevision === input.selectionRevision) {
+          view.selection = { taskId: result.id };
+          view.selectionRevision++;
+          await save();
+          dependencies.changed(viewId);
+        }
+        return { ...result, taskId: result.id, taskFolder,
+          phaseFiles: (record(input.task).phases as { id: string; file: string }[]).map(phase => ({ phaseId: phase.id, path: join(taskFolder, phase.file) })) };
+      }
+      if (name === "prepare_task" || name === "finish_pr" || name === "show_code_flow") {
+        return makeOperation(input, name, link, view, viewId);
+      }
+      throw new RequestError(404, "World Map 도구를 찾을 수 없습니다.");
+    },
+    async browser(input: ToolInput) {
+      const action = input.action;
+      const documentId = required(input.documentId, idPattern);
+      if (action === "create") {
+        const id = randomUUID();
+        const token = randomBytes(32).toString("hex");
+        state.views[id] = { credential: digest(token), selection: null, selectionRevision: 0, touched: Date.now() };
+        leases.set(id, { documentId, expiresAt: Date.now() + leaseLife });
+        await save();
+        return { token, ...snapshot(id) };
+      }
+      const viewId = required(input.viewId, idPattern);
+      const token = required(input.token, tokenPattern);
+      const view = state.views[viewId];
+      if (!view || !exact(view.credential, digest(token))) throw new RequestError(403, "이 탭의 World Map 연결을 다시 확인해 주세요.");
+      const lease = leases.get(viewId);
+      if (lease && lease.documentId !== documentId && lease.expiresAt > Date.now()) {
+        return failure("이 World Map 탭은 다른 창에서 열려 있습니다.");
+      }
+      if (action === "release") {
+        if (lease?.documentId === documentId) leases.delete(viewId);
+        return {};
+      }
+      leases.set(viewId, { documentId, expiresAt: Date.now() + leaseLife });
+      view.touched = Date.now();
+      if (action === "claim") {
+        const pairing = required(input.pairing, tokenPattern);
+        const link = state.links.find(item => item.run === runId && exact(linkToken(item.id), pairing));
+        if (!link || (!link.connected && link.expiry < Date.now()) || (link.viewId && link.viewId !== viewId)) {
+          return failure("연결 주소가 만료됐거나 다른 탭에 지정됐습니다. 대화에서 World Map을 다시 열어 주세요.");
+        }
+        if (!link.connected) {
+          if (alreadyConnected(viewId)) return failure("이미 연결된 World Map 탭은 새 연결에서 가져올 수 없습니다.");
+          link.viewId = viewId;
+          link.connected = true;
+          await save();
+          dependencies.changed(viewId);
+        }
+      } else if (action === "select") {
+        if (view.selectionRevision !== input.selectionRevision) return snapshot(viewId);
+        const selection = selectionFrom(input.selection);
+        if (canonical(selection) !== canonical(view.selection)) {
+          view.selection = selection;
+          view.selectionRevision++;
+          await save();
+        }
+      } else if (action === "dismiss_flow") {
+        if (view.flow && view.flowOperationId === input.operationId) {
+          delete view.flow;
+          delete view.flowOperationId;
+          await save();
+        }
+      } else if (action === "approve" || action === "decline" || action === "rendered") {
+        const operation = state.operations.find(item => item.operationId === input.operationId && item.viewId === viewId);
+        if (!operation) throw new RequestError(404, "이 탭의 실행 요청을 확인해 주세요.");
+        expire(operation);
+        if (action === "rendered") {
+          if (operation.kind !== "show_code_flow" || operation.status !== "running") return snapshot(viewId);
+          if (view.selectionRevision !== operation.selectionRevision || typeof input.error === "string") {
+            operation.status = "failed";
+            operation.error = typeof input.error === "string" ? input.error.slice(0, 512) : "지도에 표시할 대상이 바뀌었습니다.";
+            await notify(operation);
+          } else {
+            view.flow = { ...record(operation.input.flow), publications: operation.input.publications };
+            view.flowOperationId = operation.operationId;
+            await complete(operation, { title: operation.title, nodes: Number(input.nodes), connections: Number(input.connections) });
+          }
+        } else if (operation.status === "awaiting_approval") {
+          if (action === "decline") operation.status = "rejected";
+          else if (input.selectionRevision !== view.selectionRevision || view.selectionRevision !== operation.selectionRevision) {
+            operation.status = "failed";
+            operation.error = "탭에서 선택한 작업이 바뀌었습니다. 최신 대상을 다시 승인해 주세요.";
+          } else operation.status = "running";
+          await notify(operation);
+          if (operation.status === "running") run(operation);
+        }
+      } else if (action !== "snapshot") throw new RequestError(400, "World Map 탭 요청을 확인해 주세요.");
+      return snapshot(viewId);
+    },
+  };
+}

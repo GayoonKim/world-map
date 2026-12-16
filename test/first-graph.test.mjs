@@ -2183,7 +2183,9 @@ test("웹 프로젝트 대화의 계획 저장 뒤 해당 작업에 전용 Codex
   const page = await browser.newPage();
   page.setDefaultTimeout(8_000);
   let navigations = 0;
-  page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   await page.goto(server.url);
   const endpoint = await chatEndpoint(server, page);
   const independent = endpoint.base !== endpoint.origin;
@@ -2795,7 +2797,9 @@ test("TypeScript 호출 지도에서 검색과 원문을 열고 저장과 삭제
   page.setDefaultTimeout(8_000);
   let navigations = 0;
   const errors = [];
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(server.url);
   const map = page.locator("#world-map");
@@ -2920,7 +2924,9 @@ test("TypeScript 객체 메서드의 호출 대상을 찾아 검색과 저장을
   page.setDefaultTimeout(8_000);
   let navigations = 0;
   const errors = [];
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(server.url);
   const map = page.locator("#world-map");
@@ -3028,7 +3034,9 @@ test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 �
   page.setDefaultTimeout(8_000);
   let navigations = 0;
   const errors = [];
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   page.on("pageerror", error => errors.push(error.message));
   await page.goto(server.url);
   const screenshots = process.env.WORLDMAP_JS_CALL_QA_DIR;
@@ -3126,7 +3134,9 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   after.unshift(() => browser.close());
   const page = await browser.newPage({ baseURL: server.url });
   let navigations = 0;
-  page.on("framenavigated", (frame) => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   await page.goto(server.url);
   const map = page.getByRole("region", { name: "코드 그래프" });
   const lines = page.locator("#map-relations li");
@@ -3786,8 +3796,8 @@ async function startBrowserFixture(fixture, { environment, startProxy } = {}) {
   const url = proxy?.url ?? server.url;
   const page = await browser.newPage({ baseURL: url, viewport: { width: 1440, height: 900 } });
   let topLevelLoads = 0;
-  page.on("framenavigated", (frame) => {
-    if (frame === page.mainFrame()) topLevelLoads++;
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) topLevelLoads++;
   });
   await page.goto(url);
   addRepository(server.url, fixture.repository);
@@ -3962,7 +3972,9 @@ test("World Map 재실행 뒤 같은 탭의 기본 그래프를 복원하고 기
   const page = await browser.newPage({ baseURL: server.url });
   page.setDefaultTimeout(9_000);
   let navigations = 0;
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   await page.goto(server.url);
   addRepository(server.url, repository);
   await focusCaller(page);
@@ -5036,7 +5048,9 @@ test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱�
     if (legacyRoutes.includes(path)) legacyRequests.push(path);
   });
   let navigations = 0;
-  page.on("framenavigated", frame => { if (frame === page.mainFrame()) navigations++; });
+  page.on("request", request => {
+    if (request.isNavigationRequest() && request.frame() === page.mainFrame()) navigations++;
+  });
   await page.goto(server.url);
   await page.locator("[data-search-repository]").filter({ hasText: /^frontend$/ }).click();
   const dialog = page.getByRole("dialog", { name: "코드 원문" });
@@ -5294,7 +5308,9 @@ console.log(JSON.stringify({ data: { repository: { pullRequest: {
   await panel.getByText("계획이나 PR의 최신 기준이 바뀌어 다시 검증해야 합니다.").waitFor();
   assert.deepEqual(await page.locator("#task-list .task-row-status").allTextContents(), ["검증 보류"]);
   assert.equal((await page.request.get(reviewRoute)).status(), 409);
-  assert.equal(page.url(), server.url + "/");
+  const address = new URL(page.url());
+  assert.equal(address.origin + address.pathname, server.url + "/");
+  assert.match(address.hash, /^#wmView=[a-f0-9-]{36}$/);
   await assert.rejects(access(writes), { code: "ENOENT" });
 });
 

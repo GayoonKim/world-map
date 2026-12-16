@@ -5,6 +5,7 @@ import { showChat } from "./chat-browser.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
 import { showTaskPreviews, type ReviewSourceTarget } from "./task-browser.js";
 import { connectTaskTools } from "./task-mcp-browser.js";
+import { connectMcpView } from "./mcp-browser.js";
 import type { TaskItem } from "./plan.js";
 import { showWorldMap } from "./world-map-browser.js";
 
@@ -672,7 +673,7 @@ function connectGraph(events: EventTarget): void {
       previousRun = run;
       events.dispatchEvent(new CustomEvent("open", { detail: { restarted, reconnected } }));
     });
-    for (const name of ["repository", "tasks", "chat", "remote-completion"]) {
+    for (const name of ["repository", "tasks", "chat", "remote-completion", "mcp-view"]) {
       stream.addEventListener(name, (event: MessageEvent<string>) => {
         if (source === stream && verified) events.dispatchEvent(new MessageEvent(name, { data: event.data }));
       });
@@ -698,10 +699,9 @@ showSidebarTabs();
 const currentPublications = () => Object.fromEntries(view.repositories.flatMap(({ repository, publication }) =>
   publication ? [[repository.id, publication]] : []));
 const selectChat = showChat(events, graphFetch, currentPublications, () => reviewContext());
-const { updateTaskRepositories, reviewContext, readSelectedTask, readSelectedPull } =
+const { updateTaskRepositories, reviewContext, readSelectedTask, readSelectedPull, mapSelection, restoreMapSelection, showMcpMap } =
   showTaskPreviews(events, selectChat, graphFetch, openRelatedCode);
-function renderFlow(delivery: ChatFlowDelivery, openMap = false): ResolvedFlowGraph {
-  const resolved = resolveFlowGraph(view, delivery);
+function renderFlow(delivery: ChatFlowDelivery, openMap = false, resolved = resolveFlowGraph(view, delivery)): ResolvedFlowGraph {
   const publications = flowPublications();
   const previous = activeFlow?.graph;
   const retained = delivery.result.overview?.followUp && activeFlow?.publications === publications
@@ -718,7 +718,7 @@ function renderFlow(delivery: ChatFlowDelivery, openMap = false): ResolvedFlowGr
     const changed = !previous || topology(previous) !== topology(flow);
     const presentationChanged = flow.presentation?.summarized && JSON.stringify(previous?.presentation) !== JSON.stringify(flow.presentation);
     const boundariesChanged = JSON.stringify(previous?.boundaries) !== JSON.stringify(flow.boundaries);
-    const displayChanged = changed || presentationChanged || boundariesChanged || (openMap && previous?.title !== flow.title);
+    const displayChanged = changed || presentationChanged || boundariesChanged || previous?.title !== flow.title;
     if (displayChanged || retained) {
       activeFlow = retained && activeFlow
         ? { ...activeFlow, followUpDelivery: delivery, graph: flow }
@@ -744,6 +744,26 @@ connectTaskTools(graphFetch, {
     const flow = renderFlow({ result, publications: currentPublications() }, true);
     if (!flow.nodes.length) throw new Error("현재 코드 지도에서 흐름의 시작점을 찾을 수 없습니다.");
     return { title: flow.title, nodes: flow.nodes.length, connections: flow.connections.length, boundaries: flow.boundaries };
+  },
+});
+connectMcpView(graphFetch, events, {
+  selection: mapSelection,
+  restore: restoreMapSelection,
+  showFlow(input, restoring) {
+    const saved = input.publications as Record<string, string> | undefined;
+    const current = currentPublications();
+    if (!saved || Object.entries(saved).some(([repository, publication]) =>
+      !current[repository] || (!restoring && current[repository] !== publication))) return;
+    const result = parseFlowResult(input, crypto.randomUUID());
+    if (!result) throw new Error("흐름의 시작점과 코드 위치를 확인해 주세요.");
+    const delivery = { result, publications: saved };
+    const resolved = resolveFlowGraph(view, delivery);
+    if (!resolved.nodes.length || (restoring && resolved.boundaries.length)) {
+      throw new Error("현재 코드 지도에서 흐름의 위치와 연결을 다시 확인해 주세요.");
+    }
+    const flow = renderFlow(delivery, false, resolved);
+    showMcpMap();
+    return { nodes: flow.nodes.length, connections: flow.connections.length };
   },
 });
 events.addEventListener("task-selected", () => closeNodeSource(false));

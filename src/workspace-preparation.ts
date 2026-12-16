@@ -343,6 +343,10 @@ export function workspacePreparation(
       if (planVersion !== plan.planVersion) throw new RequestError(409, "검토한 뒤 계획이 바뀌었습니다. 최신 계획을 확인하고 다시 승인해 주세요.");
       return approve(plan, getPlan);
     },
+    async wait(plan: PreparationPlan) {
+      await Promise.all(workspaces(plan).map(path => running.get(path)));
+      return view(plan);
+    },
     async close() { await Promise.allSettled(new Set(running.values())); },
   };
 }

@@ -69,6 +69,7 @@ export interface TaskCatalog {
   readonly root: string;
   list(): TaskList;
   preview(task: string, listRevision: number): TaskPreview;
+  linkedPulls(key: string, id: string, phaseId?: string): PullRequestReference[];
   preparation(key: string, id: string, phaseId?: string): Promise<PreparationPlan>;
   refreshPullReviews(): Promise<void>;
   review(key: string, id: string, ref: PullRequestReference): Promise<{ review: ReviewAssessment; prepared: PreparationPlan; planVersion: string } | undefined>;
@@ -647,6 +648,10 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       if (phaseId !== undefined && !entry.plan.phases.some(phase => phase.id === phaseId)) return;
       return { key, id, folder: join(root, key), phaseId, delivery: entry.plan.delivery,
         planVersion: entry.planVersion, phaseVersions: entry.phaseVersions };
+    },
+    linkedPulls(key, id, phaseId) {
+      const entry = entries.get(key);
+      return entry?.plan?.id === id ? references(entry, phaseId) : [];
     },
     preview(key, listRevision) {
       if (listRevision !== publishedRevision) return { stale: true };

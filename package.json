@@ -28,9 +28,10 @@
     "prepack": "npm run build",
     "start": "node dist/server.js",
     "repo:add": "node scripts/add-repository.mjs",
-    "test": "npm run build && node --test test/check-staged.test.mjs test/flow-graph.test.mjs test/first-graph.test.mjs test/pr-review.test.mjs test/npm-pack.test.mjs test/pull-query-queue.test.mjs test/remote-sync.test.mjs test/finish-pr.test.mjs"
+    "test": "npm run build && node --test test/check-staged.test.mjs test/flow-graph.test.mjs test/first-graph.test.mjs test/pr-review.test.mjs test/npm-pack.test.mjs test/pull-query-queue.test.mjs test/remote-sync.test.mjs test/finish-pr.test.mjs test/mcp.test.mjs"
   },
   "dependencies": {
+    "@modelcontextprotocol/sdk": "1.29.0",
     "chokidar": "4.0.3",
     "ignore": "7.0.5",
     "koffi": "3.3.8",

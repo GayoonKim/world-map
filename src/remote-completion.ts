@@ -754,7 +754,17 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     });
   }, pullPollingMilliseconds).unref();
 
+  function checkPreparation(plan: PreparationPlan) {
+    const { key, id } = plan;
+    if ([...active.values()].some(({ record }) => record.key === key && record.id === id &&
+        (record.state === "cleaning" || record.state === "files") &&
+        (record.phaseId === undefined || plan.targets.some(target => target.phaseId === record.phaseId)))) {
+      throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
+    }
+  }
+
   const api = {
+    checkPreparation,
     prepare(key: string, id: string, request: string) {
       const target = catalog()?.chatTarget(key, id);
       if (!target || !target.planVersion) return;
@@ -773,11 +783,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     },
     checkImplementation(plan: PreparationPlan, phaseId: string | undefined, request?: string) {
       const { key, id, planVersion } = plan;
-      if ([...active.values()].some(({ record }) => record.key === key && record.id === id &&
-          (record.state === "cleaning" || record.state === "files") &&
-          (record.phaseId === undefined || plan.targets.some(target => target.phaseId === record.phaseId)))) {
-        throw new RequestError(409, "이 작업의 마무리 상태를 먼저 확인해 주세요.");
-      }
+      checkPreparation(plan);
       if (request === undefined && phaseId === undefined && plan.targets.every(target => target.phaseId === undefined)) return;
       const ticket = request === undefined ? undefined : tickets.get(request);
       const reviewed = phaseId === undefined ? ticket?.planVersion : ticket?.phaseVersions?.get(phaseId);
@@ -942,7 +948,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   };
   return {
     ...api,
-    async advance(key: string, id: string, request: string) {
+    async advance(key: string, id: string, request: string, phaseId?: string) {
       if (!dependencies.suppliedPull) throw new Error("로컬 마무리 실행을 확인해 주세요.");
       const parent = await load(key, id);
       if (parent?.state === "completed") return { completed: true };
@@ -960,7 +966,8 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         if (job.error) return { completed: false, error: job.error, removing: job.record.state === "cleaning" || job.record.state === "files" };
       }
       const current = active.get(slot(key, id))?.record;
-      return { completed: current?.state === "completed", removing: current?.state === "cleaning" || current?.state === "files" };
+      return { completed: current?.state === "completed", removing: current?.state === "cleaning" || current?.state === "files",
+        phaseCompleted: phaseId !== undefined && active.get(slot(key, id, phaseId))?.record.state === "completed" };
     },
   };
 }

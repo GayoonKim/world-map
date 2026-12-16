@@ -1,3 +1,4 @@
+import type { MapSelection } from "./mcp-contract.js";
 import { showFloatingWindow } from "./source-window-browser.js";
 import type { CompletedTask, PhasePreview, TaskItem, TaskList, TaskPreview,
   TaskReview, TaskReviewAlternative } from "./plan.js";
@@ -129,6 +130,7 @@ export function showTaskPreviews(
   let repositoryNames = new Map<string, string>();
   let selected: TaskItem | undefined;
   let selectedPhase: string | undefined;
+  let viewingMcpMap = false;
   let listRequest = 0;
   let previewRequest = 0;
   const cache = new Map<string, { revision: number; preview: TaskPreview }>();
@@ -151,6 +153,7 @@ export function showTaskPreviews(
       panel.hidden = !active;
       if (active) panel.prepend(notice, spinner);
     }
+    contextChanged();
   }
 
   function setTabHidden(tab: HTMLButtonElement, hidden: boolean): void {
@@ -431,6 +434,7 @@ export function showTaskPreviews(
         highlightedContext = active ? selectionFor(task, review) : undefined;
         article.toggleAttribute("data-highlighted", active);
         highlight.setAttribute("aria-pressed", String(active));
+        contextChanged();
       });
       article.addEventListener("click", event => {
         if (event.target instanceof Element && event.target.closest("a, button")) return;
@@ -650,6 +654,7 @@ export function showTaskPreviews(
   }
 
   function close(): void {
+    viewingMcpMap = false;
     selected = undefined;
     selectedPhase = undefined;
     highlightedReview = highlightedContext = undefined;
@@ -661,9 +666,11 @@ export function showTaskPreviews(
     map.setAttribute("aria-labelledby", "map-heading");
     listView();
     showCompletion();
+    contextChanged();
   }
 
   function selectConversation(task: TaskItem, phaseId?: string): void {
+    viewingMcpMap = false;
     const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
     showTab(planTab);
     open(task, phaseId);
@@ -678,15 +685,17 @@ export function showTaskPreviews(
     }
     selected = task;
     selectedPhase = phaseId;
+    contextChanged();
     const key = taskViewKey(task);
     const cached = cache.get(key);
     const current = !task.error && cached?.revision === catalog.revision;
     selectChat(task, current ? cached.preview.planVersion : undefined, phaseId);
     const number = ++previewRequest;
     completionWindow.cancelDrag();
-    base.hidden = true;
-    taskMap.hidden = back.hidden = false;
-    map.setAttribute("aria-labelledby", "task-title");
+    base.hidden = !viewingMcpMap;
+    taskMap.hidden = viewingMcpMap;
+    back.hidden = false;
+    map.setAttribute("aria-labelledby", viewingMcpMap ? "map-heading" : "task-title");
     get("task-title").textContent = task.title;
     listView();
     showPlan();
@@ -800,10 +809,51 @@ export function showTaskPreviews(
     return { selected: { task: { key: task.key, id: task.id, title: task.title }, planVersion: preview.planVersion, review } };
   }
 
+  function contextChanged() {
+    queueMicrotask(() => events.dispatchEvent(new Event("mcp-selection")));
+  }
+
+  function mapSelection(): MapSelection {
+    if (!selected?.id) return null;
+    const pr = activeTab === prTab && highlightedContext ?
+      { repository: highlightedContext.repository, number: highlightedContext.number } : undefined;
+    return { taskId: selected.id, phaseId: selectedPhase, pr };
+  }
+
+  async function restoreMapSelection(selection: MapSelection) {
+    if (!selection) return;
+    const before = previewRequest;
+    if (!catalog.tasks.some(item => item.id === selection.taskId)) await refresh();
+    if (before !== previewRequest) return;
+    const task = catalog.tasks.find(item => item.id === selection.taskId);
+    if (task) {
+      selectConversation(task, task.phases.some(phase => phase.id === selection.phaseId) ? selection.phaseId : undefined);
+      if (selection.pr && !selectedPhase) {
+        const preview = await currentPreview(task).catch(() => undefined);
+        const pr = selection.pr;
+        const matching = preview?.pullReviews?.find(pull => pull.repository === pr.repository && pull.number === pr.number);
+        if (matching && selected === task && !prTab.hidden) {
+          highlightedReview = JSON.stringify([taskViewKey(task), matching.repository, matching.number]);
+          highlightedContext = selectionFor(task, matching);
+          renderedPullReviews = "";
+          showPlan();
+          showTab(prTab);
+        }
+      }
+    }
+  }
+
+  function showMcpMap() {
+    viewingMcpMap = true;
+    base.hidden = false;
+    taskMap.hidden = true;
+    map.setAttribute("aria-labelledby", "map-heading");
+  }
+
   const updateTaskRepositories = (names: Map<string, string>) => {
     if (names.size === repositoryNames.size && Array.from(names).every(([id, name]) => repositoryNames.get(id) === name)) return;
     repositoryNames = names;
     listView();
   };
-  return { updateTaskRepositories, reviewContext, readSelectedTask, readSelectedPull };
+  return { updateTaskRepositories, reviewContext, readSelectedTask, readSelectedPull, mapSelection, restoreMapSelection, showMcpMap };
 }

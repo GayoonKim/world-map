@@ -18,9 +18,10 @@ export type FinishRecord = {
   id: string;
   request: string;
   attempt: string;
+  operationId?: string;
   version: string;
   scopes: Record<string, { plan: string; completion: string; pulls: string[] }>;
-  approvals: Record<string, { head: string; branch: string; completion: string }>;
+  approvals: Record<string, { head: string; branch: string; completion: string; attempted?: boolean }>;
   pulls: MergedPull[];
   required: number;
   map: Record<string, string[]>;
@@ -49,7 +50,7 @@ async function directory(path: string, create: boolean): Promise<boolean> {
   return true;
 }
 
-export async function readFinishFile<T>(path: string): Promise<T | undefined> {
+export async function readFinishFile<T>(path: string, maxBytes = 1_048_576): Promise<T | undefined> {
   if (!await directory(dirname(path), false)) return;
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
@@ -57,7 +58,7 @@ export async function readFinishFile<T>(path: string): Promise<T | undefined> {
   if (!file) return;
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.size > 1_048_576) throw new Error("PR 마무리 기록을 확인해 주세요.");
+    if (!info.isFile() || info.size > maxBytes) throw new Error("PR 마무리 기록을 확인해 주세요.");
     return JSON.parse(await file.readFile("utf8")) as T;
   } finally { await file.close(); }
 }

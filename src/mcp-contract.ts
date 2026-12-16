@@ -1,0 +1,135 @@
+const identifier = { type: "string", minLength: 1 };
+const strings = { type: "array", items: identifier };
+export const commonPlan = {
+  type: "object",
+  required: ["schemaVersion", "id", "title", "workspaces", "phases", "review"],
+  properties: {
+    schemaVersion: { type: "integer", const: 2 },
+    id: { ...identifier, description: "계획의 고정 작업 ID. 같은 요청을 재시도할 때 유지합니다." },
+    title: identifier,
+    workspaces: { type: "array", items: { type: "object", required: ["id", "repositoryId", "path"], properties: {
+      id: identifier, repositoryId: identifier, path: { ...identifier, description: "작업 폴더 기준 상대 경로" },
+    } } },
+    implementation: { type: "array", items: { type: "object", required: ["workspace", "baseCommit"], properties: {
+      workspace: identifier, baseCommit: { ...identifier, description: "실제 확인한 Git 기준 커밋의 전체 ID" },
+    } } },
+    delivery: { type: "string", enum: ["shared", "separate"] },
+    phases: { type: "array", minItems: 1, items: { type: "object", required: ["id", "title", "file"], properties: {
+      id: identifier, title: identifier, file: { ...identifier, pattern: "^worldmap-plan-[A-Za-z0-9_-]+\\.json$" },
+      dependsOn: strings,
+    } } },
+    review: { type: "object", required: ["change", "approach", "examples", "acceptance"], properties: {
+      problem: identifier, intent: identifier, change: identifier,
+      approach: { type: "object", required: ["technology", "method", "reason"], properties: {
+        technology: identifier, method: identifier, reason: identifier,
+      } },
+      examples: { ...strings, minItems: 1 }, acceptance: { ...strings, minItems: 1 },
+    } },
+  },
+};
+export const phasePlan = {
+  type: "object",
+  required: ["id", "summary", "changes"],
+  properties: {
+    id: identifier,
+    summary: { ...identifier, description: "이 단계의 변경 범위와 수정할 파일 또는 모듈" },
+    workspaces: strings,
+    changes: { type: "array", items: { type: "object", required: ["id", "reason"], properties: {
+      id: identifier, reason: identifier,
+    } } },
+    tests: { type: "array", items: { type: "object", required: ["name", "steps", "expected"], properties: {
+      name: identifier, steps: identifier, expected: identifier,
+    } } },
+  },
+};
+const flowLocation = {
+  type: "object", required: ["repository", "path"], properties: {
+    repository: { ...identifier, description: "World Map에 등록된 저장소 ID" },
+    path: { ...identifier, description: "저장소 기준 소스 파일 경로" },
+    symbol: identifier,
+    line: { type: "integer", minimum: 1 },
+  },
+};
+const flowSegment = {
+  type: "object", required: ["kind", "from", "to"], properties: {
+    kind: { type: "string", enum: ["call", "request", "response"] },
+    from: flowLocation, to: flowLocation, label: identifier,
+    request: flowLocation, route: flowLocation,
+    requestSegment: { type: "integer", minimum: 0, description: "응답에 대응하는 앞선 요청의 0부터 시작하는 위치" },
+  },
+};
+
+export const flowInput = {
+  type: "object", required: ["title", "start"], additionalProperties: false,
+  properties: { title: identifier, start: flowLocation, end: flowLocation,
+    references: { type: "array", items: flowLocation, maxItems: 48 },
+    segments: { type: "array", items: flowSegment, minItems: 1, maxItems: 48 },
+  },
+};
+
+const id = { type: "string", minLength: 1, maxLength: 180 };
+const uuid = { type: "string", pattern: "^[a-f0-9]{8}(-[a-f0-9]{4}){3}-[a-f0-9]{12}$" };
+const version = { type: "string", pattern: "^[a-f0-9]{64}$" };
+const head = { type: "string", pattern: "^[a-f0-9]{40}$" };
+const pr = {
+  repository: { type: "string", pattern: "^[a-zA-Z0-9-]+/(?!\\.{1,2}$)[a-zA-Z0-9_.-]+$", maxLength: 200 },
+  number: { type: "integer", minimum: 1, maximum: Number.MAX_SAFE_INTEGER },
+};
+function object(properties: Record<string, unknown>, required = Object.keys(properties)) {
+  return { type: "object" as const, properties, required, additionalProperties: false };
+}
+const request = { requestId: uuid };
+const connection = { connectionId: uuid };
+const selection = { ...connection, selectionRevision: { type: "integer", minimum: 0 } };
+const execution = { ...request, ...selection, taskId: id, planVersion: version };
+function tool(name: string, description: string, inputSchema: ReturnType<typeof object>, readOnly = false, destructive = false) {
+  return { name, description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: destructive } };
+}
+export const worldMapTools = [
+  tool("open_world_map",
+    "대화에 연결할 World Map을 엽니다. 새 호출에 UUID requestId를 사용하고, 이미 연결된 탭은 connectionId로 재사용합니다. 이미 열린 미연결 탭을 재사용하려면 브라우저에서 사용자가 가리킨 탭의 URL에서 wmView 값을 읽고 reuseViewId로 지정하세요. awaiting_tab이면 반환한 URL을 앱의 내장 브라우저로 엽니다. 재사용할 때는 기존 탭에서 fragment만 바꿉니다. 같은 requestId로 다시 조회해 connected를 확인하세요. 주소에서 fragment가 지워지는 것은 정상 동작입니다.",
+    object({ ...request, ...connection, reuseViewId: uuid }, ["requestId"])),
+  tool("read_selected_task", "연결된 World Map 탭의 선택과 최신 작업 또는 단계 계획을 읽습니다.",
+    object(connection), true),
+  tool("read_selected_pr", "탭에서 강조한 PR이나 선택한 작업에 이미 연결한 PR의 검토와 승인에 필요한 최신 식별값을 읽습니다.",
+    object({ ...connection, pr: object(pr) }, ["connectionId"]), true),
+  tool("create_task_plan", "사용자가 합의한 설계의 세부 계획 작성을 요청하면 공통 계획과 전체 단계 계획을 저장합니다.",
+    object({ ...selection, task: commonPlan, phases: { type: "array", minItems: 1, items: phasePlan } })),
+  tool("show_code_flow", "원문에서 확인한 코드 위치와 연결을 이 World Map 탭의 지도에 표시합니다. 저장소별 publication을 먼저 읽어 주세요.",
+    object({ ...selection, ...request, publications: { type: "object", minProperties: 1, additionalProperties: id }, flow: flowInput })),
+  tool("prepare_task", "선택한 단계의 전용 작업 공간을 준비하도록 연결한 탭에 승인을 요청합니다. 결과는 get_operation_status에서 확인합니다.",
+    object({ ...execution, phaseId: id })),
+  tool("finish_pr", "검토한 PR의 병합과 정리를 연결한 탭에 승인 요청합니다. 결과는 get_operation_status에서 확인합니다.",
+    object({ ...execution, phaseId: id, completionVersion: version, pr: object({ ...pr, head, base: head, baseRef: id }),
+      mergeMethod: { type: "string", enum: ["merge", "squash", "rebase"] } },
+    [...Object.keys(execution), "completionVersion", "pr", "mergeMethod"]), false, true),
+  tool("get_operation_status", "연결한 탭에서 요청한 작업의 승인, 실행 및 최종 결과를 조회합니다.",
+    object({ ...connection, operationId: uuid }), true),
+];
+
+export type MapSelection = {
+  taskId: string;
+  phaseId?: string;
+  pr?: { repository: string; number: number };
+} | null;
+
+export type MapOperation = {
+  operationId: string;
+  kind: "prepare_task" | "finish_pr" | "show_code_flow";
+  status: "awaiting_approval" | "running" | "rejected" | "expired" | "failed" | "succeeded";
+  title: string;
+  details: string[];
+  expiresAt?: number;
+  result?: Record<string, unknown>;
+  error?: string;
+};
+
+export type MapViewSnapshot = {
+  viewId: string;
+  selectionRevision: number;
+  selection: MapSelection;
+  connected: boolean;
+  operations: MapOperation[];
+  flow?: Record<string, unknown>;
+  flowOperationId?: string;
+};
