@@ -3982,7 +3982,7 @@ test("첫 지도에서 자동 감시가 끝나면 수동 재시도와 감시 공
 
   await retry.click();
   await retry.waitFor({ state: "hidden" });
-  const duplicate = await page.request.post("/api/retry", { headers: { Origin: server.url } });
+  const duplicate = await page.request.post(`${server.url}/api/retry`, { headers: { Origin: server.url } });
   assert.equal(duplicate.status(), 202, "시도 사이에 도착한 중복 요청도 같은 복구에 합쳐야 한다.");
   await retry.waitFor({ state: "visible", timeout: 12_000 });
   assert.equal((await readFile(gate, "utf8")).trim().split("\n").length, 9, "수동 요청은 즉시 한 번과 추가 세 번을 시도한다.");
