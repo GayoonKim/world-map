@@ -79,19 +79,18 @@ export function isSourceRule(path: string): boolean {
 }
 
 // Chokidar는 경로를 열기 전에 동기 함수에서 감시 제외 여부를 확인한다.
-function readWatchRules(root: string, filename: string): Ignore | undefined {
-  const rules = createIgnore({ ignorecase: false });
+function readWatchRuleText(root: string, filename: string): string | null | undefined {
   try {
     const file = openSync(filename, readFlags);
     try {
       if (isRegularInput(root, filename, realpathSync(filename), fstatSync(file), lstatSync(filename))) {
-        return rules.add(readFileSync(file, "utf8"));
+        return readFileSync(file, "utf8");
       }
     } finally {
       closeSync(file);
     }
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") return rules;
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return null;
   }
   // 읽을 수 없는 규칙은 분석 단계에서 오류로 보고하고 해당 범위의 감시는 제외한다.
   return undefined;
@@ -99,14 +98,21 @@ function readWatchRules(root: string, filename: string): Ignore | undefined {
 
 export function sourceWatchScope(root: string) {
   const folders = new Map<string, RuleLayer[] | undefined>();
-  const world = readWatchRules(root, join(root, ".worldmapignore"));
+  const ruleInputs = new Map<string, string | null | undefined>();
+  const world = readRules(join(root, ".worldmapignore"));
   const overrides = world ? [{ base: root, rules: world }] : [];
+
+  function readRules(filename: string): Ignore | undefined {
+    const text = readWatchRuleText(root, filename);
+    ruleInputs.set(filename, text);
+    return text === undefined ? undefined : createIgnore({ ignorecase: false }).add(text ?? "");
+  }
 
   function rulesFor(folder: string): RuleLayer[] | undefined {
     if (folders.has(folder)) return folders.get(folder);
     const parent = folder === root ? [{ base: root, rules: defaultRules }] : rulesFor(dirname(folder));
     const local = world && parent && !isExcluded(folder, true, [...parent, ...overrides])
-      ? readWatchRules(root, join(folder, ".gitignore"))
+      ? readRules(join(folder, ".gitignore"))
       : undefined;
     const layers = parent && local ? [...parent, { base: folder, rules: local }] : undefined;
     folders.set(folder, layers);
@@ -118,7 +124,8 @@ export function sourceWatchScope(root: string) {
       const name = relative(root, path);
       if (!name) return false;
       if (name === ".." || name.startsWith(".." + sep) || isAbsolute(name) || isProtected(root, path)) return true;
-      const folder = dirname(path);
+      const filename = join(root, name);
+      const folder = dirname(filename);
       if (isSourceRule(name)) {
         if (folder === root) return false;
         const parent = rulesFor(dirname(folder));
@@ -127,12 +134,18 @@ export function sourceWatchScope(root: string) {
       const layers = rulesFor(folder);
       if (!layers) return true;
       const effective = [...layers, ...overrides];
-      if (stats) return isExcluded(path, stats.isDirectory(), effective);
-      return isExcluded(path, false, effective) && isExcluded(path, true, effective);
+      if (stats) return isExcluded(filename, stats.isDirectory(), effective);
+      return isExcluded(filename, false, effective) && isExcluded(filename, true, effective);
     },
-    forget(folder: string): void {
+    forget(pathname: string): void {
+      const folder = join(root, relative(root, pathname));
       for (const path of folders.keys()) {
         if (path === folder || path.startsWith(folder + sep)) folders.delete(path);
+      }
+    },
+    *changedRules(): Iterable<string> {
+      for (const [filename, text] of ruleInputs) {
+        if (readWatchRuleText(root, filename) !== text) yield relative(root, filename).split(sep).join("/");
       }
     },
   };

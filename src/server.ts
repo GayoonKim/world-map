@@ -88,7 +88,7 @@ interface Entry {
   remote?: RemoteBranch;
   syncing?: Promise<{ tip: string; publication: string }>;
   state: RepositoryState;
-  watcher?: { ruleRevision: number; close(): Promise<void> };
+  watcher?: { ruleRevision: number; changedRules(): Iterable<string>; close(): Promise<void> };
   watcherClosing?: Promise<void>;
   watchGeneration: number;
   watchAttempts: number;
@@ -360,6 +360,7 @@ async function startWatcher(repository: Entry): Promise<void> {
   let parent: DirectoryWatcher | undefined;
   const watcher = {
     ruleRevision: repository.ruleRevision,
+    changedRules: scope.changedRules,
     async close() {
       parent?.close();
       await files.close();
@@ -384,13 +385,22 @@ async function startWatcher(repository: Entry): Promise<void> {
         if (!path && event === "unlinkDir") unavailable(rootUnavailable);
         if (!path || path === ".." || path.startsWith("../")) return;
         const rulesChanged = isSourceRule(path);
-        if (rulesChanged) repository.ruleRevision++;
+        if (rulesChanged) {
+          // 초기 규칙 이벤트는 준비 완료 시 실제 내용과 대조한다.
+          if (!ready) return;
+          repository.ruleRevision++;
+        }
         if (event === "addDir" || event === "unlinkDir") scope.forget(filename);
         if (rulesChanged || isAnalyzedSource(path) || event === "addDir" || event === "unlinkDir") recordChange(repository, path);
       });
       files.once("ready", () => {
         void watchRootIdentity(root).then((current) => {
           if (!sameRoot(identity, current)) throw new Error(rootUnavailable);
+          for (const path of scope.changedRules()) {
+            repository.ruleRevision++;
+            recordChange(repository, path);
+          }
+          ready = true;
           resolveReady();
         }).catch(reject);
       });
@@ -415,7 +425,6 @@ async function startWatcher(repository: Entry): Promise<void> {
       }
     });
     repository.rootIdentity = identity;
-    ready = true;
   } finally {
     shutdown.signal.removeEventListener("abort", abortReady!);
   }
@@ -1009,6 +1018,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   }
   if (request.method === "POST" && route === "/api/retry" && entry?.state.status === "failed") {
     const repository = entry;
+    if (repository.watcher && [...repository.watcher.changedRules()].length) repository.ruleRevision++;
     repository.watchAttempts = 0;
     repository.state = { ...repository.state, status: "pending", error: undefined };
     json(response, 202, { repository: repository.state });

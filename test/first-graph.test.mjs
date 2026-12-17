@@ -3902,7 +3902,17 @@ async function expectRepositoryStatus(server, status) {
   assert.equal(repository?.status, status, repository?.error ?? "저장소 상태가 전환되지 않았습니다.");
 }
 
-test("파일 감시가 심볼릭 링크 제외 규칙의 오류를 공개하고 일반 파일로 교체하면 복구한다", { timeout: 25_000 }, async (t) => {
+async function expectWatchedFile(server, path) {
+  const deadline = performance.now() + 6_000;
+  while (performance.now() < deadline) {
+    const { graph } = await (await fetch(server.url + "/api/graph")).json();
+    if (graph?.nodes.some(node => node.path === path)) return;
+    await wait(50);
+  }
+  assert.fail("감시 중 저장한 파일이 지도에 반영되지 않았습니다.");
+}
+
+test("파일 감시가 심볼릭 링크 제외 규칙의 오류를 공개하고 다시 시도할 때 복구한다", { timeout: 25_000 }, async (t) => {
   const { repository, project, after } = await makeFixture(t);
   await writeFile(join(repository, "rules.txt"), "/Synthetic/\n");
   const rule = join(repository, ".gitignore");
@@ -3914,9 +3924,17 @@ test("파일 감시가 심볼릭 링크 제외 규칙의 오류를 공개하고 
   assert.match(failed.error, /제외 규칙을 읽을 수 없습니다.*\.gitignore/);
 
   await atomicSave(rule, "/Synthetic/\n");
+  const retry = await fetch(server.url + "/api/retry?repository=" + encodeURIComponent(failed.id), {
+    method: "POST",
+    headers: { "Content-Type": "application/json", Origin: server.url },
+    body: "{}",
+  });
+  assert.ok([202, 404].includes(retry.status));
   await expectRepositoryStatus(server, "ready");
   const { graph } = await (await fetch(server.url + "/api/graph")).json();
   inspectCall(graph);
+  await atomicSave(join(repository, "Saved.swift"), "enum Saved {}\n");
+  await expectWatchedFile(server, "Saved.swift");
 });
 
 test("파일 감시가 준비 중 바뀐 제외 규칙으로 재등록하고 후속 저장을 반영한다", { timeout: 25_000 }, async (t) => {
@@ -3941,13 +3959,7 @@ test("파일 감시가 준비 중 바뀐 제외 규칙으로 재등록하고 후
   assert.ok(paths.at(-1).includes(join("Generated", "Initial.swift")), "재포함한 파일을 감시해야 합니다.");
 
   await atomicSave(join(repository, "Generated", "Saved.swift"), "enum Saved {}\n");
-  const deadline = performance.now() + 6_000;
-  while (performance.now() < deadline) {
-    const { graph } = await (await fetch(server.url + "/api/graph")).json();
-    if (graph?.nodes.some(node => node.path === "Generated/Saved.swift")) return;
-    await wait(50);
-  }
-  assert.fail("감시 재등록 뒤 저장한 파일이 지도에 반영되지 않았습니다.");
+  await expectWatchedFile(server, "Generated/Saved.swift");
 });
 
 function replacePhotoPolicy(text) {
