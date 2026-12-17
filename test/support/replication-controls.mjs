@@ -28,7 +28,8 @@ if (process.env.WORLDMAP_TEST_NO_COPY_SPACE) {
   });
 }
 
-if (process.env.WORLDMAP_TEST_WATCH_GATE && process.argv[1]?.endsWith("/server.js")) {
+if ((process.env.WORLDMAP_TEST_WATCH_GATE || process.env.WORLDMAP_TEST_WATCH_PATHS ||
+    process.env.WORLDMAP_TEST_RULE_BEFORE_WATCH) && process.argv[1]?.endsWith("/server.js")) {
   const url = new URL("./watch-controls.mjs", import.meta.url).href;
   registerHooks({
     resolve(specifier, context, nextResolve) {
@@ -74,7 +75,7 @@ if ((recoveryBarriers || updateBarriers || initialBarriers) && process.argv[1]?.
   const send = process.send.bind(process);
   process.send = (message, ...args) => {
     const barriers = mode === "initial" ? initialBarriers :
-      recoveryBarriers ? (mode === "recover" ? recoveryBarriers : undefined) : message.replication ? updateBarriers : undefined;
+      mode === "recover" ? recoveryBarriers : message.replication ? updateBarriers : undefined;
     if (!message.ok || !message.changed || !barriers) return send(message, ...args);
     writeFileSync(join(barriers, `ready-${message.analysisId}`), "");
     const deadline = Date.now() + 8_000;

@@ -16,7 +16,7 @@ import { readCodeSearch, readGraph } from "./database.js";
 import type { AnalysisRequest, AnalysisResult, GroupView, HttpConnection, HttpFact, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
 import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
-import { isAnalyzedSource, isProtected } from "./sources.js";
+import { isAnalyzedSource, isSourceRule, sourceWatchScope } from "./sources.js";
 import { currentPull, matchesPull } from "./pr-review.js";
 import { createTaskPlan, openTaskCatalog } from "./tasks.js";
 import type { PreparationPlan, TaskCatalog } from "./tasks.js";
@@ -71,6 +71,7 @@ const staticFiles = new Map([
 
 interface PublishedDatabase {
   commit?: string;
+  ruleRevision: number;
   publication: string;
   path: string;
   http: HttpFact[];
@@ -87,7 +88,7 @@ interface Entry {
   remote?: RemoteBranch;
   syncing?: Promise<{ tip: string; publication: string }>;
   state: RepositoryState;
-  watcher?: { close(): Promise<void> };
+  watcher?: { ruleRevision: number; changedRules(): Iterable<string>; close(): Promise<void> };
   watcherClosing?: Promise<void>;
   watchGeneration: number;
   watchAttempts: number;
@@ -351,12 +352,15 @@ async function startWatcher(repository: Entry): Promise<void> {
     throw new Error("등록된 위치에 다른 폴더가 있습니다. 원래 저장소 폴더를 복원해 주세요.");
   }
   shutdown.signal.throwIfAborted();
+  const scope = sourceWatchScope(root);
   const files = watch(root, {
     persistent: true, ignoreInitial: true, followSymlinks: false,
-    ignored: (path) => isProtected(root, path),
+    ignored: scope.ignored,
   });
   let parent: DirectoryWatcher | undefined;
   const watcher = {
+    ruleRevision: repository.ruleRevision,
+    changedRules: scope.changedRules,
     async close() {
       parent?.close();
       await files.close();
@@ -380,13 +384,23 @@ async function startWatcher(repository: Entry): Promise<void> {
         const path = relative(root, filename).split(sep).join("/");
         if (!path && event === "unlinkDir") unavailable(rootUnavailable);
         if (!path || path === ".." || path.startsWith("../")) return;
-        const rulesChanged = basename(path) === ".gitignore" || path === ".worldmapignore";
-        if (rulesChanged) repository.ruleRevision++;
+        const rulesChanged = isSourceRule(path);
+        if (rulesChanged) {
+          // 초기 규칙 이벤트는 준비 완료 시 실제 내용과 대조한다.
+          if (!ready) return;
+          repository.ruleRevision++;
+        }
+        if (event === "addDir" || event === "unlinkDir") scope.forget(filename);
         if (rulesChanged || isAnalyzedSource(path) || event === "addDir" || event === "unlinkDir") recordChange(repository, path);
       });
       files.once("ready", () => {
         void watchRootIdentity(root).then((current) => {
           if (!sameRoot(identity, current)) throw new Error(rootUnavailable);
+          for (const path of scope.changedRules()) {
+            repository.ruleRevision++;
+            recordChange(repository, path);
+          }
+          ready = true;
           resolveReady();
         }).catch(reject);
       });
@@ -411,16 +425,15 @@ async function startWatcher(repository: Entry): Promise<void> {
       }
     });
     repository.rootIdentity = identity;
-    ready = true;
   } finally {
     shutdown.signal.removeEventListener("abort", abortReady!);
   }
 }
 
 async function prepareWatcher(repository: Entry): Promise<boolean> {
-  if (repository.watcher) return true;
+  if (repository.watcher?.ruleRevision === repository.ruleRevision) return true;
   try {
-    await repository.watcherClosing;
+    await closeWatcher(repository);
     if (stopping) return false;
     await startWatcher(repository);
     return true;
@@ -434,6 +447,13 @@ async function prepareWatcher(repository: Entry): Promise<boolean> {
       ? `${reason} 문제가 해결되면 다시 시도해 주세요.` : reason };
     emit(repository.state);
     return false;
+  }
+}
+
+function recheckWatcherRules(repository: Entry): void {
+  const watcher = repository.watcher;
+  if (watcher && watcher.ruleRevision === repository.ruleRevision && [...watcher.changedRules()].length) {
+    repository.ruleRevision++;
   }
 }
 
@@ -491,6 +511,7 @@ function analyzeInChild(request: AnalysisRequest, signal: AbortSignal): Promise<
 
 function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
   if (repository.active || (repository.syncing && !commit) || stopping) return;
+  if (repository.state.status === "failed") recheckWatcherRules(repository);
   const paths = new Set([...repository.unapplied, ...(batch?.paths ?? [])]);
   repository.unapplied.clear();
   const generation = repository.watchGeneration;
@@ -499,7 +520,8 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
     const analysisId = randomUUID();
     const dir = join(work, analysisId);
     try {
-      if (!await prepareWatcher(repository) || !canPublish()) return;
+      if (!await prepareWatcher(repository) || !canPublish() ||
+          repository.watcher?.ruleRevision !== repository.ruleRevision) return;
       const recovering = Boolean(repository.state.watch);
       if (recovering) repository.pending = undefined;
       const ruleRevision = repository.ruleRevision;
@@ -513,7 +535,7 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       let request: Exclude<AnalysisRequest, { mode: "implementation" | "source" }> = {
         ...target, mode: "initial", allowEmpty: repository.state.path === project && !repository.remote,
       };
-      if (previous) request = recovering || commit
+      if (previous) request = recovering || commit || previous.ruleRevision !== ruleRevision
         ? { ...target, mode: "recover", baseDatabasePath: previous.path }
         : { ...target, mode: "update", baseDatabasePath: previous.path, changedPaths: [...paths] };
       const result = await runAnalysis(request);
@@ -537,7 +559,7 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
         const nextConnections = matchHttp(Array.from(repositories.values(), (item) => ({
           id: item.state.id, facts: item === repository ? http : item.database?.http ?? [],
         })));
-        repository.database = { publication: analysisId, commit,
+        repository.database = { publication: analysisId, commit, ruleRevision,
           path: databasePath, http, requests: Promise.resolve() };
         connections = nextConnections;
         if (previous) retire(previous);
@@ -1004,6 +1026,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   }
   if (request.method === "POST" && route === "/api/retry" && entry?.state.status === "failed") {
     const repository = entry;
+    recheckWatcherRules(repository);
     repository.watchAttempts = 0;
     repository.state = { ...repository.state, status: "pending", error: undefined };
     json(response, 202, { repository: repository.state });
