@@ -1,6 +1,6 @@
-import { constants } from "node:fs";
+import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, type Stats } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
-import { isAbsolute, join, relative, sep } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import createIgnore, { type Ignore } from "ignore";
 
 const defaultRules = createIgnore({ ignorecase: false }).add([
@@ -15,14 +15,20 @@ export function isProtected(root: string, path: string): boolean {
   return parts.some((part) => protectedDirectory.test(part) || protectedFile.test(part));
 }
 
+const readFlags = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+
+function isRegularInput(root: string, filename: string, canonical: string, opened: Stats, current: Stats): boolean {
+  return canonical === filename && !isProtected(root, canonical) && opened.isFile() &&
+    opened.dev === current.dev && opened.ino === current.ino;
+}
+
 async function readRegularFile(root: string, path: string): Promise<string> {
-  const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  const file = await open(path, readFlags);
   try {
     const canonical = await realpath(path);
     const opened = await file.stat();
     const current = await lstat(path);
-    if (canonical !== path || isProtected(root, canonical) || !opened.isFile() ||
-        opened.ino !== current.ino || opened.dev !== current.dev) {
+    if (!isRegularInput(root, path, canonical, opened, current)) {
       throw new Error("분석 입력의 실제 경로와 파일을 다시 확인해 주세요.");
     }
     return await file.readFile({ encoding: "utf8" });
@@ -66,6 +72,70 @@ function isExcluded(path: string, directory: boolean, layers: RuleLayer[]): bool
     if (match.unignored) excluded = false;
   }
   return excluded;
+}
+
+export function isSourceRule(path: string): boolean {
+  return basename(path) === ".gitignore" || path === ".worldmapignore";
+}
+
+// Chokidar는 경로를 열기 전에 동기 함수에서 감시 제외 여부를 확인한다.
+function readWatchRules(root: string, filename: string): Ignore | undefined {
+  const rules = createIgnore({ ignorecase: false });
+  try {
+    const file = openSync(filename, readFlags);
+    try {
+      if (isRegularInput(root, filename, realpathSync(filename), fstatSync(file), lstatSync(filename))) {
+        return rules.add(readFileSync(file, "utf8"));
+      }
+    } finally {
+      closeSync(file);
+    }
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return rules;
+  }
+  // 읽을 수 없는 규칙은 분석 단계에서 오류로 보고하고 해당 범위의 감시는 제외한다.
+  return undefined;
+}
+
+export function sourceWatchScope(root: string) {
+  const folders = new Map<string, RuleLayer[] | undefined>();
+  const world = readWatchRules(root, join(root, ".worldmapignore"));
+  const overrides = world ? [{ base: root, rules: world }] : [];
+
+  function rulesFor(folder: string): RuleLayer[] | undefined {
+    if (folders.has(folder)) return folders.get(folder);
+    const parent = folder === root ? [{ base: root, rules: defaultRules }] : rulesFor(dirname(folder));
+    const local = world && parent && !isExcluded(folder, true, [...parent, ...overrides])
+      ? readWatchRules(root, join(folder, ".gitignore"))
+      : undefined;
+    const layers = parent && local ? [...parent, { base: folder, rules: local }] : undefined;
+    folders.set(folder, layers);
+    return layers;
+  }
+
+  return {
+    ignored(path: string, stats?: Stats): boolean {
+      const name = relative(root, path);
+      if (!name) return false;
+      if (name === ".." || name.startsWith(".." + sep) || isAbsolute(name) || isProtected(root, path)) return true;
+      const folder = dirname(path);
+      if (isSourceRule(name)) {
+        if (folder === root) return false;
+        const parent = rulesFor(dirname(folder));
+        return !parent || isExcluded(folder, true, [...parent, ...overrides]);
+      }
+      const layers = rulesFor(folder);
+      if (!layers) return true;
+      const effective = [...layers, ...overrides];
+      if (stats) return isExcluded(path, stats.isDirectory(), effective);
+      return isExcluded(path, false, effective) && isExcluded(path, true, effective);
+    },
+    forget(folder: string): void {
+      for (const path of folders.keys()) {
+        if (path === folder || path.startsWith(folder + sep)) folders.delete(path);
+      }
+    },
+  };
 }
 
 export async function discoverSources(root: string, includes: (path: string) => boolean, previousRules: string[] = []): Promise<{

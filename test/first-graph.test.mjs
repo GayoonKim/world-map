@@ -3432,7 +3432,10 @@ test("지도 노드의 원문이 저장소와 공개본에 맞게 열리고 닫�
     await writeFile(join(directory, "Media", "Secrets.swift"), "enum SyntheticProtectedExample {}\n");
   }
   await mkdir(barriers);
-  const server = await startServer(project, { WORLDMAP_TEST_PUBLICATION_BARRIERS: barriers });
+  const server = await startServer(project, {
+    WORLDMAP_TEST_PUBLICATION_BARRIERS: barriers,
+    WORLDMAP_TEST_RECOVERY_BARRIERS: barriers,
+  });
   after.push(() => server.stop());
   addRepository(server.url, first);
   addRepository(server.url, second);
@@ -3819,35 +3822,42 @@ test("파일 감시가 저장소와 하위 폴더의 제외 규칙을 따르고 
   const rootRules = join(repository, ".gitignore");
   const nestedRules = join(repository, "Visible", ".gitignore");
   await mkdir(join(repository, "Generated"));
+  await mkdir(join(repository, "Reincluded"));
   await mkdir(join(repository, "Visible", "BuildRecords"), { recursive: true });
-  await writeFile(rootRules, "/Generated/\n");
+  await writeFile(rootRules, "/Generated/\n/Reincluded\n");
+  await writeFile(join(repository, ".worldmapignore"), "!/Reincluded/\n!/Reincluded/Included.swift\n");
   await writeFile(nestedRules, "/BuildRecords/\n/hidden.swift\n");
   await writeFile(join(repository, "Generated", "Uncovered.swift"), "enum Uncovered {}\n");
+  await writeFile(join(repository, "Reincluded", "Included.swift"), "enum IncludedAgain {}\n");
   await writeFile(join(repository, "Visible", "BuildRecords", "Ignored.swift"), "enum Ignored {}\n");
   await writeFile(join(repository, "Visible", "hidden.swift"), "enum Hidden {}\n");
   await writeFile(join(repository, "Visible", "Included.swift"), "enum Included {}\n");
   const readPaths = async () => JSON.parse((await readFile(pathsLog, "utf8")).trim().split("\n").at(-1));
   const { page } = await startBrowserFixture(fixture, { environment: { WORLDMAP_TEST_WATCH_PATHS: pathsLog } });
+  async function waitForSource(path) {
+    const deadline = performance.now() + 8_000;
+    while (performance.now() < deadline) {
+      const { graph } = await (await page.request.get("/api/graph")).json();
+      if (graph?.nodes.some(node => node.path === path)) return;
+      await wait(50);
+    }
+    assert.fail(`지도에서 ${path}를 확인하지 못했습니다.`);
+  }
   const initial = await readPaths();
   assert.ok(initial.includes("Visible/Included.swift"));
+  assert.ok(initial.includes("Reincluded/Included.swift"));
   assert.ok(initial.includes("Visible/.gitignore"));
   assert.ok(!initial.includes("Generated"), "제외 폴더에는 감시를 등록하지 않아야 한다");
   assert.ok(!initial.includes("Visible/BuildRecords"));
   assert.ok(!initial.includes("Visible/hidden.swift"));
 
-  await atomicSave(rootRules, "/other/\n");
-  await page.waitForFunction(async () => {
-    const { graph } = await (await fetch("/api/graph")).json();
-    return graph.nodes.some(node => node.path === "Generated/Uncovered.swift");
-  });
+  await atomicSave(rootRules, "/Reincluded\n");
+  await waitForSource("Generated/Uncovered.swift");
   assert.ok((await readPaths()).includes("Generated/Uncovered.swift"));
 
   const saved = join(repository, "Generated", "Saved.swift");
   await atomicSave(saved, "enum Saved {}\n");
-  await page.waitForFunction(async () => {
-    const { graph } = await (await fetch("/api/graph")).json();
-    return graph.nodes.some(node => node.path === "Generated/Saved.swift");
-  });
+  await waitForSource("Generated/Saved.swift");
 });
 
 function replacePhotoPolicy(text) {
