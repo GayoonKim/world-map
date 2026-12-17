@@ -88,7 +88,7 @@ process.once("message", async (request: AnalysisRequest) => {
     const replication = update ? await prepareReplica(update.baseDatabasePath, databasePath) : undefined;
     const previous = update ? await readSourceSnapshot(databasePath) : undefined;
     const previousRulePaths = request.mode === "recover" ? await readSwiftRulePaths(request.baseDatabasePath) : previous?.rulePaths;
-    const sources = await discoverSources(sourcePath, isAnalyzedSource, previousRulePaths);
+    const sources = await discoverSources(sourcePath, isAnalyzedSource, previousRulePaths, request.mode !== "update");
     if (!sources.files.size && request.mode === "initial" && !request.allowEmpty) {
       throw new Error("분석할 Swift 또는 JavaScript 및 TypeScript 파일이 없습니다.");
     }
@@ -108,7 +108,7 @@ process.once("message", async (request: AnalysisRequest) => {
       await writeGraph(databasePath, graph, snapshot, previous && previousGraph && { graph: previousGraph, snapshot: previous });
       parsedFiles += additionalParsedFiles;
     }
-    result = { analysisId, ok: true, changed, parsedFiles, replication };
+    result = { analysisId, ok: true, changed, parsedFiles, replication, ruleInputs: sources.ruleInputs };
   } catch (error) {
     result = {
       analysisId: request.analysisId, ok: false,

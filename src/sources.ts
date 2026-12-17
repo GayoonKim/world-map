@@ -1,7 +1,9 @@
+import { createHash } from "node:crypto";
 import { closeSync, constants, fstatSync, lstatSync, openSync, readFileSync, realpathSync, type Stats } from "node:fs";
 import { lstat, open, readdir, realpath } from "node:fs/promises";
 import { basename, dirname, isAbsolute, join, relative, sep } from "node:path";
 import createIgnore, { type Ignore } from "ignore";
+import type { AnalysisRuleInput } from "./graph.js";
 
 const defaultRules = createIgnore({ ignorecase: false }).add([
   "build/", "dist/", "target/", ".build/", "DerivedData/",
@@ -37,24 +39,42 @@ async function readRegularFile(root: string, path: string): Promise<string> {
   }
 }
 
-async function rulesAt(root: string, filename: string, rulesInUse: Set<string>): Promise<Ignore> {
+const ruleDigest = (text: string): string => createHash("sha256").update(text).digest("hex");
+
+async function rulesAt(
+  root: string, filename: string, rulesInUse: Set<string>, inputs?: AnalysisRuleInput[],
+): Promise<Ignore> {
   const path = relative(root, filename).split(sep).join("/");
   try {
     await lstat(filename);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       if (rulesInUse.has(path)) throw new Error(`기존 제외 규칙 ${path}을 찾을 수 없습니다. 파일을 복원해 주세요.`);
+      inputs?.push({ path, digest: null });
       return createIgnore({ ignorecase: false });
     }
     throw error;
   }
   try {
-    const rules = createIgnore({ ignorecase: false }).add(await readRegularFile(root, filename));
+    const text = await readRegularFile(root, filename);
+    const rules = createIgnore({ ignorecase: false }).add(text);
+    inputs?.push({ path, digest: ruleDigest(text) });
     rulesInUse.add(path);
     return rules;
   } catch {
     throw new Error(`제외 규칙을 읽을 수 없습니다. ${relative(root, filename)}의 경로와 권한을 확인해 주세요.`);
   }
+}
+
+export async function verifyAnalysisRules(root: string, inputs: AnalysisRuleInput[]): Promise<boolean> {
+  for (const { path, digest } of inputs) {
+    try {
+      if (ruleDigest(await readRegularFile(root, join(root, path))) !== digest) return false;
+    } catch (error) {
+      if (digest !== null || (error as NodeJS.ErrnoException).code !== "ENOENT") return false;
+    }
+  }
+  return true;
 }
 
 interface RuleLayer {
@@ -151,17 +171,20 @@ export function sourceWatchScope(root: string) {
   };
 }
 
-export async function discoverSources(root: string, includes: (path: string) => boolean, previousRules: string[] = []): Promise<{
-  files: Map<string, string>; rulePaths: string[];
+export async function discoverSources(
+  root: string, includes: (path: string) => boolean, previousRules: string[] = [], captureRules = false,
+): Promise<{
+  files: Map<string, string>; rulePaths: string[]; ruleInputs?: AnalysisRuleInput[];
 }> {
   if (await realpath(root) !== root || (await lstat(root)).isSymbolicLink()) {
     throw new Error("등록된 저장소의 실제 경로를 확인해 주세요.");
   }
   const rulesInUse = new Set(previousRules);
-  const worldMapRules = await rulesAt(root, join(root, ".worldmapignore"), rulesInUse);
+  const ruleInputs: AnalysisRuleInput[] | undefined = captureRules ? [] : undefined;
+  const worldMapRules = await rulesAt(root, join(root, ".worldmapignore"), rulesInUse, ruleInputs);
   const files = new Map<string, string>();
   async function scan(folder: string, parents: RuleLayer[]): Promise<void> {
-    const gitRules = await rulesAt(root, join(folder, ".gitignore"), rulesInUse);
+    const gitRules = await rulesAt(root, join(folder, ".gitignore"), rulesInUse, ruleInputs);
     const layers = [...parents, { base: folder, rules: gitRules }];
     const effective = [...layers, { base: root, rules: worldMapRules }];
     for (const entry of await readdir(folder, { withFileTypes: true })) {
@@ -180,7 +203,8 @@ export async function discoverSources(root: string, includes: (path: string) => 
     }
   }
   await scan(root, [{ base: root, rules: defaultRules }]);
-  return { files: new Map([...files.keys()].sort().map((path) => [path, files.get(path)!])), rulePaths: [...rulesInUse].sort() };
+  return { files: new Map([...files.keys()].sort().map((path) => [path, files.get(path)!])),
+    rulePaths: [...rulesInUse].sort(), ruleInputs };
 }
 
 export const isSwiftSource = (path: string): boolean => path.endsWith(".swift");

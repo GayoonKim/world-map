@@ -3,11 +3,20 @@ import { rename } from "node:fs/promises";
 import { join, relative } from "node:path";
 import { FSWatcher, watch as watchFiles } from "chokidar";
 
+let stalled = 0;
+
 export function watch(root, options) {
   const gate = process.env.WORLDMAP_TEST_WATCH_GATE;
+  const stall = process.env.WORLDMAP_TEST_WATCH_STALL;
   const pathsLog = process.env.WORLDMAP_TEST_WATCH_PATHS;
   const replacement = process.env.WORLDMAP_TEST_RULE_BEFORE_WATCH;
   const fail = (watcher) => watcher.emit("error", new Error("검증용 파일 감시 오류"));
+  if (stall && existsSync(stall)) {
+    appendFileSync(stall, Date.now() + "\n");
+    const watcher = new FSWatcher(options);
+    if (++stalled === 1) setTimeout(() => watcher.emit("ready"), 1_400).unref();
+    return watcher;
+  }
   if (gate && existsSync(gate)) {
     appendFileSync(gate, "attempt\n");
     const watcher = new FSWatcher(options);

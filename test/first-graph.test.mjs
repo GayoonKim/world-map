@@ -3902,6 +3902,55 @@ async function expectRepositoryStatus(server, status) {
   assert.equal(repository?.status, status, repository?.error ?? "저장소 상태가 전환되지 않았습니다.");
 }
 
+async function expectWatchStatus(server, status, timeout = 12_000) {
+  const deadline = performance.now() + timeout;
+  let repository;
+  while (performance.now() < deadline) {
+    const { repositories } = await (await fetch(server.url + "/api/group")).json();
+    repository = repositories[0]?.repository;
+    if (repository && repository.watch?.status === status) return repository;
+    await wait(50);
+  }
+  assert.fail("감시 상태가 전환되지 않았습니다. " + JSON.stringify(repository?.watch));
+}
+
+test("첫 감시가 실패해도 자동 재시도 중에 첫 지도를 공개한다", { timeout: 20_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const gate = join(root, "watch-gate");
+  await writeFile(gate, "");
+  const server = await startServer(project, { WORLDMAP_TEST_WATCH_GATE: gate });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const ready = await expectRepositoryStatus(server, "ready");
+  assert.equal(ready.watch?.status, "interrupted");
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  inspectCall(graph);
+  await expectWatchStatus(server, "failed");
+  assert.equal((await readFile(gate, "utf8")).trim().split("\n").length, 5);
+});
+
+test("첫 감시와 백그라운드 감시가 제한 시간을 넘겨도 지도를 공개한다", { timeout: 20_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const stall = join(root, "watch-stall");
+  await writeFile(stall, "");
+  const server = await startServer(project, { WORLDMAP_TEST_WATCH_STALL: stall });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const ready = await expectRepositoryStatus(server, "ready");
+  assert.equal(ready.watch?.status, "interrupted");
+  const deadline = performance.now() + 9_000;
+  let attempts;
+  do {
+    attempts = (await readFile(stall, "utf8")).trim().split("\n").map(Number);
+    if (attempts.length < 3) await wait(50);
+  } while (attempts.length < 3 && performance.now() < deadline);
+  assert.equal(attempts.length, 3);
+  assert.ok(attempts[1] - attempts[0] >= 1_450, "첫 감시 1초 제한과 0.5초 지연을 적용해야 합니다.");
+  assert.ok(attempts[2] - attempts[1] >= 2_950, "자동 감시 2초 제한과 1초 지연을 적용해야 합니다.");
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  inspectCall(graph);
+});
+
 async function expectWatchedFile(server, path) {
   const deadline = performance.now() + 6_000;
   while (performance.now() < deadline) {
@@ -3911,6 +3960,259 @@ async function expectWatchedFile(server, path) {
   }
   assert.fail("감시 중 저장한 파일이 지도에 반영되지 않았습니다.");
 }
+
+async function expectWatchAttempts(path, count) {
+  const deadline = performance.now() + 4_500;
+  let attempts = [];
+  while (performance.now() < deadline) {
+    attempts = (await readFile(path, "utf8")).trim().split("\n").filter(Boolean);
+    if (attempts.length >= count) return;
+    await wait(25);
+  }
+  assert.fail(`감시 시도를 ${count}회 기다렸지만 ${attempts.length}회 실행됐습니다.`);
+}
+
+test("감시 재연결 뒤 폐기된 증분 분석에 이어 감시 공백을 다시 분석한다", { timeout: 25_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const gate = join(root, "watch-gate");
+  const barriers = join(root, "update-barriers");
+  await mkdir(barriers);
+  const server = await startServer(project, {
+    WORLDMAP_TEST_WATCH_GATE: gate, WORLDMAP_TEST_PUBLICATION_BARRIERS: barriers,
+  });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  await expectRepositoryStatus(server, "ready");
+
+  const source = join(repository, callerPath);
+  await atomicSave(source, replacePhotoPolicy(await readFile(source, "utf8")));
+  const discarded = await pendingPublication(barriers);
+  await writeFile(gate, "");
+  await expectWatchStatus(server, "interrupted");
+  const missed = "AddedDuringInterruption.swift";
+  await writeFile(join(repository, missed), "enum AddedDuringInterruption {}\n");
+  await unlink(gate);
+  await expectWatchStatus(server, "recovering");
+  inspectCall((await (await fetch(server.url + "/api/graph")).json()).graph);
+
+  await writeFile(join(barriers, discarded.replace("ready-", "release-")), "");
+  await expectWatchedFile(server, missed);
+  await expectWatchStatus(server, undefined);
+  inspectUpdatedCall((await (await fetch(server.url + "/api/graph")).json()).graph);
+});
+
+test("감시 재연결 뒤 이전 증분 분석 실패가 있어도 감시 공백을 다시 분석한다", { timeout: 25_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const gate = join(root, "watch-gate");
+  const barriers = join(root, "update-barriers");
+  await mkdir(barriers);
+  const server = await startServer(project, {
+    WORLDMAP_TEST_WATCH_GATE: gate, WORLDMAP_TEST_PUBLICATION_BARRIERS: barriers,
+  });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  await expectRepositoryStatus(server, "ready");
+  const unpublished = "Unpublished.swift";
+  await writeFile(join(repository, unpublished), "enum Unpublished {}\n");
+  const failed = await pendingPublication(barriers);
+  await writeFile(join(barriers, failed.replace("ready-", "fail-")), "");
+  await expectRepositoryStatus(server, "failed");
+
+  await writeFile(gate, "");
+  await expectWatchStatus(server, "interrupted");
+  const missed = "AddedAfterFailure.swift";
+  await writeFile(join(repository, missed), "enum AddedAfterFailure {}\n");
+  await unlink(gate);
+  await expectWatchedFile(server, missed);
+  await expectWatchStatus(server, undefined);
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  assert.ok(graph.nodes.some(node => node.path === unpublished));
+});
+
+test("첫 감시 중 교체된 폴더의 파일은 첫 지도에 공개하지 않는다", { timeout: 25_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const stall = join(root, "watch-stall");
+  const replacement = join(root, "replacement");
+  const original = join(root, "original");
+  await mkdir(replacement);
+  await writeFile(join(replacement, "Unregistered.swift"), "enum Unregistered {}\n");
+  await writeFile(stall, "");
+  const server = await startServer(project, { WORLDMAP_TEST_WATCH_STALL: stall });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  await expectWatchAttempts(stall, 1);
+  await rename(repository, original);
+  await rename(replacement, repository);
+  await unlink(stall);
+
+  await expectWatchStatus(server, "failed", 10_000);
+  const failed = await expectRepositoryStatus(server, "failed");
+  assert.match(failed.error, /원래 위치/);
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  assert.equal(graph, null);
+
+  await rename(repository, replacement);
+  await rename(original, repository);
+  const retry = await fetch(server.url + "/api/retry", { method: "POST", headers: { Origin: server.url } });
+  assert.equal(retry.status, 202);
+  await expectRepositoryStatus(server, "ready");
+  inspectCall((await (await fetch(server.url + "/api/graph")).json()).graph);
+});
+
+test("백그라운드 감시 시도 중 첫 분석을 수동으로 다시 실행한다", { timeout: 20_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const stall = join(root, "watch-stall");
+  const rule = join(repository, ".gitignore");
+  await writeFile(stall, "");
+  await writeFile(join(repository, "rules.txt"), "/Ignored.swift\n");
+  await symlink("rules.txt", rule);
+  const server = await startServer(project, { WORLDMAP_TEST_WATCH_STALL: stall });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const failed = await expectRepositoryStatus(server, "failed");
+  assert.match(failed.error, /제외 규칙을 읽을 수 없습니다/);
+  await unlink(rule);
+  await expectWatchAttempts(stall, 2);
+
+  const retry = await fetch(server.url + "/api/retry", { method: "POST", headers: { Origin: server.url } });
+  assert.equal(retry.status, 202);
+  const ready = await expectRepositoryStatus(server, "ready");
+  assert.equal(ready.watch?.status, "interrupted");
+  inspectCall((await (await fetch(server.url + "/api/graph")).json()).graph);
+});
+
+test("원격 브랜치가 첫 분석을 기다리는 동안에도 감시를 다시 시도한다", { timeout: 25_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const git = (folder, ...args) => execFileSync("git", ["-C", folder, ...args], { env: gitEnvironment, timeout: 8_000 });
+  const commit = (folder) => {
+    git(folder, "add", ".");
+    git(folder, "-c", "user.name=World Map Test", "-c", "user.email=worldmap@example.invalid",
+      "commit", "--quiet", "--no-gpg-sign", "-m", "원격 감시 검증");
+  };
+  git(repository, "branch", "-M", "main");
+  commit(repository);
+  const bare = join(root, "origin.git");
+  const other = join(root, "remote-update");
+  git(root, "init", "--quiet", "--bare", bare);
+  git(repository, "push", "--quiet", bare, "HEAD:refs/heads/main");
+  git(root, "clone", "--quiet", "--branch", "main", bare, other);
+  const remoteFile = "VerifiedRemote.swift";
+  await writeFile(join(other, remoteFile), "enum VerifiedRemote {}\n");
+  commit(other);
+  git(other, "push", "--quiet", "origin", "main");
+  const remote = "https://github.com/worldmap-fixture/watch-retry.git";
+  git(repository, "remote", "add", "origin", remote);
+  git(repository, "config", "url.file://" + bare + ".insteadOf", remote);
+
+  const barriers = join(root, "initial-barriers");
+  const gate = join(root, "watch-gate");
+  await mkdir(barriers);
+  await writeFile(gate, "");
+  const server = await startServer(project, {
+    WORLDMAP_TEST_WATCH_GATE: gate, WORLDMAP_TEST_INITIAL_PUBLICATION_BARRIERS: barriers,
+  });
+  after.push(() => server.stop());
+  const added = await fetch(server.url + "/api/repository", {
+    method: "POST", headers: { Origin: server.url, "Content-Type": "application/json" },
+    body: JSON.stringify({ path: repository, syncBranch: "main" }),
+  });
+  assert.equal(added.status, 201);
+  const first = await pendingPublication(barriers);
+  await expectWatchAttempts(gate, 3);
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  assert.equal(graph, null);
+
+  await unlink(gate);
+  await writeFile(join(barriers, first.replace("ready-", "release-")), "");
+  await expectWatchedFile(server, remoteFile);
+  await expectWatchStatus(server, undefined);
+});
+
+test("첫 지도에서 자동 감시가 끝나면 수동 재시도와 감시 공백 복구를 사용할 수 있다", { timeout: 45_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const gate = join(root, "watch-gate");
+  await writeFile(gate, "");
+  await writeFile(join(repository, "Removed.swift"), "enum Removed {}\n");
+  await writeFile(join(repository, "ExcludedLater.swift"), "enum ExcludedLater {}\n");
+  const server = await startServer(project, { WORLDMAP_TEST_WATCH_GATE: gate });
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(server.url);
+  addRepository(server.url, repository);
+  const graphFile = page.getByRole("region", { name: "코드 그래프" }).getByRole("button", { name: basename(callerPath), exact: true });
+  const retry = page.getByRole("button", { name: "다시 시도" });
+  await graphFile.waitFor();
+  await retry.waitFor({ state: "visible", timeout: 12_000 });
+  assert.equal(await page.locator("#notice-text").textContent(), "파일을 저장해도 지도에 자동으로 반영되지 않습니다.");
+
+  await retry.click();
+  await retry.waitFor({ state: "hidden" });
+  const duplicate = await page.request.post(`${server.url}/api/retry`, { headers: { Origin: server.url } });
+  assert.equal(duplicate.status(), 202, "시도 사이에 도착한 중복 요청도 같은 복구에 합쳐야 한다.");
+  await retry.waitFor({ state: "visible", timeout: 12_000 });
+  assert.equal((await readFile(gate, "utf8")).trim().split("\n").length, 9, "수동 요청은 즉시 한 번과 추가 세 번을 시도한다.");
+  assert.ok(await graphFile.isVisible());
+
+  const source = join(repository, callerPath);
+  await atomicSave(source, replacePhotoPolicy(await readFile(source, "utf8")));
+  await atomicSave(join(repository, "DuringGap.swift"), "enum DuringGap {}\n");
+  await unlink(join(repository, "Removed.swift"));
+  await atomicSave(join(repository, ".gitignore"), "/ExcludedLater.swift\n");
+  await unlink(gate);
+  await retry.click();
+  await expectWatchStatus(server, undefined);
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  inspectUpdatedCall(graph);
+  assert.ok(graph.nodes.some(node => node.path === "DuringGap.swift"));
+  assert.ok(!graph.nodes.some(node => node.path === "Removed.swift" || node.path === "ExcludedLater.swift"));
+  await page.locator("#notice").waitFor({ state: "hidden" });
+  await atomicSave(join(repository, "AfterRecovery.swift"), "enum AfterRecovery {}\n");
+  await expectWatchedFile(server, "AfterRecovery.swift");
+});
+
+test("서버가 감시 재시도 예약을 정리하고 재실행하면 정상적으로 첫 지도를 공개한다", { timeout: 20_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const stall = join(root, "watch-stall");
+  await writeFile(stall, "");
+  const first = await startServer(project, { WORLDMAP_TEST_WATCH_STALL: stall });
+  after.push(() => first.stop());
+  addRepository(first.url, repository);
+  await expectWatchStatus(first, "interrupted");
+  const attempts = await readFile(stall, "utf8");
+  assert.equal(attempts.trim().split("\n").length, 1);
+  await first.stop();
+
+  const restarted = await startServer(project);
+  after.push(() => restarted.stop());
+  const ready = await expectRepositoryStatus(restarted, "ready");
+  assert.equal(ready.watch, undefined);
+  const { graph } = await (await fetch(restarted.url + "/api/graph")).json();
+  inspectCall(graph);
+  assert.equal(await readFile(stall, "utf8"), attempts);
+});
+
+test("감시 없는 첫 분석에서 제외 규칙이 바뀌면 이전 규칙으로 만든 지도를 공개하지 않는다", { timeout: 25_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const gate = join(root, "watch-gate");
+  const barriers = join(root, "initial-barriers");
+  await mkdir(barriers);
+  await writeFile(gate, "");
+  await writeFile(join(repository, "ExcludedLater.swift"), "enum ExcludedLater {}\n");
+  const server = await startServer(project, {
+    WORLDMAP_TEST_WATCH_GATE: gate, WORLDMAP_TEST_INITIAL_PUBLICATION_BARRIERS: barriers,
+  });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const first = await pendingPublication(barriers);
+  await atomicSave(join(repository, ".gitignore"), "/ExcludedLater.swift\n");
+  await writeFile(join(barriers, first.replace("ready-", "release-")), "");
+  const failed = await expectRepositoryStatus(server, "failed");
+  assert.match(failed.error, /제외 규칙이 바뀌었습니다/);
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  assert.equal(graph, null);
+});
 
 test("파일 감시가 심볼릭 링크 제외 규칙의 오류를 공개하고 다시 시도할 때 복구한다", { timeout: 25_000 }, async (t) => {
   const { repository, project, after } = await makeFixture(t);
@@ -4017,7 +4319,7 @@ test("실제 등록 폴더를 옮긴 동안의 저장을 감시 복구 뒤 같�
   await rename(fixture.repository, moved);
   try {
     await atomicSave(join(moved, callerPath), replacePhotoPolicy(original));
-    await notice.filter({ hasText: "파일 감시가 중단됐습니다" }).waitFor({ state: "visible", timeout: 6_000 });
+  await notice.filter({ hasText: "자동 갱신이 잠시 중단됐습니다" }).waitFor({ state: "visible", timeout: 6_000 });
     assert.ok(await policyNode(page, initialPolicy).isVisible());
     const response = await fetch(`${server.url}/api/graph`, { signal: AbortSignal.timeout(5_000) });
     assert.ok(response.ok);
@@ -4057,12 +4359,12 @@ test("감시 오류가 이어져도 기존 그래프를 유지하고 복구 분�
   const source = join(fixture.repository, callerPath);
 
   await writeFile(gate, "");
-  await notice.filter({ hasText: "파일 감시가 중단됐습니다" }).waitFor({ state: "visible", timeout: 8_000 });
+  await notice.filter({ hasText: "자동 갱신이 잠시 중단됐습니다" }).waitFor({ state: "visible", timeout: 8_000 });
   await rename(rule, stashedRule);
   await atomicSave(source, replacePhotoPolicy(await readFile(source, "utf8")));
   await retry.waitFor({ state: "visible", timeout: 14_000 });
   assert.equal((await readFile(gate, "utf8")).trim().split("\n").length, 4);
-  assert.match(await notice.textContent(), /그래프가 최신 상태인지 확인할 수 없습니다.*경로와 접근 권한/);
+  assert.equal(await notice.textContent(), "파일을 저장해도 지도에 자동으로 반영되지 않습니다.");
   assert.ok(await oldCall.isVisible());
   assert.equal(server.updates.length, 0);
 
@@ -4073,8 +4375,13 @@ test("감시 오류가 이어져도 기존 그래프를 유지하고 복구 분�
   assert.ok(await oldCall.isVisible());
 
   await rename(stashedRule, rule);
-  const publication = await pendingPublication(barriers);
-  assert.match(await notice.textContent(), /파일 감시를 복구했습니다.*그래프가 최신 상태인지 확인할 수 없습니다/);
+  const failedPublication = await pendingPublication(barriers);
+  await writeFile(join(barriers, failedPublication.replace("ready-", "fail-")), "");
+  await notice.filter({ hasText: "최근에 저장한 코드를 지도에 반영하지 못했습니다." }).waitFor({ state: "visible" });
+  assert.ok(await oldCall.isVisible());
+  await retry.click();
+  const publication = await pendingPublication(barriers, failedPublication);
+  assert.equal(await notice.textContent(), "저장한 코드를 지도에 다시 반영하고 있습니다.");
   assert.ok(await oldCall.isVisible());
   const additionalPath = "DuringRecovery.swift";
   await atomicSave(join(fixture.repository, additionalPath), "enum DuringRecovery {}\n");
