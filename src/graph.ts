@@ -65,7 +65,7 @@ export interface RepositoryState {
   path: string;
   status: "pending" | "analyzing" | "ready" | "failed";
   error?: string;
-  watch?: { status: "interrupted"; reason: string } | { status: "recovering" };
+  watch?: { status: "interrupted" | "failed"; reason: string } | { status: "recovering" };
   remoteError?: string;
 }
 
@@ -73,6 +73,11 @@ interface AnalysisTarget {
   analysisId: string;
   sourcePath: string;
   databasePath: string;
+}
+
+export interface AnalysisRuleInput {
+  path: string;
+  digest: string | null;
 }
 
 interface SourceAnalysisRequest extends AnalysisTarget {
@@ -95,6 +100,6 @@ export interface Replication {
 }
 
 export type AnalysisResult =
-  | { analysisId: string; ok: true; changed: boolean; parsedFiles: number; replication?: Replication }
+  | { analysisId: string; ok: true; changed: boolean; parsedFiles: number; replication?: Replication; ruleInputs?: AnalysisRuleInput[] }
   | { analysisId: string; ok: true; source: SourceExcerpt | "missing" | null }
   | { analysisId: string; ok: false; error: string };

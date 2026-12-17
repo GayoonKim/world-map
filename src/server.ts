@@ -16,7 +16,7 @@ import { readCodeSearch, readGraph } from "./database.js";
 import type { AnalysisRequest, AnalysisResult, GroupView, HttpConnection, HttpFact, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
 import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
-import { isAnalyzedSource, isSourceRule, sourceWatchScope } from "./sources.js";
+import { isAnalyzedSource, isSourceRule, sourceWatchScope, verifyAnalysisRules } from "./sources.js";
 import { currentPull, matchesPull } from "./pr-review.js";
 import { createTaskPlan, openTaskCatalog } from "./tasks.js";
 import type { PreparationPlan, TaskCatalog } from "./tasks.js";
@@ -88,8 +88,10 @@ interface Entry {
   remote?: RemoteBranch;
   syncing?: Promise<{ tip: string; publication: string }>;
   state: RepositoryState;
-  watcher?: { ruleRevision: number; changedRules(): Iterable<string>; close(): Promise<void> };
+  watcher?: { ready: boolean; ruleRevision: number; changedRules(): Iterable<string>; close(): Promise<void> };
   watcherClosing?: Promise<void>;
+  watchAttempt?: Promise<string | undefined>;
+  watchTimer?: ReturnType<typeof setTimeout>;
   watchGeneration: number;
   watchAttempts: number;
   rootIdentity?: { dev: number; ino: number };
@@ -277,19 +279,21 @@ let mcp: Awaited<ReturnType<typeof createMcp>> | undefined;
 const quietMilliseconds = 300;
 const maximumCollectionMilliseconds = 2_000;
 const watchRetryDelays = [500, 1_000, 2_000, 4_000];
+const firstWatchTimeout = 1_000;
+const retryWatchTimeout = 2_000;
 const rootUnavailable = "등록된 저장소 폴더가 원래 위치에 있는지 확인해 주세요.";
 const watchUnavailable = "저장소 파일 감시에 오류가 발생했습니다. 경로와 접근 권한을 확인해 주세요.";
 
 function schedule(repository: Entry): void {
   clearTimeout(repository.timer);
   if (repository.active || repository.syncing || stopping) return;
-  if (repository.state.watch?.status === "interrupted") {
-    if (repository.state.status !== "failed") {
-      repository.timer = setTimeout(() => begin(repository), watchRetryDelays[repository.watchAttempts]);
-    }
+  const watch = repository.state.watch?.status;
+  if (watch === "interrupted" || watch === "failed") return;
+  const batch = repository.pending;
+  if (!batch && watch === "recovering" && repository.state.status === "ready") {
+    repository.timer = setTimeout(() => begin(repository), 0);
     return;
   }
-  const batch = repository.pending;
   if (!batch) return;
   const deadline = Math.min(batch.last + quietMilliseconds, batch.first + maximumCollectionMilliseconds);
   repository.timer = setTimeout(() => {
@@ -326,13 +330,43 @@ function closeWatcher(repository: Entry): Promise<void> | undefined {
 
 function interruptWatcher(repository: Entry, reason: string): void {
   repository.watchGeneration++;
-  repository.watchAttempts = 0;
+  if (!repository.state.watch) repository.watchAttempts = 0;
   repository.pending = undefined;
   repository.unapplied.clear();
-  repository.state = { ...repository.state, status: "pending", error: undefined, watch: { status: "interrupted", reason } };
   void closeWatcher(repository);
+  watchFailed(repository, reason);
+}
+
+function watchFailed(repository: Entry, reason: string): void {
+  const status = repository.watchAttempts >= watchRetryDelays.length ? "failed" : "interrupted";
+  repository.state = { ...repository.state, watch: { status, reason } };
   emit(repository.state);
-  schedule(repository);
+  scheduleWatchRetry(repository);
+}
+
+function scheduleWatchRetry(repository: Entry): void {
+  if (stopping || repository.syncing || repository.watchTimer || repository.watchAttempt ||
+      repository.state.watch?.status !== "interrupted") return;
+  repository.watchTimer = setTimeout(() => {
+    repository.watchTimer = undefined;
+    void retryWatcher(repository);
+  }, watchRetryDelays[repository.watchAttempts]);
+}
+
+async function retryWatcher(repository: Entry): Promise<void> {
+  if (stopping || repository.watchAttempt || repository.state.watch?.status !== "interrupted") return;
+  if (repository.syncing) return;
+  repository.watchAttempts++;
+  const reason = await prepareWatcher(repository, retryWatchTimeout);
+  if (stopping) return;
+  if (reason || !repository.watcher?.ready) {
+    watchFailed(repository, reason ?? watchUnavailable);
+    return;
+  }
+  repository.state = { ...repository.state, watch: { status: "recovering" } };
+  emit(repository.state);
+  if (!repository.active && !repository.database) begin(repository);
+  else schedule(repository);
 }
 
 async function watchRootIdentity(root: string): Promise<{ dev: number; ino: number }> {
@@ -345,13 +379,13 @@ function sameRoot(a: { dev: number; ino: number }, b: { dev: number; ino: number
   return a.dev === b.dev && a.ino === b.ino;
 }
 
-async function startWatcher(repository: Entry): Promise<void> {
+async function startWatcher(repository: Entry, signal: AbortSignal, deadline: number): Promise<void> {
   const root = repository.state.path;
   const identity = await watchRootIdentity(root);
   if (repository.rootIdentity && !sameRoot(identity, repository.rootIdentity)) {
     throw new Error("등록된 위치에 다른 폴더가 있습니다. 원래 저장소 폴더를 복원해 주세요.");
   }
-  shutdown.signal.throwIfAborted();
+  signal.throwIfAborted();
   const scope = sourceWatchScope(root);
   const files = watch(root, {
     persistent: true, ignoreInitial: true, followSymlinks: false,
@@ -359,6 +393,7 @@ async function startWatcher(repository: Entry): Promise<void> {
   });
   let parent: DirectoryWatcher | undefined;
   const watcher = {
+    ready: false,
     ruleRevision: repository.ruleRevision,
     changedRules: scope.changedRules,
     async close() {
@@ -367,15 +402,14 @@ async function startWatcher(repository: Entry): Promise<void> {
     },
   };
   repository.watcher = watcher;
-  let ready = false;
   let abortReady: () => void;
   try {
     await new Promise<void>((resolveReady, reject) => {
-      abortReady = () => reject(shutdown.signal.reason);
-      shutdown.signal.addEventListener("abort", abortReady, { once: true });
+      abortReady = () => reject(signal.reason);
+      signal.addEventListener("abort", abortReady, { once: true });
       const unavailable = (reason: string) => {
         if (stopping || repository.watcher !== watcher) return;
-        if (ready) interruptWatcher(repository, reason);
+        if (watcher.ready) interruptWatcher(repository, reason);
         else reject(new Error(reason));
       };
       files.on("error", () => unavailable(watchUnavailable));
@@ -387,7 +421,7 @@ async function startWatcher(repository: Entry): Promise<void> {
         const rulesChanged = isSourceRule(path);
         if (rulesChanged) {
           // 초기 규칙 이벤트는 준비 완료 시 실제 내용과 대조한다.
-          if (!ready) return;
+          if (!watcher.ready) return;
           repository.ruleRevision++;
         }
         if (event === "addDir" || event === "unlinkDir") scope.forget(filename);
@@ -395,12 +429,16 @@ async function startWatcher(repository: Entry): Promise<void> {
       });
       files.once("ready", () => {
         void watchRootIdentity(root).then((current) => {
+          signal.throwIfAborted();
           if (!sameRoot(identity, current)) throw new Error(rootUnavailable);
+          if (repository.watcher !== watcher) throw new Error(watchUnavailable);
           for (const path of scope.changedRules()) {
             repository.ruleRevision++;
             recordChange(repository, path);
           }
-          ready = true;
+          if (performance.now() >= deadline) throw new Error(watchUnavailable);
+          watcher.ready = true;
+          repository.rootIdentity = identity;
           resolveReady();
         }).catch(reject);
       });
@@ -424,30 +462,43 @@ async function startWatcher(repository: Entry): Promise<void> {
         unavailable(watchUnavailable);
       }
     });
-    repository.rootIdentity = identity;
   } finally {
-    shutdown.signal.removeEventListener("abort", abortReady!);
+    signal.removeEventListener("abort", abortReady!);
   }
 }
 
-async function prepareWatcher(repository: Entry): Promise<boolean> {
-  if (repository.watcher?.ruleRevision === repository.ruleRevision) return true;
-  try {
-    await closeWatcher(repository);
-    if (stopping) return false;
-    await startWatcher(repository);
-    return true;
-  } catch (error) {
-    await closeWatcher(repository);
-    if (stopping) return false;
-    repository.pending = undefined;
-    if (repository.state.watch?.status === "interrupted" && ++repository.watchAttempts < watchRetryDelays.length) return false;
-    const reason = (error as Error).message;
-    repository.state = { ...repository.state, status: "failed", error: repository.state.watch
-      ? `${reason} 문제가 해결되면 다시 시도해 주세요.` : reason };
-    emit(repository.state);
-    return false;
-  }
+async function prepareWatcher(repository: Entry, timeout: number): Promise<string | undefined> {
+  if (repository.watchAttempt) return repository.watchAttempt;
+  if (repository.watcher?.ready && repository.watcher.ruleRevision === repository.ruleRevision) return;
+  const controller = new AbortController();
+  const signal = AbortSignal.any([shutdown.signal, controller.signal]);
+  const deadline = performance.now() + timeout;
+  const timer = setTimeout(() => controller.abort(new Error(watchUnavailable)), timeout);
+  const connect = async () => {
+    do {
+      await closeWatcher(repository);
+      signal.throwIfAborted();
+      await startWatcher(repository, signal, deadline);
+    } while (repository.watcher?.ruleRevision !== repository.ruleRevision);
+  };
+  let abort: () => void;
+  const cancelled = new Promise<never>((_, reject) => {
+    abort = () => reject(signal.reason);
+    if (signal.aborted) abort();
+    else signal.addEventListener("abort", abort, { once: true });
+  });
+  repository.watchAttempt = Promise.race([connect(), cancelled])
+    .then(() => undefined)
+    .catch((error: Error) => {
+      controller.abort(error);
+      void closeWatcher(repository);
+      return error.message;
+    }).finally(() => {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", abort!);
+      repository.watchAttempt = undefined;
+    });
+  return repository.watchAttempt;
 }
 
 function recheckWatcherRules(repository: Entry): void {
@@ -514,20 +565,30 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
   if (repository.state.status === "failed") recheckWatcherRules(repository);
   const paths = new Set([...repository.unapplied, ...(batch?.paths ?? [])]);
   repository.unapplied.clear();
-  const generation = repository.watchGeneration;
-  const canPublish = () => !stopping && generation === repository.watchGeneration;
+  const previous = repository.database;
+  let generation = repository.watchGeneration;
+  let watching = false;
+  const canPublish = () => !stopping && (!previous || !watching || generation === repository.watchGeneration);
   const run = async () => {
     const analysisId = randomUUID();
     const dir = join(work, analysisId);
     try {
-      if (!await prepareWatcher(repository) || !canPublish() ||
-          repository.watcher?.ruleRevision !== repository.ruleRevision) return;
-      const recovering = Boolean(repository.state.watch);
+      if (!repository.state.watch || repository.state.watch.status === "recovering") {
+        const reason = await prepareWatcher(repository, previous || repository.watcher ? retryWatchTimeout : firstWatchTimeout);
+        if (stopping) return;
+        if (reason) watchFailed(repository, reason);
+      }
+      if (stopping) return;
+      generation = repository.watchGeneration;
+      watching = repository.watcher?.ready === true;
+      if (previous && !watching && !commit) return;
+      const recovering = watching && repository.state.watch?.status === "recovering";
       if (recovering) repository.pending = undefined;
       const ruleRevision = repository.ruleRevision;
-      const previous = repository.database;
-      repository.state = { ...repository.state, status: "analyzing", error: undefined,
-        watch: recovering ? { status: "recovering" } : undefined };
+      const rootIdentity = watching && repository.rootIdentity
+        ? repository.rootIdentity : await watchRootIdentity(repository.state.path);
+      if (repository.rootIdentity && !sameRoot(rootIdentity, repository.rootIdentity)) throw new Error(rootUnavailable);
+      repository.state = { ...repository.state, status: "analyzing", error: undefined };
       emit(repository.state);
       await mkdir(dir);
       const databasePath = join(dir, "graph.lbug");
@@ -535,7 +596,7 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       let request: Exclude<AnalysisRequest, { mode: "implementation" | "source" }> = {
         ...target, mode: "initial", allowEmpty: repository.state.path === project && !repository.remote,
       };
-      if (previous) request = recovering || commit || previous.ruleRevision !== ruleRevision
+      if (previous) request = !watching || recovering || commit || previous.ruleRevision !== ruleRevision
         ? { ...target, mode: "recover", baseDatabasePath: previous.path }
         : { ...target, mode: "update", baseDatabasePath: previous.path, changedPaths: [...paths] };
       const result = await runAnalysis(request);
@@ -548,9 +609,20 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       if (commit && (!repository.remote || await cleanBranch(repository.state.path, repository.remote) !== commit)) {
         throw new Error("지도 분석 중 로컬 코드가 바뀌었습니다. 다음 갱신에서 다시 확인합니다.");
       }
-      if (ruleRevision !== repository.ruleRevision) {
+      if (!watching || generation !== repository.watchGeneration) {
+        const currentRevision = repository.ruleRevision;
+        if (!result.ruleInputs || !await verifyAnalysisRules(repository.state.path, result.ruleInputs) ||
+            !sameRoot(rootIdentity, await watchRootIdentity(repository.state.path)) ||
+            currentRevision !== repository.ruleRevision) {
+          throw new Error("분석 중 저장소의 위치나 제외 규칙이 바뀌었습니다. 다시 시도해 주세요.");
+        }
+      } else if (ruleRevision !== repository.ruleRevision) {
         // 규칙 변경 뒤에는 기존 승인 범위로 만든 결과의 공개를 보류한다.
         for (const path of paths) recordChange(repository, path);
+        await rm(dir, { recursive: true, force: true });
+        return;
+      }
+      if (!canPublish()) {
         await rm(dir, { recursive: true, force: true });
         return;
       }
@@ -566,7 +638,10 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       } else {
         await rm(dir, { recursive: true, force: true });
       }
-      repository.state = { ...repository.state, status: "ready", watch: undefined };
+      repository.rootIdentity = rootIdentity;
+      const recovered = recovering && previous && generation === repository.watchGeneration;
+      if (recovered) repository.watchAttempts = 0;
+      repository.state = { ...repository.state, status: "ready", watch: recovered ? undefined : repository.state.watch };
       if (result.replication && result.changed) {
         console.log("World Map 갱신 " + JSON.stringify({
           ...result.replication, parsedFiles: result.parsedFiles,
@@ -663,6 +738,7 @@ function refreshRemote(repository: Entry): Promise<{ tip: string; publication: s
   };
   repository.syncing = refresh().finally(() => {
     repository.syncing = undefined;
+    scheduleWatchRetry(repository);
     schedule(repository);
   });
   return repository.syncing;
@@ -1024,10 +1100,22 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     }
     return;
   }
-  if (request.method === "POST" && route === "/api/retry" && entry?.state.status === "failed") {
+  if (request.method === "POST" && route === "/api/retry" && entry &&
+      (entry.state.status === "failed" || entry.state.watch?.status === "failed" || entry.watchAttempt)) {
     const repository = entry;
+    if (repository.active || repository.watchAttempt || repository.syncing) {
+      json(response, 202, { repository: repository.state });
+      return;
+    }
+    if (repository.state.watch?.status === "failed" && (repository.database || repository.state.status !== "failed")) {
+      repository.watchAttempts = 0;
+      repository.state = { ...repository.state, watch: { status: "interrupted", reason: repository.state.watch.reason } };
+      emit(repository.state);
+      json(response, 202, { repository: repository.state });
+      void retryWatcher(repository);
+      return;
+    }
     recheckWatcherRules(repository);
-    repository.watchAttempts = 0;
     repository.state = { ...repository.state, status: "pending", error: undefined };
     json(response, 202, { repository: repository.state });
     clearTimeout(repository.timer);
@@ -1114,7 +1202,10 @@ async function stop(): Promise<void> {
   if (stopping) return;
   stopping = true;
   clearInterval(remoteInterval);
-  for (const repository of repositories.values()) clearTimeout(repository.timer);
+  for (const repository of repositories.values()) {
+    clearTimeout(repository.timer);
+    clearTimeout(repository.watchTimer);
+  }
   shutdown.abort();
   chats?.close();
   for (const listener of listeners) listener.end();
@@ -1128,7 +1219,8 @@ async function stop(): Promise<void> {
   try {
     await Promise.all([mcp?.close(), preparation.close(), completion.close(), finishObserver?.close(), ...Array.from(repositories.values(), repository => repository.syncing?.catch(() => {}))]);
     await Promise.all([tasks?.close(),
-      ...Array.from(repositories.values(), (repository) => repository.active)]);
+      ...Array.from(repositories.values(), (repository) => repository.active),
+      ...Array.from(repositories.values(), (repository) => repository.watchAttempt)]);
   } finally {
     clearTimeout(timer);
     await Promise.all(Array.from(repositories.values(), async (repository) => {
