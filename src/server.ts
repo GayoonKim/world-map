@@ -87,6 +87,7 @@ interface ChangeBatch {
 interface Entry {
   remote?: RemoteBranch;
   syncing?: Promise<{ tip: string; publication: string }>;
+  updatingRemote?: boolean;
   state: RepositoryState;
   watcher?: { ready: boolean; ruleRevision: number; changedRules(): Iterable<string>; close(): Promise<void> };
   watcherClosing?: Promise<void>;
@@ -345,7 +346,7 @@ function watchFailed(repository: Entry, reason: string): void {
 }
 
 function scheduleWatchRetry(repository: Entry): void {
-  if (stopping || repository.syncing || repository.watchTimer || repository.watchAttempt ||
+  if (stopping || repository.updatingRemote || repository.watchTimer || repository.watchAttempt ||
       repository.state.watch?.status !== "interrupted") return;
   repository.watchTimer = setTimeout(() => {
     repository.watchTimer = undefined;
@@ -355,7 +356,7 @@ function scheduleWatchRetry(repository: Entry): void {
 
 async function retryWatcher(repository: Entry): Promise<void> {
   if (stopping || repository.watchAttempt || repository.state.watch?.status !== "interrupted") return;
-  if (repository.syncing) return;
+  if (repository.updatingRemote) return;
   clearTimeout(repository.watchTimer);
   repository.watchTimer = undefined;
   repository.watchAttempts++;
@@ -388,6 +389,8 @@ async function startWatcher(repository: Entry, signal: AbortSignal, deadline: nu
     throw new Error("등록된 위치에 다른 폴더가 있습니다. 원래 저장소 폴더를 복원해 주세요.");
   }
   signal.throwIfAborted();
+  // 준비에 실패하더라도 첫 분석은 이 감시가 확인한 폴더를 사용한다.
+  repository.rootIdentity ??= identity;
   const scope = sourceWatchScope(root);
   const files = watch(root, {
     persistent: true, ignoreInitial: true, followSymlinks: false,
@@ -441,7 +444,6 @@ async function startWatcher(repository: Entry, signal: AbortSignal, deadline: nu
             recordChange(repository, path);
           }
           watcher.ready = true;
-          repository.rootIdentity = identity;
           resolveReady();
         }).catch(reject);
       });
@@ -591,6 +593,7 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       const rootIdentity = watching && repository.rootIdentity
         ? repository.rootIdentity : await watchRootIdentity(repository.state.path);
       if (repository.rootIdentity && !sameRoot(rootIdentity, repository.rootIdentity)) throw new Error(rootUnavailable);
+      repository.rootIdentity ??= rootIdentity;
       repository.state = { ...repository.state, status: "analyzing", error: undefined };
       emit(repository.state);
       await mkdir(dir);
@@ -641,7 +644,6 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       } else {
         await rm(dir, { recursive: true, force: true });
       }
-      repository.rootIdentity = rootIdentity;
       const recovered = recovering && previous && generation === repository.watchGeneration;
       if (recovered) repository.watchAttempts = 0;
       repository.state = { ...repository.state, status: "ready", watch: recovered ? undefined : repository.state.watch };
@@ -662,6 +664,11 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
   };
   repository.active = run().finally(() => {
     repository.active = undefined;
+    if (!stopping && previous && repository.state.status === "analyzing") {
+      // 폐기된 분석이 끝났으므로 마지막 공개본을 유지한 채 복구 분석을 예약할 수 있다.
+      repository.state = { ...repository.state, status: "ready" };
+      emit(repository.state);
+    }
     schedule(repository);
   });
 }
@@ -709,6 +716,9 @@ function refreshRemote(repository: Entry): Promise<{ tip: string; publication: s
   const refresh = async () => {
     try {
       await repository.active;
+      // 기존 분석을 기다리는 동안에는 감시를 다시 연결할 수 있다.
+      repository.updatingRemote = true;
+      await repository.watchAttempt;
       if (stopping || await repositoryRoot(repository.state.path) !== repository.state.path) {
         throw new Error("지도용 저장소 폴더의 위치를 확인해 주세요.");
       }
@@ -740,6 +750,7 @@ function refreshRemote(repository: Entry): Promise<{ tip: string; publication: s
     }
   };
   repository.syncing = refresh().finally(() => {
+    repository.updatingRemote = false;
     repository.syncing = undefined;
     scheduleWatchRetry(repository);
     schedule(repository);
@@ -1113,11 +1124,14 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       repository.state = { ...repository.state, watch: { status: "interrupted", reason: watch.reason } };
       emit(repository.state);
       json(response, 202, { repository: repository.state });
-      if (repository.syncing) void repository.syncing.catch(() => {}).then(() => retryWatcher(repository));
-      else void retryWatcher(repository);
+      if (repository.syncing && repository.updatingRemote) {
+        void repository.syncing.catch(() => {}).then(() => retryWatcher(repository));
+      } else {
+        void retryWatcher(repository);
+      }
       return;
     }
-    if (repository.active || repository.watchAttempt || repository.syncing ||
+    if (repository.active || repository.syncing || (repository.watchAttempt && repository.state.status !== "failed") ||
         (repository.database && watch?.status === "interrupted")) {
       json(response, 202, { repository: repository.state });
       return;
