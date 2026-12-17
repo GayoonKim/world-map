@@ -366,6 +366,10 @@ async function retryWatcher(repository: Entry): Promise<void> {
     watchFailed(repository, reason ?? watchUnavailable);
     return;
   }
+  if (repository.database && !repository.active) {
+    // 새 감시 연결은 마지막 공개본에서 공백 분석을 시작한다.
+    repository.state = { ...repository.state, status: "ready", error: undefined };
+  }
   repository.state = { ...repository.state, watch: { status: "recovering" } };
   emit(repository.state);
   if (!repository.active && !repository.database) begin(repository);

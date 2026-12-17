@@ -4001,6 +4001,34 @@ test("감시 재연결 뒤 폐기된 증분 분석에 이어 감시 공백을 �
   inspectUpdatedCall((await (await fetch(server.url + "/api/graph")).json()).graph);
 });
 
+test("감시 재연결 뒤 이전 증분 분석 실패가 있어도 감시 공백을 다시 분석한다", { timeout: 25_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const gate = join(root, "watch-gate");
+  const barriers = join(root, "update-barriers");
+  await mkdir(barriers);
+  const server = await startServer(project, {
+    WORLDMAP_TEST_WATCH_GATE: gate, WORLDMAP_TEST_PUBLICATION_BARRIERS: barriers,
+  });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  await expectRepositoryStatus(server, "ready");
+  const unpublished = "Unpublished.swift";
+  await writeFile(join(repository, unpublished), "enum Unpublished {}\n");
+  const failed = await pendingPublication(barriers);
+  await writeFile(join(barriers, failed.replace("ready-", "fail-")), "");
+  await expectRepositoryStatus(server, "failed");
+
+  await writeFile(gate, "");
+  await expectWatchStatus(server, "interrupted");
+  const missed = "AddedAfterFailure.swift";
+  await writeFile(join(repository, missed), "enum AddedAfterFailure {}\n");
+  await unlink(gate);
+  await expectWatchedFile(server, missed);
+  await expectWatchStatus(server, undefined);
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  assert.ok(graph.nodes.some(node => node.path === unpublished));
+});
+
 test("첫 감시 중 교체된 폴더의 파일은 첫 지도에 공개하지 않는다", { timeout: 25_000 }, async (t) => {
   const { repository, project, root, after } = await makeFixture(t);
   const stall = join(root, "watch-stall");
