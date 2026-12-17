@@ -83,6 +83,9 @@ if ((recoveryBarriers || updateBarriers || initialBarriers) && process.argv[1]?.
       if (existsSync(join(barriers, `release-${message.analysisId}`))) {
         clearInterval(timer);
         send(message, ...args);
+      } else if (existsSync(join(barriers, `fail-${message.analysisId}`))) {
+        clearInterval(timer);
+        send({ analysisId: message.analysisId, ok: false, error: "검증용 분석 오류" }, ...args);
       } else if (Date.now() >= deadline) {
         clearInterval(timer);
         send({ analysisId: message.analysisId, ok: false, error: "검증용 공개 대기 시간이 초과됐습니다." }, ...args);

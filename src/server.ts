@@ -356,6 +356,8 @@ function scheduleWatchRetry(repository: Entry): void {
 async function retryWatcher(repository: Entry): Promise<void> {
   if (stopping || repository.watchAttempt || repository.state.watch?.status !== "interrupted") return;
   if (repository.syncing) return;
+  clearTimeout(repository.watchTimer);
+  repository.watchTimer = undefined;
   repository.watchAttempts++;
   const reason = await prepareWatcher(repository, retryWatchTimeout);
   if (stopping) return;
@@ -432,11 +434,12 @@ async function startWatcher(repository: Entry, signal: AbortSignal, deadline: nu
           signal.throwIfAborted();
           if (!sameRoot(identity, current)) throw new Error(rootUnavailable);
           if (repository.watcher !== watcher) throw new Error(watchUnavailable);
-          for (const path of scope.changedRules()) {
+          const changedRules = [...scope.changedRules()];
+          if (performance.now() >= deadline) throw new Error(watchUnavailable);
+          for (const path of changedRules) {
             repository.ruleRevision++;
             recordChange(repository, path);
           }
-          if (performance.now() >= deadline) throw new Error(watchUnavailable);
           watcher.ready = true;
           repository.rootIdentity = identity;
           resolveReady();
@@ -1101,18 +1104,22 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     return;
   }
   if (request.method === "POST" && route === "/api/retry" && entry &&
-      (entry.state.status === "failed" || entry.state.watch?.status === "failed" || entry.watchAttempt)) {
+      (entry.state.status === "failed" || entry.state.watch?.status === "failed" ||
+        (entry.database && entry.state.watch?.status === "interrupted") || entry.watchAttempt)) {
     const repository = entry;
-    if (repository.active || repository.watchAttempt || repository.syncing) {
-      json(response, 202, { repository: repository.state });
-      return;
-    }
-    if (repository.state.watch?.status === "failed" && (repository.database || repository.state.status !== "failed")) {
+    const watch = repository.state.watch;
+    if (watch?.status === "failed" && (repository.database || repository.state.status !== "failed")) {
       repository.watchAttempts = 0;
-      repository.state = { ...repository.state, watch: { status: "interrupted", reason: repository.state.watch.reason } };
+      repository.state = { ...repository.state, watch: { status: "interrupted", reason: watch.reason } };
       emit(repository.state);
       json(response, 202, { repository: repository.state });
-      void retryWatcher(repository);
+      if (repository.syncing) void repository.syncing.catch(() => {}).then(() => retryWatcher(repository));
+      else void retryWatcher(repository);
+      return;
+    }
+    if (repository.active || repository.watchAttempt || repository.syncing ||
+        (repository.database && watch?.status === "interrupted")) {
+      json(response, 202, { repository: repository.state });
       return;
     }
     recheckWatcherRules(repository);

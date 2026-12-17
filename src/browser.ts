@@ -146,6 +146,7 @@ function showSidebarTabs(): void {
 }
 
 const retry = get<HTMLButtonElement>("retry");
+const retryingRepositories = new Set<string>();
 const notice = get("notice");
 const connectionNotice = get("map-connection");
 const graphSection = get("world-map");
@@ -437,20 +438,26 @@ function showAnalysis(repository: RepositoryState | null, hasGraph: boolean): vo
   const status = repository?.status;
   const watch = repository?.watch;
   const failure = repository?.error ?? "분석에 실패했습니다. 경로를 확인해 주세요.";
-  const stale = hasGraph ? "그래프가 최신 상태인지 확인할 수 없습니다. " : "";
   let message = "";
   if (!repository) message = "CLI에서 저장소를 추가하면 코드 관계가 표시됩니다.";
-  else if (watch?.status === "interrupted") {
-    message = `파일 감시가 중단됐습니다. ${stale}${repository.error ?? watch.reason}`;
-  } else if (watch?.status === "recovering") {
-    message = `파일 감시를 복구했습니다. ${stale}${status === "failed" ? failure : "현재 소스를 다시 분석하고 있습니다."}`;
+  else if (!hasGraph && status === "failed") message = failure;
+  else if (watch?.status === "failed" && hasGraph) {
+    message = "파일을 저장해도 지도에 자동으로 반영되지 않습니다.";
+  } else if (watch?.status === "interrupted" && hasGraph) {
+    message = "자동 갱신이 잠시 중단됐습니다.";
+  } else if (watch?.status === "recovering" && hasGraph) {
+    message = status === "failed"
+      ? `최근에 저장한 코드를 지도에 반영하지 못했습니다. 마지막으로 만든 지도를 표시합니다. ${failure}`
+      : "저장한 코드를 지도에 다시 반영하고 있습니다.";
   } else if (status === "failed") {
     message = hasGraph ? `저장한 변경이 그래프에 반영되지 않았습니다. ${failure}` : failure;
   } else if (repository.remoteError) message = repository.remoteError;
   else if (status === "analyzing" && !hasGraph) message = "분석 중";
   get("notice-text").textContent = message;
   get("flight").hidden = hasGraph || status !== "analyzing";
-  retry.hidden = status !== "failed";
+  retry.hidden = !(hasGraph && watch?.status === "failed") &&
+    (status !== "failed" || (hasGraph && watch?.status === "interrupted"));
+  retry.disabled = repository !== null && retryingRepositories.has(repository.id);
   graphSection.setAttribute("aria-busy", String(hasGraph && status === "analyzing"));
   notice.classList.toggle("map-notice--compact", hasGraph);
   notice.hidden = message === "";
@@ -630,16 +637,18 @@ clearMap.addEventListener("click", () => {
 });
 
 retry.addEventListener("click", async () => {
-  if (!graphConnected) return;
+  const id = currentRepository()?.repository.id;
+  if (!graphConnected || !id || retryingRepositories.has(id)) return;
+  retryingRepositories.add(id);
   retry.disabled = true;
   try {
-    const id = currentRepository()?.repository.id;
-    if (id) await request(`/api/retry?repository=${encodeURIComponent(id)}`, {});
+    await request(`/api/retry?repository=${encodeURIComponent(id)}`, {});
     await refresh();
   } catch (error) {
-    get("notice-text").textContent = (error as Error).message;
+    if (currentRepository()?.repository.id === id) get("notice-text").textContent = (error as Error).message;
   } finally {
-    retry.disabled = false;
+    retryingRepositories.delete(id);
+    if (currentRepository()?.repository.id === id) retry.disabled = false;
   }
 });
 
