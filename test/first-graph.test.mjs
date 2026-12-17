@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { once } from "node:events";
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, statfs, unlink, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, statfs, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -3858,6 +3858,96 @@ test("파일 감시가 저장소와 하위 폴더의 제외 규칙을 따르고 
   const saved = join(repository, "Generated", "Saved.swift");
   await atomicSave(saved, "enum Saved {}\n");
   await waitForSource("Generated/Saved.swift");
+});
+
+test("파일 감시가 Windows 경로 구분자를 저장소 루트와 일치시킨다", () => {
+  const sources = new URL("../dist/sources.js", import.meta.url).href;
+  execFileSync(process.execPath, ["--input-type=module", "-e", `
+    import assert from "node:assert/strict";
+    import { registerHooks } from "node:module";
+    import { win32 } from "node:path";
+    import { FSWatcher } from "chokidar";
+    const sources = process.argv[1];
+    const url = "data:text/javascript," + encodeURIComponent(
+      'import { win32 } from "node:path"; export const { basename, dirname, isAbsolute, join, relative, sep } = win32;'
+    );
+    const hook = registerHooks({
+      resolve(specifier, context, next) {
+        if (specifier === "node:path" && context.parentURL === sources) return { url, shortCircuit: true };
+        return next(specifier, context);
+      },
+    });
+    const { sourceWatchScope } = await import(sources);
+    hook.deregister();
+    const root = win32.join("C:/", "worldmap-watch-fixture", "repo");
+    const watcher = new FSWatcher({ ignored: sourceWatchScope(root).ignored });
+    try {
+      assert.equal(watcher._isIgnored(win32.join(root, "Sources", "App.swift")), false);
+      assert.equal(watcher._isIgnored(win32.join(root, ".git", "config")), true);
+    } finally {
+      await watcher.close();
+    }
+  `, sources]);
+});
+
+async function expectRepositoryStatus(server, status) {
+  const deadline = performance.now() + 6_000;
+  let repository;
+  while (performance.now() < deadline) {
+    const { repositories } = await (await fetch(server.url + "/api/group")).json();
+    repository = repositories[0]?.repository;
+    if (repository?.status === status) return repository;
+    await wait(50);
+  }
+  assert.equal(repository?.status, status, repository?.error ?? "저장소 상태가 전환되지 않았습니다.");
+}
+
+test("파일 감시가 심볼릭 링크 제외 규칙의 오류를 공개하고 일반 파일로 교체하면 복구한다", { timeout: 25_000 }, async (t) => {
+  const { repository, project, after } = await makeFixture(t);
+  await writeFile(join(repository, "rules.txt"), "/Synthetic/\n");
+  const rule = join(repository, ".gitignore");
+  await symlink("rules.txt", rule);
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const failed = await expectRepositoryStatus(server, "failed");
+  assert.match(failed.error, /제외 규칙을 읽을 수 없습니다.*\.gitignore/);
+
+  await atomicSave(rule, "/Synthetic/\n");
+  await expectRepositoryStatus(server, "ready");
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  inspectCall(graph);
+});
+
+test("파일 감시가 준비 중 바뀐 제외 규칙으로 재등록하고 후속 저장을 반영한다", { timeout: 25_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const replacement = join(root, "replacement-rule");
+  const pathsLog = join(root, "watched-paths");
+  await mkdir(join(repository, "Generated"));
+  await writeFile(join(repository, "Generated", "Initial.swift"), "enum Initial {}\n");
+  await writeFile(join(repository, ".worldmapignore"), "/Generated/\n");
+  await writeFile(replacement, "/Other/\n");
+  const server = await startServer(project, {
+    WORLDMAP_TEST_WATCH_PATHS: pathsLog,
+    WORLDMAP_TEST_RULE_BEFORE_WATCH: replacement,
+  });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  await expectRepositoryStatus(server, "ready");
+  const first = await (await fetch(server.url + "/api/graph")).json();
+  assert.ok(first.graph.nodes.some(node => node.path === "Generated/Initial.swift"));
+  const paths = (await readFile(pathsLog, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.ok(!paths[0].includes(join("Generated", "Initial.swift")), "첫 감시가 변경 전 규칙을 사용해야 합니다.");
+  assert.ok(paths.at(-1).includes(join("Generated", "Initial.swift")), "재포함한 파일을 감시해야 합니다.");
+
+  await atomicSave(join(repository, "Generated", "Saved.swift"), "enum Saved {}\n");
+  const deadline = performance.now() + 6_000;
+  while (performance.now() < deadline) {
+    const { graph } = await (await fetch(server.url + "/api/graph")).json();
+    if (graph?.nodes.some(node => node.path === "Generated/Saved.swift")) return;
+    await wait(50);
+  }
+  assert.fail("감시 재등록 뒤 저장한 파일이 지도에 반영되지 않았습니다.");
 });
 
 function replacePhotoPolicy(text) {

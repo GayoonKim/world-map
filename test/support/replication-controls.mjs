@@ -28,7 +28,8 @@ if (process.env.WORLDMAP_TEST_NO_COPY_SPACE) {
   });
 }
 
-if ((process.env.WORLDMAP_TEST_WATCH_GATE || process.env.WORLDMAP_TEST_WATCH_PATHS) && process.argv[1]?.endsWith("/server.js")) {
+if ((process.env.WORLDMAP_TEST_WATCH_GATE || process.env.WORLDMAP_TEST_WATCH_PATHS ||
+    process.env.WORLDMAP_TEST_RULE_BEFORE_WATCH) && process.argv[1]?.endsWith("/server.js")) {
   const url = new URL("./watch-controls.mjs", import.meta.url).href;
   registerHooks({
     resolve(specifier, context, nextResolve) {
