@@ -450,6 +450,13 @@ async function prepareWatcher(repository: Entry): Promise<boolean> {
   }
 }
 
+function recheckWatcherRules(repository: Entry): void {
+  const watcher = repository.watcher;
+  if (watcher && watcher.ruleRevision === repository.ruleRevision && [...watcher.changedRules()].length) {
+    repository.ruleRevision++;
+  }
+}
+
 async function runAnalysis(request: AnalysisRequest): Promise<Extract<AnalysisResult, { ok: true }>> {
   const signal = shutdown.signal;
   signal.throwIfAborted();
@@ -504,6 +511,7 @@ function analyzeInChild(request: AnalysisRequest, signal: AbortSignal): Promise<
 
 function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
   if (repository.active || (repository.syncing && !commit) || stopping) return;
+  if (repository.state.status === "failed") recheckWatcherRules(repository);
   const paths = new Set([...repository.unapplied, ...(batch?.paths ?? [])]);
   repository.unapplied.clear();
   const generation = repository.watchGeneration;
@@ -1018,7 +1026,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   }
   if (request.method === "POST" && route === "/api/retry" && entry?.state.status === "failed") {
     const repository = entry;
-    if (repository.watcher && [...repository.watcher.changedRules()].length) repository.ruleRevision++;
+    recheckWatcherRules(repository);
     repository.watchAttempts = 0;
     repository.state = { ...repository.state, status: "pending", error: undefined };
     json(response, 202, { repository: repository.state });

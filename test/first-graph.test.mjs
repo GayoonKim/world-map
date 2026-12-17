@@ -3962,6 +3962,25 @@ test("파일 감시가 준비 중 바뀐 제외 규칙으로 재등록하고 후
   await expectWatchedFile(server, "Generated/Saved.swift");
 });
 
+test("파일 감시가 하위 제외 규칙 복원 뒤 시작된 자동 분석에서도 복구된다", { timeout: 25_000 }, async (t) => {
+  const { repository, project, after } = await makeFixture(t);
+  await writeFile(join(repository, "rules.txt"), "/Synthetic/\n");
+  const rule = join(repository, photoRegion, ".gitignore");
+  await symlink("../rules.txt", rule);
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const failed = await expectRepositoryStatus(server, "failed");
+  assert.match(failed.error, /제외 규칙을 읽을 수 없습니다.*\.gitignore/);
+
+  await atomicSave(rule, "/Synthetic/\n");
+  await atomicSave(join(repository, "Trigger.swift"), "enum Trigger {}\n");
+  await expectRepositoryStatus(server, "ready");
+  const saved = join(photoRegion, "Saved.swift");
+  await atomicSave(join(repository, saved), "enum Saved {}\n");
+  await expectWatchedFile(server, saved);
+});
+
 function replacePhotoPolicy(text) {
   const before = `${initialPolicy}.acceptsFile(bytes: bytes)`;
   assert.equal(text.split(before).length, 2, "검증용 호출 한 줄이 있어야 한다");
