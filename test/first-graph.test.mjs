@@ -3902,6 +3902,55 @@ async function expectRepositoryStatus(server, status) {
   assert.equal(repository?.status, status, repository?.error ?? "저장소 상태가 전환되지 않았습니다.");
 }
 
+async function expectWatchStatus(server, status, timeout = 12_000) {
+  const deadline = performance.now() + timeout;
+  let repository;
+  while (performance.now() < deadline) {
+    const { repositories } = await (await fetch(server.url + "/api/group")).json();
+    repository = repositories[0]?.repository;
+    if (repository && repository.watch?.status === status) return repository;
+    await wait(50);
+  }
+  assert.fail("감시 상태가 전환되지 않았습니다. " + JSON.stringify(repository?.watch));
+}
+
+test("첫 감시가 실패해도 자동 재시도 중에 첫 지도를 공개한다", { timeout: 20_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const gate = join(root, "watch-gate");
+  await writeFile(gate, "");
+  const server = await startServer(project, { WORLDMAP_TEST_WATCH_GATE: gate });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const ready = await expectRepositoryStatus(server, "ready");
+  assert.equal(ready.watch?.status, "interrupted");
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  inspectCall(graph);
+  await expectWatchStatus(server, "failed");
+  assert.equal((await readFile(gate, "utf8")).trim().split("\n").length, 5);
+});
+
+test("첫 감시와 백그라운드 감시가 제한 시간을 넘겨도 지도를 공개한다", { timeout: 20_000 }, async (t) => {
+  const { repository, project, root, after } = await makeFixture(t);
+  const stall = join(root, "watch-stall");
+  await writeFile(stall, "");
+  const server = await startServer(project, { WORLDMAP_TEST_WATCH_STALL: stall });
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const ready = await expectRepositoryStatus(server, "ready");
+  assert.equal(ready.watch?.status, "interrupted");
+  const deadline = performance.now() + 9_000;
+  let attempts;
+  do {
+    attempts = (await readFile(stall, "utf8")).trim().split("\n").map(Number);
+    if (attempts.length < 3) await wait(50);
+  } while (attempts.length < 3 && performance.now() < deadline);
+  assert.equal(attempts.length, 3);
+  assert.ok(attempts[1] - attempts[0] >= 1_450, "첫 감시 1초 제한과 0.5초 지연을 적용해야 합니다.");
+  assert.ok(attempts[2] - attempts[1] >= 2_950, "자동 감시 2초 제한과 1초 지연을 적용해야 합니다.");
+  const { graph } = await (await fetch(server.url + "/api/graph")).json();
+  inspectCall(graph);
+});
+
 async function expectWatchedFile(server, path) {
   const deadline = performance.now() + 6_000;
   while (performance.now() < deadline) {
