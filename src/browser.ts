@@ -361,14 +361,18 @@ async function openRelatedCode(task: TaskItem, review: ReviewSourceTarget, trigg
   openNodeSource(destination.repository, file, trigger, destination);
 }
 
-function setSearchRepository(repository?: string): void {
-  if (searchRepository === repository) return;
-  searchRepository = repository;
+function resetSearch(): void {
   searchQuery = "";
   searchPublication = undefined;
   searchNumber++;
   searchSpinner.hidden = searchMessage.hidden = searchResults.hidden = true;
   searchResults.replaceChildren();
+}
+
+function setSearchRepository(repository?: string): void {
+  if (searchRepository === repository) return;
+  searchRepository = repository;
+  resetSearch();
   updateSearchScope(repositoryNames());
 }
 
@@ -425,6 +429,10 @@ async function searchMap(repository: string, query: string): Promise<void> {
     if (number === searchNumber) searchSpinner.hidden = true;
   }
 }
+
+searchInput.addEventListener("input", () => {
+  if (!searchInput.value.trim()) resetSearch();
+});
 
 searchForm.addEventListener("submit", event => {
   event.preventDefault();
