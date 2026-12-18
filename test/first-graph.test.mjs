@@ -3076,6 +3076,15 @@ test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 �
   await search.fill("validate");
   await search.press("Enter");
   await primaryResult.waitFor();
+  await search.fill("");
+  assert.equal(await results.isVisible(), false, "검색어를 비우면 이전 검색 결과가 바로 사라져야 합니다.");
+  await map.locator("#map-stage").focus();
+  await search.click();
+  assert.equal(await results.isVisible(), false, "검색창을 다시 눌러도 이전 검색 결과가 나타나면 안 됩니다.");
+  await search.fill("validate");
+  assert.equal(await results.isVisible(), false, "검색어를 다시 입력해도 제출 전에는 결과가 나타나면 안 됩니다.");
+  await search.press("Enter");
+  await primaryResult.waitFor();
   const resultFrame = await results.boundingBox();
   assert.ok(resultFrame);
   await map.locator("#map-stage").focus();
