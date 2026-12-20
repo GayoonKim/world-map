@@ -7,12 +7,15 @@ import type { WorkspacePreparationView } from "./plan.js";
 import { isProtected } from "./sources.js";
 import type { PreparationPlan } from "./tasks.js";
 import { includesCommit } from "./remote-sync.js";
+import { sha, writeFinishFile } from "./finish-record.js";
 
 type Git = (repository: string, ...args: string[]) => Promise<string>;
 type Verify = (worktree: string, repository: string) => Promise<{ dev: number; ino: number }>;
 type Status = WorkspacePreparationView["status"];
 export type CleanupTarget = { id: string; tip: string; mergedHead: boolean };
 type PreparationRecord = { status: Exclude<Status, "review">; error?: string };
+export type PreparationBases = Record<string, string>;
+type ApproveBases = () => Promise<PreparationBases | undefined>;
 const rmdirEmpty = (path: string) => rmdir(path).then(() => true, () => false);
 const identity = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 
@@ -40,7 +43,7 @@ async function readRecord(path: string): Promise<string | undefined> {
 
 export function workspacePreparation(
   config: string, repositoryPath: (id: string) => string | undefined, git: Git, verify: Verify, changed: (task: string) => void,
-  exclusive?: (id: string, run: () => Promise<void>) => Promise<void>,
+  exclusive?: (id: string, run: () => Promise<void>, wait?: boolean) => Promise<void>,
 ) {
   const directory = join(config, "workspace-preparation");
   const running = new Map<string, Promise<void>>();
@@ -73,10 +76,43 @@ export function workspacePreparation(
     }
   }
 
-  async function resolve(plan: PreparationPlan) {
+  const basesPath = (version: string) => join(directory, version + ".bases.json");
+
+  async function readBases(version: string): Promise<PreparationBases | undefined> {
+    if (!await missing(directory)) return;
+    if (await realpath(directory) !== directory || !(await lstat(directory)).isDirectory()) {
+      throw new Error("작업 공간 기준 기록 폴더를 확인해 주세요.");
+    }
+    const data = await readRecord(basesPath(version));
+    if (!data) return;
+    const bases: unknown = JSON.parse(data);
+    if (typeof bases !== "object" || !bases || Array.isArray(bases) || !Object.values(bases).every(sha)) {
+      throw new Error("고정한 작업 공간 기준 커밋을 확인해 주세요.");
+    }
+    return bases as PreparationBases;
+  }
+
+  async function pinnedPlan(plan: PreparationPlan): Promise<PreparationPlan> {
+    const single = plan.targets.every(target => target.phaseId !== undefined) && !plan.coveredPhases;
+    const versions = await Promise.all((plan.coveredPhases ?? []).map(async ({ id, version }) =>
+      [id, await readBases(version)] as const));
+    const scoped = new Map(versions);
+    const bases = single ? await readBases(plan.planVersion) : undefined;
+    return { ...plan, targets: plan.targets.map(target => {
+      const pinned = bases ?? scoped.get(target.phaseId ?? "");
+      if (!pinned) return target;
+      if (!Object.hasOwn(pinned, target.repositoryId)) throw new Error("고정한 기준과 수정할 저장소가 일치하지 않습니다.");
+      return { ...target, baseCommit: pinned[target.repositoryId] };
+    }) };
+  }
+
+  async function resolve(plan: PreparationPlan, bases?: PreparationBases) {
     const folder = await lstat(plan.folder);
     if (!folder.isDirectory() || await realpath(plan.folder) !== plan.folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
-    return plan.targets.map(target => {
+    const targetPlan = bases
+      ? { ...plan, targets: plan.targets.map(target => ({ ...target, baseCommit: bases[target.repositoryId] })) }
+      : await pinnedPlan(plan);
+    return targetPlan.targets.map(target => {
       const repository = repositoryPath(target.repositoryId);
       if (!repository) throw new Error(target.repositoryId + " 저장소를 등록한 뒤 다시 시도해 주세요.");
       const worktree = join(plan.folder, target.path);
@@ -158,7 +194,8 @@ export function workspacePreparation(
   }
 
   async function view(plan: PreparationPlan): Promise<WorkspacePreparationView> {
-    const workspaces = plan.targets.map(target => ({
+    const pinned = await pinnedPlan(plan);
+    const workspaces = pinned.targets.map(target => ({
       repository: basename(repositoryPath(target.repositoryId) ?? target.repositoryId), path: target.path, baseCommit: target.baseCommit,
       phaseId: target.phaseId,
     }));
@@ -183,7 +220,33 @@ export function workspacePreparation(
     }
   }
 
-  async function approve(plan: PreparationPlan, getPlan: () => Promise<PreparationPlan>) {
+  async function saveBases(plan: PreparationPlan, bases: PreparationBases, recheck: () => Promise<void>) {
+    const keys = new Set(plan.targets.map(target => target.repositoryId));
+    if (keys.size !== Object.keys(bases).length ||
+        [...keys].some(id => !Object.hasOwn(bases, id) || !sha(bases[id]))) {
+      throw new Error("승인한 작업 공간 기준과 수정할 저장소가 일치하지 않습니다.");
+    }
+    const existing = await readBases(plan.planVersion);
+    if (existing) {
+      if (Object.keys(existing).length !== keys.size || [...keys].some(id => existing[id] !== bases[id])) {
+        throw new Error("이미 승인한 이 단계의 작업 공간 기준을 사용해 주세요.");
+      }
+      return;
+    }
+    for (const target of await resolve(plan, bases)) {
+      if (await missing(target.worktree) && !await owns(target)) {
+        throw new Error("기존 작업 공간의 생성 기록을 확인해 주세요. " + target.path);
+      }
+    }
+    const path = basesPath(plan.planVersion);
+    await mkdir(directory, { mode: 0o700 }).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "EEXIST") throw error;
+    });
+    await recheck();
+    await writeFinishFile(path, bases);
+  }
+
+  async function approve(plan: PreparationPlan, getPlan: () => Promise<PreparationPlan>, approveBases?: ApproveBases) {
     if (preparing(plan)) return view(plan);
     const path = statePath(plan);
     const currentPlan = async () => {
@@ -191,8 +254,16 @@ export function workspacePreparation(
         throw new Error("검토한 뒤 계획이 바뀌었습니다. 최신 계획을 확인하고 다시 승인해 주세요.");
       }
     };
+    let enteredPreparation = false;
+    let failed: string | undefined;
     const preparation = async () => {
+      if (approveBases) {
+        await currentPlan();
+        const bases = await approveBases();
+        if (bases) await saveBases(plan, bases, currentPlan);
+      }
       await state(path, { status: "preparing" });
+      enteredPreparation = true;
       await currentPlan();
       for (const path of plan.otherLayoutPaths ?? []) {
         if (await missing(join(plan.folder, path))) {
@@ -225,6 +296,7 @@ export function workspacePreparation(
           await checkParents(plan.folder, target.worktree, true);
           await currentPlan();
           if (!priorAttempt) await writeFile(attemptPath(target), target.id + "\n", { mode: 0o600, flag: "wx" });
+          if (approveBases) await currentPlan();
           await git(target.repository, "worktree", "add", "--quiet", "-b", target.branch, "--", target.worktree, target.baseCommit);
           if (!await owns(target, "created")) throw new Error("생성한 작업 공간을 확인해 주세요.");
         } catch (error) {
@@ -233,19 +305,22 @@ export function workspacePreparation(
         }
       }
       await currentPlan();
-      for (const version of plan.coveredVersions ?? []) await state(join(directory, version + ".json"), { status: "ready" });
+      for (const { version } of plan.coveredPhases ?? []) await state(join(directory, version + ".json"), { status: "ready" });
       await state(path, { status: "ready" });
     };
-    const job = (exclusive ? exclusive(plan.id, preparation) : preparation()).catch(async error => {
+    const job = (exclusive ? exclusive(plan.id, preparation, Boolean(approveBases)) : preparation()).catch(async error => {
       const detail = error instanceof Error && !("code" in error) ? error.message : "작업 공간 준비 기록과 경로의 쓰기 권한을 확인해 주세요.";
-      await state(path, { status: "failed", error: detail });
+      failed = detail;
+      if (enteredPreparation || !approveBases) await state(path, { status: "failed", error: detail });
     }).catch(() => { console.error("작업 공간 준비 상태를 저장할 수 없습니다."); }).finally(() => {
       for (const path of workspaces(plan)) running.delete(path);
       changed(plan.id);
     });
     for (const path of workspaces(plan)) running.set(path, job);
     changed(plan.id);
-    return view(plan);
+    if (approveBases) await job;
+    const result = await view(plan);
+    return failed ? { ...result, status: "failed" as const, error: failed } : result;
   }
 
   function localFiles(worktree: string): Promise<string> {
@@ -339,9 +414,10 @@ export function workspacePreparation(
     inspectCleanup,
     alreadyRemoved,
     removePrepared,
-    async approve(plan: PreparationPlan, planVersion: string, getPlan: () => Promise<PreparationPlan>) {
+    pinnedBases: (plan: PreparationPlan) => readBases(plan.planVersion),
+    async approve(plan: PreparationPlan, planVersion: string, getPlan: () => Promise<PreparationPlan>, approveBases?: ApproveBases) {
       if (planVersion !== plan.planVersion) throw new RequestError(409, "검토한 뒤 계획이 바뀌었습니다. 최신 계획을 확인하고 다시 승인해 주세요.");
-      return approve(plan, getPlan);
+      return approve(plan, getPlan, approveBases);
     },
     async wait(plan: PreparationPlan) {
       await Promise.all(workspaces(plan).map(path => running.get(path)));

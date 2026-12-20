@@ -35,7 +35,7 @@ export interface PreparationPlan {
   folder: string;
   planVersion: string;
   legacyPlanVersion?: string;
-  coveredVersions?: string[];
+  coveredPhases?: { id: string; version: string }[];
   otherLayoutPaths?: string[];
   targets: { id: string; repositoryId: string; path: string; baseCommit: string; phaseId?: string }[];
 }
@@ -85,6 +85,9 @@ export interface TaskCatalog {
   lookupTask(query: { title?: string; taskId?: string }): Promise<TaskLookup>;
   localClosure(id: string, key?: string): Promise<LocalClosurePlan>;
   removeLocallyClosed(key: string): void;
+  namedPreparation(id: string, phaseId: string, expectedKey?: string): Promise<{
+    title: string; phase: { id: string; title: string }; prerequisites: string[]; plan: PreparationPlan;
+  }>;
   sharedPreparation(id: string, expectedKey?: string): Promise<{ title: string; plan: PreparationPlan }>;
   preview(task: string, listRevision: number): TaskPreview;
   linkedPulls(key: string, id: string, phaseId?: string): PullRequestReference[];
@@ -485,10 +488,12 @@ function taskPreparation(entry: TaskEntry, folder: string, id: string, phaseId?:
       target.path === space.path || target.path.startsWith(space.path + "/") || space.path.startsWith(target.path + "/")))) {
     throw new Error("공유 작업 공간과 단계별 작업 공간의 경로를 구분해 주세요.");
   }
-  const coveredVersions = split && phaseId === undefined
-    ? selected.flatMap(id => entry.phaseVersions?.get(id) ?? []) : undefined;
+  const coveredPhases = split && phaseId === undefined ? selected.flatMap(id => {
+    const version = entry.phaseVersions?.get(id);
+    return version ? [{ id, version }] : [];
+  }) : undefined;
   return { key: item.key, id, folder, planVersion, legacyPlanVersion: phaseId === undefined ? entry.legacyPlanVersion : undefined,
-    targets, otherLayoutPaths, coveredVersions };
+    targets, otherLayoutPaths, coveredPhases };
 }
 
 function reviewPhase(entry: TaskEntry, ref: PullRequestReference): string | undefined {
@@ -762,6 +767,13 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
         changed();
       }
       reading = reading.then(() => reload(number));
+    },
+    async namedPreparation(id, phaseId, expectedKey?) {
+      const { entry, folder, plan } = await namedActiveTask(id, expectedKey);
+      if (plan.delivery !== "separate") throw new RequestError(409, "단계별 PR 계획의 작업을 지정해 주세요.");
+      const order = phaseOrder(plan, phaseId);
+      return { title: plan.title, phase: order.at(-1)!, prerequisites: order.slice(0, -1).map(entry => entry.id),
+        plan: taskPreparation(entry, folder, id, phaseId) };
     },
     async sharedPreparation(id, expectedKey) {
       const { entry, folder, plan } = await namedActiveTask(id, expectedKey);

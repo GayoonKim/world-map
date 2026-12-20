@@ -3,9 +3,9 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { delimiter, join } from "node:path";
+import { delimiter, dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 import test from "node:test";
 import { setTimeout as pause } from "node:timers/promises";
@@ -14,8 +14,13 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { chromium } from "playwright-core";
 import { remoteRepositoryUrl } from "../dist/mcp-repository.js";
+import { readyServer } from "../dist/mcp-launcher.js";
 import { closeLocalTask } from "../dist/local-task-closure.js";
 import { phaseIntegration } from "../dist/pr-integration.js";
+import { finishKey, prepareFinishFolder, withFinishLock, writeFinishFile } from "../dist/finish-record.js";
+import { openTaskCatalog } from "../dist/tasks.js";
+import { verifyWorktree } from "../dist/registered-repositories.js";
+import { workspacePreparation } from "../dist/workspace-preparation.js";
 
 const command = fileURLToPath(new URL("../scripts/world-map.mjs", import.meta.url));
 const serverEntry = fileURLToPath(new URL("../dist/server.js", import.meta.url));
@@ -37,7 +42,7 @@ async function until(read, match, description, timeout = 15_000) {
   assert.fail(description + " " + JSON.stringify(result));
 }
 
-async function fixture(t) {
+async function fixture(t, tracePreparation = false) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-mcp-")));
   const project = join(root, "map");
   const config = join(project, ".worldmap");
@@ -63,6 +68,19 @@ async function fixture(t) {
   await writeFile(join(bin, "gh"), '#!/bin/sh\nexec "$TEST_NODE" "$TEST_DRIVER" "$@"\n', { mode: 0o700 });
   const env = { ...process.env, PATH: bin + delimiter + process.env.PATH, TEST_NODE: process.execPath,
     TEST_DRIVER: driver, TEST_PULLS: pulls, TEST_CALLS: calls, TEST_REMOTE: remote };
+  const preparationTrace = join(root, "preparation-fetches");
+  if (tracePreparation) {
+    const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+    await mkdir(join(root, "tools"));
+    await symlink(realGit, join(root, "tools", "git"));
+    await writeFile(preparationTrace, "");
+    await writeFile(join(bin, "git"), '#!/bin/sh\nroot="$(dirname "$0")/.."\n' +
+      'for arg do\n  case "$arg" in *:refs/world-map/preparation/*)\n' +
+      '    printf "%s\\n" "$arg" >> "$root/preparation-fetches"\n' +
+      '    if test -e "$root/preparation-hold"; then\n      : > "$root/preparation-entered"\n' +
+      '      while test -e "$root/preparation-hold"; do sleep .03; done\n    fi;;\n  esac\ndone\n' +
+      'exec "$root/tools/git" "$@"\n', { mode: 0o700 });
+  }
   let server;
   let exit;
   async function start() {
@@ -80,15 +98,15 @@ async function fixture(t) {
       exit.then(() => assert.fail(errors)),
     ]);
   }
-  async function stop() {
+  async function stop(signal = "SIGTERM") {
     if (server?.exitCode === null && server.signalCode === null) {
-      server.kill("SIGTERM");
+      server.kill(signal);
       await exit;
     }
   }
   t.after(async () => { await stop(); await rm(root, { recursive: true, force: true }); });
   const url = await start();
-  return { project, repo, remote, base, pulls, calls, url, start, stop, env };
+  return { config, project, repo, remote, base, pulls, calls, preparationTrace, url, start, stop, env };
 }
 
 const draft = base => ({
@@ -104,6 +122,263 @@ const draft = base => ({
       { id: "photo", reason: "사진 응답 확인", pullRequests: [{ repository: repositoryName, number: 43 }] },
       { id: "caption", reason: "사진 설명 확인", pullRequests: [{ repository: repositoryName, number: 43 }] },
     ] }],
+});
+
+test("명시한 후속 단계는 선행 병합 SHA를 원격에서 확인하고 승인한 Worktree 기준을 고정한다", { timeout: 65_000 }, async t => {
+  const f = await fixture(t, true);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  let page = await browser.newPage();
+  let current;
+  async function connect() {
+    const client = new Client({ name: "world-map-dependent-worktree", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath,
+      args: [command, "mcp", "--project", f.project, "--approval", "codex"] }));
+    t.after(() => client.close());
+    current = client;
+    const open = { requestId: uuid() };
+    const launch = (await client.callTool({ name: "open_world_map", arguments: open })).structuredContent;
+    assert.equal(launch.status, "awaiting_tab");
+    await page.goto(launch.url);
+    const bound = await until(async () => (await client.callTool({ name: "open_world_map", arguments: open })).structuredContent,
+      value => value?.status === "connected", "Codex 연결 확인");
+    return (name, args = {}) => client.callTool({ name, arguments: { connectionId: bound.connectionId, ...args } });
+  }
+  let call = await connect();
+  const ok = async (name, args) => {
+    const res = await call(name, args);
+    assert.notEqual(res.isError, true, JSON.stringify(res));
+    return res.structuredContent;
+  };
+  const plan = draft(f.base);
+  const ref = number => ({ repository: repositoryName, number });
+  plan.task.phases[1].dependsOn = ["phase-1"];
+  plan.task.phases.push({ id: "phase-3", title: "3단계 충돌 검증", file: "worldmap-plan-third.json", dependsOn: ["phase-1"] });
+  plan.phases[0].changes = [{ id: "foundation", reason: "선행 변경", pullRequests: [ref(41), ref(42)] }];
+  plan.phases.push({ id: "phase-3", summary: "기존 Worktree 보존", changes: [{ id: "old", reason: "별도 작업", pullRequests: [ref(45)] }] });
+  const created = await ok("create_task_plan", { ...plan, selectionRevision: 0 });
+  const before = await ok("read_task", { taskId: plan.task.id });
+  await page.getByRole("tab", { name: "진행 중 작업" }).click();
+  const row = page.locator("details.task-folder").filter({ hasText: plan.task.title });
+  const firstPhase = row.getByRole("button", { name: /^1단계/ });
+  await row.waitFor();
+  if (!await firstPhase.isVisible()) await row.locator(":scope > summary").click();
+  await firstPhase.click();
+  const selection = await until(async () => (await call("read_selected_task")).structuredContent?.selected,
+    result => result?.phaseId === "phase-1", "별도 브라우저 단계 선택 확인");
+  const request = { taskId: plan.task.id, phaseId: "phase-2" };
+  const fetches = async () => (await readFile(f.preparationTrace, "utf8")).trim().split("\n").filter(Boolean).length;
+  const phasePath = id => join(created.taskFolder, "worldmap-phase-" + createHash("sha256").update(id).digest("hex"), "photos");
+
+  const first = await ok("read_task", { taskId: plan.task.id, phaseId: "phase-1" });
+  assert.equal(first.status, "ready", JSON.stringify(first));
+  assert.equal(first.worktrees[0].baseCommit, f.base);
+  assert.equal((await ok("read_task", request)).status, "waiting");
+  assert.equal(await exists(phasePath("phase-2")), false);
+  assert.equal(await fetches(), 0);
+
+  const catalog = await openTaskCatalog(f.project, f.config, [], () => {}, undefined, { observePullReviews: false });
+  const previous = await catalog.completion(before.task.key, plan.task.id, "phase-1");
+  const next = await catalog.completion(before.task.key, plan.task.id, "phase-2");
+  await catalog.close();
+  const tree = git(f.repo, "rev-parse", "HEAD^{tree}");
+  function commit(parent, name) {
+    const sha = git(f.repo, "-c", "commit.gpgsign=false", "commit-tree", tree, "-p", parent, "-m", name);
+    git(f.repo, "push", "-q", f.remote, sha + ":refs/heads/" + name);
+    return sha;
+  }
+  const firstHead = commit(f.base, "first-pr");
+  const secondHead = commit(f.base, "second-pr");
+  const firstMerge = commit(f.base, "first-squash");
+  const secondMerge = commit(firstMerge, "second-squash");
+  const published = commit(secondMerge, "published-main");
+  const later = commit(published, "later-main");
+  const scope = JSON.stringify("phase-1");
+  const pullKey = ({ repository, number }) => JSON.stringify([repository, number]);
+  const receipts = [
+    { ...ref(41), base: "main", head: firstHead, merge: firstMerge },
+    { ...ref(42), base: "main", head: secondHead, merge: secondMerge },
+  ];
+  const key = finishKey(plan.task.id);
+  const folder = await prepareFinishFolder(f.config, key);
+  const record = {
+    id: plan.task.id, task: { key: before.task.key, title: plan.task.title }, request: uuid(), attempt: uuid(),
+    version: before.planVersion, state: "waiting", required: 3, map: {},
+    scopes: { [scope]: { plan: previous.planVersion, completion: previous.completionVersion, approvedVersion: previous.approvalVersion,
+      pulls: previous.references.map(pullKey) } },
+    approvals: Object.fromEntries(receipts.map(pull =>
+      [pullKey(pull), { head: pull.head, branch: pull.base, completion: previous.completionVersion }])),
+    pulls: receipts.slice(0, 1),
+  };
+  const save = () => writeFinishFile(join(folder, "state.json"), record);
+  await save();
+  git(f.remote, "update-ref", "refs/heads/main", firstMerge);
+  assert.equal((await ok("read_task", request)).status, "waiting");
+  assert.equal(await exists(phasePath("phase-2")), false);
+  assert.equal(await fetches(), 0);
+
+  record.pulls = receipts;
+  await save();
+  const wrongBranch = await ok("read_task", request);
+  assert.equal(wrongBranch.status, "blocked", JSON.stringify(wrongBranch));
+  assert.match(wrongBranch.reason, /대상 브랜치/);
+  assert.equal(await exists(phasePath("phase-2")), false);
+  git(f.remote, "update-ref", "refs/heads/main", published);
+  const candidate = await ok("read_task", request);
+  assert.equal(candidate.status, "ready", JSON.stringify(candidate));
+  assert.equal(candidate.worktrees[0].baseCommit, published);
+  assert.equal(candidate.worktrees[0].repository, repositoryName);
+  assert.equal(candidate.worktrees[0].baseBranch, "main");
+  const status = operation => ok("get_operation_status", { operationId: operation.operationId });
+  const wait = operation => until(() => status(operation), result => result.status !== "running", "단계 준비 결과");
+  const approve = (selected, requestId = uuid()) => ok("prepare_task", { ...selected.prepareTarget, requestId });
+
+  git(f.remote, "update-ref", "refs/heads/main", firstMerge);
+  const rejected = await wait(await approve(candidate));
+  assert.equal(rejected.status, "failed", JSON.stringify(rejected));
+  assert.equal(await exists(phasePath("phase-2")), false);
+  git(f.remote, "update-ref", "refs/heads/main", published);
+  const beforeRace = await ok("read_task", request);
+  const hold = join(dirname(f.preparationTrace), "preparation-hold");
+  const entered = join(dirname(f.preparationTrace), "preparation-entered");
+  const firstPhaseFile = join(created.taskFolder, "worldmap-plan-first.json");
+  const originalPlan = await readFile(firstPhaseFile);
+  let racing;
+  await writeFile(hold, "");
+  try {
+    racing = await approve(beforeRace);
+    await until(() => exists(entered), Boolean, "승인 후 원격 조회에 진입");
+    const edited = JSON.parse(originalPlan);
+    edited.changes[0].pullRequests = [ref(41), ref(46)];
+    await json(firstPhaseFile, edited);
+  } finally {
+    await rm(hold, { force: true });
+  }
+  const changedDuringFetch = await wait(racing);
+  assert.equal(changedDuringFetch.status, "failed");
+  assert.match(changedDuringFetch.error, /선행 PR 병합 또는 원격 대상이 바뀌었습니다/);
+  assert.equal(await exists(phasePath("phase-2")), false);
+  assert.equal(await exists(join(f.config, "workspace-preparation", candidate.planVersion + ".bases.json")), false);
+  await writeFile(firstPhaseFile, originalPlan);
+
+  const baseline = await fetches();
+  const requestStart = performance.now();
+  const confirmed = await ok("read_task", request);
+  const readMs = performance.now() - requestStart;
+  git(f.remote, "update-ref", "refs/heads/main", later);
+  let unlock;
+  let acquired;
+  const held = new Promise(resolve => { unlock = resolve; });
+  const signal = new Promise(resolve => { acquired = resolve; });
+  const lock = withFinishLock(f.config, key, async () => { acquired(); await held; });
+  await signal;
+  const requestId = uuid();
+  let operation;
+  try {
+    operation = await approve(confirmed, requestId);
+    assert.equal((await status(operation)).status, "running");
+    assert.equal(await exists(phasePath("phase-2")), false);
+    assert.equal(await fetches(), baseline + 1);
+  } finally {
+    unlock();
+    await lock;
+  }
+  const released = performance.now();
+  const ready = await wait(operation);
+  const afterLockMs = performance.now() - released;
+  assert.equal(ready.status, "succeeded", JSON.stringify(ready));
+  assert.equal(ready.result.worktrees[0].baseCommit, published);
+  assert.equal(git(phasePath("phase-2"), "rev-parse", "HEAD"), published);
+  assert.equal(git(f.repo, "rev-parse", "HEAD"), f.base);
+  assert.equal(git(f.repo, "symbolic-ref", "--short", "HEAD"), "main");
+  assert.equal(await fetches(), baseline + 2);
+  assert.equal((await approve(confirmed, requestId)).operationId, operation.operationId);
+  assert.equal(await fetches(), baseline + 2);
+  assert.equal(git(f.repo, "worktree", "list", "--porcelain").split("\n").filter(line => line.startsWith("worktree ")).length, 2);
+  assert.deepEqual((await ok("read_selected_task")).selected, selection);
+  await row.waitFor();
+  assert.equal(await page.getByText("작업 공간 준비됨", { exact: true }).count(), 0);
+  assert.equal(await page.getByRole("button", { name: "실행 승인", exact: true }).count(), 0);
+  t.diagnostic(JSON.stringify({ readMs, afterLockMs, remoteFetches: 2 }));
+  assert.equal((await ok("read_task", { taskId: plan.task.id })).phases[0].planVersion, before.phases[0].planVersion);
+  assert.equal((await ok("read_task", { taskId: plan.task.id })).implementation[0].baseCommit, f.base);
+
+  const preparation = workspacePreparation(f.config, id => id === "photos" ? f.repo : undefined,
+    async (folder, ...args) => git(folder, ...args), verifyWorktree, () => {});
+  assert.equal((await preparation.view(next)).workspaces[0].baseCommit, published);
+  assert.equal((await preparation.inspectCleanup(next))[0].tip, published);
+
+  const existing = phasePath("phase-3");
+  git(f.repo, "worktree", "add", "--quiet", "-b", "older-worktree", "--", existing, f.base);
+  await writeFile(join(existing, "main.ts"), "// 미커밋 변경\n");
+  await writeFile(join(existing, "note.txt"), "원래 파일\n");
+  git(existing, "add", "main.ts");
+  const preservedStatus = git(existing, "status", "--porcelain", "--untracked-files=all");
+  const conflict = await wait(await approve(await ok("read_task", { taskId: plan.task.id, phaseId: "phase-3" })));
+  assert.equal(conflict.status, "failed");
+  assert.match(conflict.error, /기존 폴더|기존 작업 공간/);
+  assert.equal(git(existing, "branch", "--show-current"), "older-worktree");
+  assert.equal(git(existing, "rev-parse", "HEAD"), f.base);
+  assert.equal(git(existing, "status", "--porcelain", "--untracked-files=all"), preservedStatus);
+  assert.equal(await readFile(join(existing, "note.txt"), "utf8"), "원래 파일\n");
+
+  const beforeRestart = await ok("read_task", request);
+  let releaseRestart;
+  let acquiredRestart;
+  const restartHeld = new Promise(resolve => { releaseRestart = resolve; });
+  const restartAcquired = new Promise(resolve => { acquiredRestart = resolve; });
+  const restartLock = withFinishLock(f.config, key, async () => { acquiredRestart(); await restartHeld; });
+  await restartAcquired;
+  let recovering;
+  try {
+    recovering = await approve(beforeRestart);
+    assert.equal((await status(recovering)).status, "running");
+    await f.stop("SIGKILL");
+    git(f.remote, "update-ref", "refs/heads/main", firstMerge);
+  } finally {
+    releaseRestart();
+    await restartLock;
+  }
+  await current.close();
+  await page.close();
+  await f.start();
+  const savedViews = join(f.config, "mcp", "views.json");
+  const recovered = await until(async () => JSON.parse(await readFile(savedViews, "utf8")).operations
+    .find(item => item.operationId === recovering.operationId), item => item?.status === "failed", "원격을 다시 확인한 복구 결과");
+  assert.match(recovered.error, /대상 브랜치/);
+  assert.equal(git(phasePath("phase-2"), "rev-parse", "HEAD"), published);
+  git(f.remote, "update-ref", "refs/heads/main", later);
+  page = await browser.newPage();
+  call = await connect();
+  const diskPin = await ok("read_task", request);
+  assert.equal(diskPin.worktrees[0].baseCommit, published);
+  const preserved = await wait(await approve(diskPin));
+  assert.equal(preserved.status, "succeeded", JSON.stringify(preserved));
+  assert.equal(preserved.result.worktrees[0].path, ready.result.worktrees[0].path);
+  assert.equal(git(phasePath("phase-2"), "rev-parse", "HEAD"), published);
+  assert.equal((await readFile(join(folder, "state.json"), "utf8")).includes(firstMerge), true);
+
+  plan.phases[0].changes[0].pullRequests = [ref(41), ref(46)];
+  await json(join(created.taskFolder, "worldmap-plan-first.json"), plan.phases[0]);
+  const updated = await openTaskCatalog(f.project, f.config, [], () => {}, undefined, { observePullReviews: false });
+  let relinked;
+  try {
+    relinked = await until(() => updated.completion(before.task.key, plan.task.id, "phase-1").catch(() => undefined),
+      Boolean, "새 선행 PR 연결 검토");
+  } finally {
+    await updated.close();
+  }
+  record.pulls = [receipts[0], { ...receipts[1], ...ref(46), merge: later }];
+  record.scopes[scope] = { plan: relinked.planVersion, completion: relinked.completionVersion, approvedVersion: relinked.approvalVersion,
+    pulls: relinked.references.map(pullKey) };
+  record.approvals = Object.fromEntries(record.pulls.map(pull =>
+    [pullKey(pull), { head: pull.head, branch: pull.base, completion: relinked.completionVersion }]));
+  await save();
+  const blockedPin = await ok("read_task", request);
+  assert.equal(blockedPin.planVersion, diskPin.planVersion);
+  assert.equal(blockedPin.status, "blocked");
+  assert.match(blockedPin.reason, /승인한 기준 커밋에 현재 계획의 선행 PR 병합이 포함되지 않습니다/);
+  assert.equal(git(phasePath("phase-2"), "rev-parse", "HEAD"), published);
 });
 
 test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 같은 탭에 마무리 결과를 표시한다",
@@ -374,6 +649,10 @@ test("Codex 승인으로 실행하고 승인 카드 없이 연결 탭의 단계�
   await b.goto(f.url);
   const connected = await until(() => ok("open_world_map", open), value => value.status === "connected", "Codex 탭 연결");
   const link = { connectionId: connected.connectionId };
+  const views = JSON.parse(await readFile(join(f.config, "mcp", "views.json"), "utf8"));
+  const savedLink = views.links.find(entry => entry.id === connected.connectionId);
+  assert.equal(savedLink.connected, true);
+  assert.equal(savedLink.approvalMode, "codex");
   const modeMismatch = await shared("open_world_map", { ...link, requestId: uuid() });
   assert.equal(modeMismatch.isError, true);
   assert.match(modeMismatch.structuredContent.error, /승인 방식/);
@@ -1262,6 +1541,17 @@ if (args.includes('clone') && args.at(-2) === config.remote) {
 
     const descriptorPath = join(temp, ".worldmap", "mcp", "server.json");
     const initial = await readFile(descriptorPath, "utf8").then(JSON.parse);
+    const projectId = createHash("sha256").update(temp).digest("hex");
+    assert.ok(initial.run);
+    try {
+      for (const stale of [{ run: uuid() }, { run: undefined }, { run: undefined, pid: undefined }]) {
+        await writeFinishFile(descriptorPath, { ...initial, ...stale, secret: "0".repeat(64) });
+        assert.equal(await readyServer(temp, projectId), undefined);
+      }
+    } finally {
+      await writeFinishFile(descriptorPath, initial);
+    }
+    assert.equal((await readyServer(temp, projectId))?.pid, initial.pid);
     process.kill(initial.pid, "SIGTERM");
     await until(() => {
       try { process.kill(initial.pid, 0); return true; }

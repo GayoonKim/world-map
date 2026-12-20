@@ -1,4 +1,5 @@
 import { execFile } from "node:child_process";
+import { randomUUID } from "node:crypto";
 import { promisify } from "node:util";
 
 const exec = promisify(execFile);
@@ -54,6 +55,34 @@ export async function git(folder: string, ...args: string[]): Promise<string> {
 export async function includesCommit(folder: string, commit: string, tip: string): Promise<boolean> {
   if (!revision(commit) || !revision(tip)) return false;
   return git(folder, "merge-base", "--is-ancestor", commit, tip).then(() => true, () => false);
+}
+
+export async function verifyPreparationRemote(folder: string, remote: RemoteBranch, commits: readonly string[],
+  approvedBase?: string): Promise<string> {
+  const url = await git(folder, "config", "--get", "remote.origin.url").catch(() => "");
+  if (!validBranch(remote.branch) || githubRepository(url) !== remote.repository) {
+    throw new Error("등록된 원격 저장소와 대상 브랜치를 확인해 주세요.");
+  }
+  const snapshot = "refs/world-map/preparation/" + randomUUID();
+  try {
+    await git(folder, "fetch", "--no-tags", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=",
+      "origin", "refs/heads/" + remote.branch + ":" + snapshot);
+    const tip = await git(folder, "rev-parse", "--verify", snapshot + "^{commit}");
+    if (!revision(tip) || (approvedBase !== undefined && !await includesCommit(folder, approvedBase, tip))) {
+      throw new Error("등록된 대상 브랜치에서 승인한 기준 커밋을 확인할 수 없습니다.");
+    }
+    const included = await Promise.all(commits.map(commit => includesCommit(folder, commit, approvedBase ?? tip)));
+    if (included.includes(false)) {
+      throw new Error(approvedBase ? "승인한 기준 커밋에 현재 계획의 선행 PR 병합이 포함되지 않습니다."
+        : "등록된 대상 브랜치에서 선행 PR 병합을 확인할 수 없습니다.");
+    }
+    return tip;
+  } catch (error) {
+    if (error instanceof Error && !("code" in error)) throw error;
+    throw new Error("원격 대상 브랜치를 확인하지 못했습니다. 연결과 접근 권한을 확인해 주세요.");
+  } finally {
+    await git(folder, "update-ref", "-d", snapshot);
+  }
 }
 
 export async function cleanBranch(folder: string, remote: RemoteBranch): Promise<string> {
