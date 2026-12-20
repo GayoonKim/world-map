@@ -13,6 +13,7 @@ import type { CurrentPull, IssueDecisionSource, IssueView, ReviewAssessment, Rev
 import type { MergedPull } from "./remote-sync.js";
 import { isProtected, readSource } from "./sources.js";
 import { RequestError } from "./local-http.js";
+import { readLocalClosure } from "./local-task-closure.js";
 
 interface TaskEntry {
   completionVersion?: string;
@@ -66,10 +67,24 @@ export interface TaskChatTarget {
   phaseVersions?: ReadonlyMap<string, string>;
 }
 
+export interface LocalClosurePlan {
+  key: string;
+  id: string;
+  title: string;
+  folder: string;
+  version: string;
+  phaseIds: string[];
+  acceptance: string[];
+  linkedPulls: PullRequestReference[];
+  preparation?: PreparationPlan;
+}
+
 export interface TaskCatalog {
   readonly root: string;
   list(): TaskList;
   lookupTask(query: { title?: string; taskId?: string }): Promise<TaskLookup>;
+  localClosure(id: string, key?: string): Promise<LocalClosurePlan>;
+  removeLocallyClosed(key: string): void;
   sharedPreparation(id: string, expectedKey?: string): Promise<{ title: string; plan: PreparationPlan }>;
   preview(task: string, listRevision: number): TaskPreview;
   linkedPulls(key: string, id: string, phaseId?: string): PullRequestReference[];
@@ -104,12 +119,12 @@ type TaskLookup =
   | { status: "not_found" }
   | { status: "ambiguous"; candidates: Omit<TaskMatch, "key">[] }
   | { status: "found"; task: { key: string; id: string; title: string; folder: string };
-      planVersion?: string; delivery: "shared" | "separate"; review: TaskPlan["review"];
+      planVersion?: string; closureVersion?: string; delivery: "shared" | "separate"; review: TaskPlan["review"];
       workspaces: TaskPlan["workspaces"]; implementation: TaskPlan["implementation"];
       phases: (PhasePlan & { title: string; dependsOn: string[]; planVersion?: string })[];
       linkedPulls: PullRequestReference[] };
 
-async function taskMatches(root: string): Promise<TaskMatch[]> {
+async function taskMatches(root: string, closed: (id: string) => Promise<boolean>): Promise<TaskMatch[]> {
   const folders = await readdir(root, { withFileTypes: true });
   const matches: TaskMatch[] = [];
   for (const folder of folders.sort((a, b) => a.name.localeCompare(b.name))) {
@@ -118,6 +133,7 @@ async function taskMatches(root: string): Promise<TaskMatch[]> {
       id?: unknown; title?: unknown; workspaces?: { repositoryId?: unknown }[];
     } | undefined;
     if (typeof raw?.id !== "string" || typeof raw?.title !== "string" || !raw.id.trim() || !raw.title.trim()) continue;
+    if (await closed(raw.id.trim())) continue;
     const repositoryIds = Array.isArray(raw.workspaces)
       ? raw.workspaces.flatMap(space => typeof space?.repositoryId === "string" ? [space.repositoryId] : [])
       : [];
@@ -486,11 +502,13 @@ type PlanApproval = (plan: PreparationPlan) => Promise<boolean>;
 
 export async function openTaskCatalog(project: string, config: string, argv: string[], changed: () => void,
   approved?: PlanApproval, options?: { observePullReviews?: boolean }): Promise<TaskCatalog> {
-  return openTaskCatalogAt(await taskFolder(project, config, argv), changed, approved, options);
+  return openTaskCatalogAt(await taskFolder(project, config, argv), changed, approved, {
+    ...options, closedTask: async id => Boolean(await readLocalClosure(config, id)),
+  });
 }
 
 export async function openTaskCatalogAt(root: string, changed: () => void, approved?: PlanApproval,
-  { observePullReviews = true } = {}): Promise<TaskCatalog> {
+  { observePullReviews = true, closedTask = async (_id: string) => false } = {}): Promise<TaskCatalog> {
   if (await realpath(root).catch(() => undefined) !== root || !(await lstat(root).catch(() => undefined))?.isDirectory()) {
     throw new Error("작업 폴더의 실제 경로와 읽기 권한을 확인해 주세요.");
   }
@@ -596,7 +614,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       for (const folder of folders.sort((a, b) => a.name.localeCompare(b.name))) {
         if (!folder.isDirectory() || isProtected(root, join(root, folder.name))) continue;
         const entry = await readTask(root, folder.name, entries.get(folder.name));
-        if (entry) next.set(folder.name, entry);
+        if (entry && (!entry.plan || !await closedTask(entry.plan.id))) next.set(folder.name, entry);
       }
       const ids = new Map<string, TaskEntry>();
       for (const entry of next.values()) {
@@ -658,11 +676,21 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
   }
 
   async function readActiveTask(key: string, id: string) {
+    if (await closedTask(id)) throw new RequestError(409, "이미 종료된 작업입니다.");
     const folder = join(root, key);
     if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
     const entry = await readTask(root, key, entries.get(key));
     if (entry?.plan?.id !== id) throw new RequestError(409, entry?.item.error ?? "진행 중 작업과 계획을 다시 열어 주세요.");
     return { entry, folder, plan: entry.plan };
+  }
+
+  async function namedActiveTask(id: string, expectedKey?: string) {
+    if (error) throw new RequestError(409, error);
+    const matches = (await taskMatches(root, closedTask)).filter(task => task.id === id);
+    if (matches.length !== 1 || (expectedKey !== undefined && matches[0].key !== expectedKey)) {
+      throw new RequestError(409, "진행 중 작업의 ID를 다시 확인해 주세요.");
+    }
+    return readActiveTask(matches[0].key, id);
   }
 
   async function currentTask(key: string, id: string) {
@@ -697,7 +725,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     list: () => ({ tasks: Array.from(entries.values(), ({ item }) => item), revision: publishedRevision, error }),
     async lookupTask({ title, taskId }) {
       if (error) throw new RequestError(409, error);
-      const tasks = await taskMatches(root);
+      const tasks = await taskMatches(root, closedTask);
       const hits = tasks.filter(task => taskId === undefined ? task.title === title?.trim() : task.id === taskId);
       if (!hits.length) return { status: "not_found" };
       if (hits.length > 1) return { status: "ambiguous", candidates: hits.map(({ id, title, repositoryIds }) => ({ id, title, repositoryIds })) };
@@ -717,17 +745,26 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
           tests: phase.tests ?? (plan.phases.length === 1 ? plan.review.tests : undefined) };
       });
       return { status: "found", task: { key: hit.key, id: plan.id, title: plan.title, folder },
-        planVersion: entry.planVersion, delivery: plan.delivery ?? "shared", review: plan.review,
+        planVersion: entry.planVersion, closureVersion: entry.completionVersion, delivery: plan.delivery ?? "shared", review: plan.review,
         workspaces: plan.workspaces, implementation: plan.implementation, phases, linkedPulls: references(entry) };
     },
-    async sharedPreparation(id, expectedKey) {
-      if (error) throw new RequestError(409, error);
-      const matches = (await taskMatches(root)).filter(task => task.id === id);
-      if (matches.length !== 1 || (expectedKey !== undefined && matches[0].key !== expectedKey)) {
-        throw new RequestError(409, "준비할 진행 중 작업의 ID를 다시 확인해 주세요.");
+    async localClosure(id, key) {
+      const { entry, folder, plan } = await namedActiveTask(id, key);
+      if (!entry.completionVersion) throw new RequestError(409, "종료할 작업의 최신 계획을 확인해 주세요.");
+      return { key: entry.item.key, id, folder, title: plan.title, version: entry.completionVersion,
+        phaseIds: plan.phases.map(phase => phase.id), acceptance: plan.review.acceptance,
+        linkedPulls: references(entry), preparation: entry.planVersion ? taskPreparation(entry, folder, id) : undefined };
+    },
+    removeLocallyClosed(key) {
+      const number = ++revision;
+      if (entries.delete(key)) {
+        publishedRevision++;
+        changed();
       }
-      const { key } = matches[0];
-      const { entry, folder, plan } = await readActiveTask(key, id);
+      reading = reading.then(() => reload(number));
+    },
+    async sharedPreparation(id, expectedKey) {
+      const { entry, folder, plan } = await namedActiveTask(id, expectedKey);
       if (plan.delivery === "separate") throw new RequestError(409, "단계별 PR 계획은 기존 단계 준비를 사용해 주세요.");
       return { title: plan.title, plan: taskPreparation(entry, folder, id) };
     },

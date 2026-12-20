@@ -1,9 +1,9 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { createServer } from "node:http";
-import { access, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join } from "node:path";
 import { createInterface } from "node:readline";
@@ -14,6 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { chromium } from "playwright-core";
 import { remoteRepositoryUrl } from "../dist/mcp-repository.js";
+import { closeLocalTask } from "../dist/local-task-closure.js";
 
 const command = fileURLToPath(new URL("../scripts/world-map.mjs", import.meta.url));
 const serverEntry = fileURLToPath(new URL("../dist/server.js", import.meta.url));
@@ -113,7 +114,7 @@ test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 
     t.after(() => client.close());
     const actual = (await client.listTools()).tools.map(tool => tool.name);
     assert.deepEqual(actual, ["open_world_map", "add_repository", "read_selected_task", "read_task", "read_selected_pr", "create_task_plan",
-      "show_code_flow", "prepare_task", "finish_pr", "get_operation_status"]);
+      "show_code_flow", "prepare_task", "complete_local_task", "cancel_local_task", "finish_pr", "get_operation_status"]);
     const call = (name, args) => client.callTool({ name, arguments: args });
     const ok = async (name, args) => {
       const reply = await call(name, args);
@@ -635,6 +636,223 @@ test("Codex가 이름으로 최신 전체 작업을 읽고 지도 선택과 관�
   assert.equal(retried.status, "succeeded", JSON.stringify(retried));
   assert.deepEqual(retried.result.worktrees.map(({ path }) => path), [first, occupied]);
   assert.equal(git(first, "branch", "--show-current"), firstBranch);
+});
+
+test("Codex 로컬 완료와 보존 취소는 Git과 계획을 보존하고 진행 중 목록만 갱신한다", { timeout: 85_000 }, async t => {
+  const f = await fixture(t);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const second = await browser.newPage();
+  const sha = input => createHash("sha256").update(input).digest("hex");
+  const root = join(f.project, ".worldmap", "tasks");
+  const records = join(f.project, ".worldmap", "local-task-closure");
+  const callFor = async approvalMode => {
+    const client = new Client({ name: "world-map-local-closure", version: "1" });
+    await client.connect(new StdioClientTransport({ command: process.execPath,
+      args: [command, "mcp", "--project", f.project, ...(approvalMode ? ["--approval", approvalMode] : [])], stderr: "pipe" }));
+    t.after(() => client.close());
+    return (name, args) => client.callTool({ name, arguments: args });
+  };
+  const call = await callFor("codex");
+  const browserCall = await callFor();
+  async function connect(invoke, tab) {
+    const args = { requestId: uuid() };
+    await tab.goto((await invoke("open_world_map", args)).structuredContent.url);
+    const link = await until(async () => (await invoke("open_world_map", args)).structuredContent,
+      result => result?.status === "connected", "로컬 종료 탭 연결");
+    await tab.getByRole("tab", { name: "진행 중 작업" }).click();
+    return { connectionId: link.connectionId };
+  }
+  const link = await connect(call, page);
+  const otherLink = await connect(browserCall, second);
+  const ok = async (name, args) => {
+    const response = await call(name, { ...link, ...args });
+    assert.notEqual(response.isError, true, JSON.stringify(response));
+    return response.structuredContent;
+  };
+  async function add(id, kind) {
+    const { task, phases } = draft(f.base);
+    task.id = id;
+    task.title = "로컬 종료 " + id;
+    task.delivery = "shared";
+    if (kind === "report" || kind === "empty") { delete task.implementation; task.workspaces = []; }
+    if (kind !== "pr") phases[1].changes = [{ id: "photo", reason: "로컬 확인" }];
+    const folder = join(root, id);
+    await mkdir(folder);
+    await json(join(folder, "worldmap-task.json"), task);
+    for (const [index, phase] of task.phases.entries()) await json(join(folder, phase.file), phases[index]);
+    return { folder, task, phases };
+  }
+  const read = taskId => ok("read_task", { taskId });
+  const input = plan => ({ taskId: plan.task.id, closureVersion: plan.closureVersion, requestId: uuid() });
+  const result = operation => until(() => ok("get_operation_status", { operationId: operation.operationId }),
+    item => ["succeeded", "failed"].includes(item.status), "종료 결과 확인");
+  const prepare = async plan => {
+    const operation = await ok("prepare_task", { requestId: uuid(), taskId: plan.task.id, planVersion: plan.planVersion, target: "task" });
+    const ready = await result(operation);
+    assert.equal(ready.status, "succeeded", JSON.stringify(ready));
+    return ready.result.worktrees[0].path;
+  };
+  const listed = (tab, title) => tab.locator("details.task-folder").filter({ hasText: title });
+  const verify = (path, args) => execFileSync("git", ["-C", path, "--no-optional-locks", ...args]);
+
+  const code = await add("verified-code", "code");
+  const cancelled = await add("dirty-worktree", "cancel");
+  const pending = await add("pending-pr", "pr");
+  const report = await add("report-only", "report");
+  const empty = await add("no-worktree", "code");
+  const untouched = join(empty.folder, "photos");
+  await writeFile(untouched, "작업 공간 자리에 있는 기존 파일\n");
+  const dirtyPlan = await read(cancelled.task.id);
+  const codePlan = await read(code.task.id);
+  const initialReportPlan = await read(report.task.id);
+  assert.match(initialReportPlan.closureVersion, /^[a-f0-9]{64}$/);
+  assert.equal(initialReportPlan.planVersion, undefined);
+  const checkout = await prepare(codePlan);
+  const dirtyTree = await prepare(dirtyPlan);
+  await writeFile(join(checkout, "main.ts"), "export const verified = 42;\n");
+  git(checkout, "add", "main.ts");
+  git(checkout, "-c", "commit.gpgsign=false", "commit", "-qm", "Verified local result");
+  execFileSync(process.execPath, ["-e", "const assert=require('node:assert/strict');const fs=require('node:fs');assert.match(fs.readFileSync('main.ts','utf8'), /verified = 42/);"], { cwd: checkout });
+  const commit = git(checkout, "rev-parse", "HEAD");
+  const verification = JSON.stringify({ head: commit, checks: [{ name: "로컬 결과 확인", exitCode: 0 }] });
+  await writeFile(join(code.folder, "checks.json"), verification);
+  const artifact = { kind: "commits", worktrees: [{ path: checkout, commit, verification: { path: "checks.json", sha256: sha(verification) } }] };
+  const pendingRejected = await call("complete_local_task", { ...link, ...input(await read(pending.task.id)), result: artifact });
+  assert.equal(pendingRejected.isError, true);
+  assert.match(pendingRejected.structuredContent.error, /PR 마무리/);
+  const denied = await browserCall("cancel_local_task", { ...otherLink, ...input(dirtyPlan) });
+  assert.equal(denied.isError, true);
+  assert.equal(await exists(records), false);
+  await listed(second, cancelled.task.title).waitFor();
+
+  await writeFile(join(checkout, "main.ts"), "export const verified = 43;\n");
+  const rejected = await result(await ok("complete_local_task", { ...input(codePlan), result: artifact }));
+  assert.equal(rejected.status, "failed");
+  assert.match(rejected.error, /검사 뒤 Worktree/);
+  assert.equal(await readFile(join(checkout, "main.ts"), "utf8"), "export const verified = 43;\n");
+  await writeFile(join(checkout, "main.ts"), "export const verified = 42;\n");
+  const completed = await result(await ok("complete_local_task", { ...input(codePlan), result: artifact }));
+  assert.equal(completed.status, "succeeded", JSON.stringify(completed));
+  assert.equal(completed.result.outcome, "completed");
+  assert.equal(git(checkout, "rev-parse", "HEAD"), commit);
+  for (const tab of [page, second]) await listed(tab, code.task.title).waitFor({ state: "detached" });
+
+  const reportBody = "사진 검색 결과 확인.\n";
+  await writeFile(join(report.folder, "report.md"), reportBody);
+  const evidence = { kind: "report", acceptance: report.task.review.acceptance,
+    report: { path: "report.md", sha256: sha(reportBody) } };
+  await json(join(report.folder, report.task.phases[0].file), { ...report.phases[0], summary: "새 검토 범위" });
+  const stale = await call("complete_local_task", { ...link, ...input(initialReportPlan), result: evidence });
+  assert.equal(stale.isError, true);
+  assert.match(stale.structuredContent.error, /계획이 바뀌었습니다/);
+  const reportPlan = await read(report.task.id);
+  const bad = await result(await ok("complete_local_task", { ...input(reportPlan), result: { ...evidence,
+    report: { ...evidence.report, sha256: "0".repeat(64) } } }));
+  assert.equal(bad.status, "failed");
+  assert.equal((await result(await ok("complete_local_task", { ...input(reportPlan), result: evidence }))).status, "succeeded");
+  assert.equal(await readFile(join(report.folder, "report.md"), "utf8"), reportBody);
+
+  await writeFile(join(dirtyTree, "main.ts"), "export const staged = 1;\n");
+  git(dirtyTree, "add", "main.ts");
+  await writeFile(join(dirtyTree, "main.ts"), "export const unstaged = 2;\n");
+  await writeFile(join(dirtyTree, "untracked.txt"), "미추적 변경\n");
+  const exclude = git(dirtyTree, "rev-parse", "--path-format=absolute", "--git-path", "info/exclude");
+  await writeFile(exclude, "ignored.txt\n");
+  await writeFile(join(dirtyTree, "ignored.txt"), "무시 파일\n");
+  const index = git(dirtyTree, "rev-parse", "--path-format=absolute", "--git-path", "index");
+  const treeFiles = [index, join(dirtyTree, "main.ts"), join(dirtyTree, "untracked.txt"), join(dirtyTree, "ignored.txt"),
+    join(cancelled.folder, "worldmap-task.json"), join(cancelled.folder, cancelled.task.phases[0].file)];
+  const snapshot = async () => ({ files: await Promise.all(treeFiles.map(path => readFile(path))),
+    status: verify(dirtyTree, ["status", "--porcelain", "--untracked-files=all", "--ignored"]),
+    head: git(dirtyTree, "rev-parse", "HEAD"), branch: git(dirtyTree, "branch", "--show-current") });
+  const before = await snapshot();
+  const request = input(dirtyPlan);
+  const [first, replay] = await Promise.all([ok("cancel_local_task", request), ok("cancel_local_task", request)]);
+  assert.equal(first.operationId, replay.operationId);
+  const closed = await result(first);
+  assert.equal(closed.status, "succeeded", JSON.stringify(closed));
+  assert.deepEqual(closed.result.worktrees, [dirtyTree]);
+  assert.deepEqual(await snapshot(), before);
+  assert.deepEqual(await read(cancelled.task.id), { status: "not_found" });
+  for (const tab of [page, second]) {
+    await listed(tab, cancelled.task.title).waitFor({ state: "detached" });
+    await listed(tab, pending.task.title).waitFor();
+    assert.equal(await tab.locator(".mcp-operation-panel").isVisible(), false);
+  }
+  const emptyResult = await result(await ok("cancel_local_task", input(await read(empty.task.id))));
+  assert.equal(emptyResult.status, "succeeded", JSON.stringify(emptyResult));
+  assert.deepEqual(emptyResult.result.worktrees, []);
+  assert.equal(await exists(join(empty.folder, "worldmap-task.json")), true);
+  assert.equal(await readFile(untouched, "utf8"), "작업 공간 자리에 있는 기존 파일\n");
+  assert.equal((await readdir(records)).length, 4);
+
+  await f.stop();
+  const reopened = await f.start();
+  await second.goto(reopened);
+  await second.getByRole("tab", { name: "진행 중 작업" }).click();
+  await listed(second, pending.task.title).waitFor();
+  for (const original of [code, cancelled, report, empty]) {
+    assert.equal(await listed(second, original.task.title).count(), 0);
+    assert.deepEqual(await read(original.task.id), { status: "not_found" });
+  }
+  assert.deepEqual(await snapshot(), before);
+});
+
+test("로컬 결과 검증 도중 계획이 바뀌면 종료를 기록하지 않는다", async t => {
+  const config = await realpath(await mkdtemp(join(tmpdir(), "worldmap-local-closure-")));
+  t.after(() => rm(config, { recursive: true, force: true }));
+  const original = "검색 결과가 표시됐습니다.\n";
+  await writeFile(join(config, "report.md"), original);
+  const closureVersion = "1".repeat(64);
+  const approval = { taskId: "report", taskKey: "local-report", closureVersion, result: { kind: "report",
+    report: { path: "report.md", sha256: createHash("sha256").update(original).digest("hex") }, acceptance: ["결과 표시"] } };
+  let reads = 0;
+  const catalog = {
+    localClosure() {
+      return { id: approval.taskId, key: approval.taskKey, folder: config, phaseIds: [], linkedPulls: [],
+        acceptance: ["결과 표시"], version: ++reads === 3 ? "2".repeat(64) : closureVersion };
+    },
+    removeLocallyClosed() { assert.fail("변경된 계획의 작업이 종료됐습니다."); },
+  };
+  await assert.rejects(closeLocalTask(config, catalog, "complete_local_task", uuid(), approval,
+    () => assert.fail("보고서 작업에 Worktree가 없습니다."), async () => false, async () => false), /계획이 바뀌었습니다/);
+  assert.deepEqual(await readdir(join(config, "local-task-closure")), []);
+  assert.equal(await readFile(join(config, "report.md"), "utf8"), original);
+});
+
+test("로컬 완료의 최종 계획 확인 중 Git 상태가 바뀌면 종료를 기록하지 않는다", async t => {
+  const config = await realpath(await mkdtemp(join(tmpdir(), "worldmap-local-closure-")));
+  t.after(() => rm(config, { recursive: true, force: true }));
+  git(config, "init", "-qb", "main");
+  const source = "export const before = 1;\n";
+  await writeFile(join(config, "local.ts"), source);
+  git(config, "add", "local.ts");
+  git(config, "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid", "-c", "core.hooksPath=/dev/null",
+    "-c", "commit.gpgsign=false", "commit", "-qm", "Fixture");
+  const commit = git(config, "rev-parse", "HEAD");
+  const tree = join(config, "worktree");
+  git(config, "worktree", "add", "-qb", "codex/local", tree);
+  const record = JSON.stringify({ head: commit, checks: [{ name: "로컬 검사", exitCode: 0 }] });
+  await writeFile(join(config, "checks.json"), record);
+  const closureVersion = "1".repeat(64);
+  const approval = { taskId: "code", taskKey: "local-code", closureVersion, result: { kind: "commits",
+    worktrees: [{ path: tree, commit, verification: { path: "checks.json", sha256: createHash("sha256").update(record).digest("hex") } }] } };
+  const changed = source + "// 검사 이후 수정\n";
+  let reads = 0;
+  const catalog = {
+    async localClosure() {
+      if (++reads === 3) await writeFile(join(tree, "local.ts"), changed);
+      return { id: approval.taskId, key: approval.taskKey, folder: config, phaseIds: [], linkedPulls: [],
+        version: closureVersion, preparation: { targets: [{ path: "worktree", repositoryId: "test" }] } };
+    },
+    removeLocallyClosed() {},
+  };
+  await assert.rejects(closeLocalTask(config, catalog, "complete_local_task", uuid(), approval,
+    async () => ({ status: "ready" }), async () => false, async () => true), /검사 뒤 Worktree/);
+  assert.deepEqual(await readdir(join(config, "local-task-closure")), []);
+  assert.equal(await readFile(join(tree, "local.ts"), "utf8"), changed);
 });
 
 test("앱 공통 MCP가 꺼진 프로젝트를 열고 URL 저장소를 같은 지도에 한 번만 추가한다",

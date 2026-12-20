@@ -89,6 +89,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   changed(key: string, id: string): void;
   suppliedPull?: (ref: PullReference, branch: string) => MergedPull | undefined;
   exclusive?: (id: string, run: () => Promise<void>) => Promise<void>;
+  register?: (id: string, run: () => Promise<void>) => Promise<void>;
   transferred?: (id: string) => Promise<boolean>;
 }) {
   const directory = join(config, "remote-completion");
@@ -765,6 +766,12 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
 
   const api = {
     checkPreparation,
+    async pending(key: string, id: string, phases: string[]) {
+      const job = slot(key, id);
+      if (arming.has(job) || resuming.has(job)) return true;
+      const records = await Promise.all([undefined, ...phases].map(phase => load(key, id, phase)));
+      return records.some(record => record && record.state !== "completed");
+    },
     prepare(key: string, id: string, request: string) {
       const target = catalog()?.chatTarget(key, id);
       if (!target || !target.planVersion) return;
@@ -810,7 +817,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       }
       const jobs: Job[] = [];
       const jobKey = slot(key, id);
-      const register = (arming.get(jobKey) ?? Promise.resolve()).catch(() => {}).then(async () => {
+      const registerJobs = async () => {
         if (!remote) return;
         if (await dependencies.transferred?.(id)) throw new RequestError(409, "이 작업은 finish-pr로 마무리해 주세요.");
         const catalogNow = catalog();
@@ -888,7 +895,9 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
           active.set(scoped, job);
         }
         if (!jobs.length) throw new RequestError(409, "현재 작업 계획과 PR을 다시 확인해 주세요.");
-      });
+      };
+      const register = (arming.get(jobKey) ?? Promise.resolve()).catch(() => {}).then(() =>
+        remote && dependencies.register ? dependencies.register(id, registerJobs) : registerJobs());
       arming.set(jobKey, register);
       try { await register; }
       finally {

@@ -26,6 +26,7 @@ import { registeredRepositories, verifyWorktree } from "./registered-repositorie
 import { FinishBusy, finishKey, readFinish, withFinishLock } from "./finish-record.js";
 import { observeFinishPr } from "./finish-pr-observer.js";
 import { createMcp } from "./mcp-server.js";
+import { closeLocalTask, readLocalClosure } from "./local-task-closure.js";
 import { prepareMcpRepository, remoteRepositoryUrl } from "./mcp-repository.js";
 import { cleanBranch, git, githubRepository, includesCommit, syncRemote, validBranch, validRepository, type RemoteBranch } from "./remote-sync.js";
 
@@ -240,6 +241,7 @@ const preparation = workspacePreparation(config, id => repositories.get(id)?.sta
   emitEvent("task-preparation", { task });
   void tasks?.refreshPullReviews();
 }, (id, prepare) => withFinishLock(config, finishKey(id), async () => {
+  if (await readLocalClosure(config, id)) throw new Error("이미 종료된 작업입니다.");
   const finishing = await readFinish(config, finishKey(id));
   if (finishing && finishing.state !== "waiting") throw new Error("진행 중인 PR 마무리를 먼저 확인해 주세요.");
   await prepare();
@@ -270,6 +272,10 @@ const completion = remoteCompletion(config, () => tasks, {
   transferred: async id => !!await readFinish(config, finishKey(id)),
   exclusive: (id, run) => withFinishLock(config, finishKey(id), run, true).catch(error => {
     if (!(error instanceof FinishBusy)) throw error;
+  }),
+  register: (id, run) => withFinishLock(config, finishKey(id), run).catch(error => {
+    if (error instanceof FinishBusy) throw new RequestError(409, error.message);
+    throw error;
   }),
   changed: (key, id) => emitEvent("remote-completion", { key, id }),
 });
@@ -1267,6 +1273,15 @@ async function start(): Promise<void> {
     addRepository: addMcpRepository,
     prepared: preparation.view,
     busy: async plan => await implementationActivity(plan) === "busy",
+    async closeLocal(kind, operationId, input) {
+      if (!tasks) throw new RequestError(409, "현재 작업 폴더를 열 수 없습니다.");
+      return closeLocalTask(config, tasks, kind, operationId, input, preparation.view, async plan =>
+        await completion.pending(plan.key, plan.id, plan.phaseIds) ||
+        Boolean(plan.preparation && await implementationActivity(plan.preparation) === "busy"), async (repositoryId, path) => {
+        const repository = repositories.get(repositoryId)?.state.path;
+        return repository !== undefined && await verifyWorktree(path, repository).then(() => true, () => false);
+      });
+    },
     async prepare(plan, latest) {
       completion.checkPreparation(plan);
       if (await implementationActivity(plan) === "busy") throw new Error("이 작업 공간의 구현이 끝난 뒤 다시 요청해 주세요.");

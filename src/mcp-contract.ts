@@ -84,6 +84,15 @@ const request = { requestId: uuid };
 const connection = { connectionId: uuid };
 const selection = { ...connection, selectionRevision: { type: "integer", minimum: 0 } };
 const execution = { ...request, ...selection, taskId: id, planVersion: version };
+const closure = { ...request, ...connection, taskId: id, closureVersion: version };
+const evidence = object({ path: { type: "string", minLength: 1, maxLength: 1500 }, sha256: version });
+const localResult = { oneOf: [
+  object({ kind: { const: "commits" }, worktrees: { type: "array", minItems: 1, maxItems: 64, items: object({
+    path: { type: "string", minLength: 1, maxLength: 1500 },
+    commit: { type: "string", pattern: "^(?:[a-f0-9]{40}|[a-f0-9]{64})$" }, verification: evidence,
+  }) } }),
+  object({ kind: { const: "report" }, report: evidence, acceptance: { ...strings, minItems: 1, maxItems: 100 } }),
+] };
 function tool<Schema extends ReturnType<typeof object>>(name: string, description: string, inputSchema: Schema,
   readOnly = false, destructive = false) {
   return { name, description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: destructive } };
@@ -112,6 +121,10 @@ export const worldMapTools = [
         { required: ["selectionRevision", "phaseId"], not: { required: ["target"] } },
         { required: ["target"], not: { anyOf: [{ required: ["selectionRevision"] }, { required: ["phaseId"] }] } },
       ] }),
+  tool("complete_local_task", "Codex에서 승인한 PR 없는 작업을 닫고 확인한 로컬 커밋 또는 보고서를 원래 위치에 보존합니다. read_task의 closureVersion을 사용하고 결과는 get_operation_status에서 확인합니다.",
+    object({ ...closure, result: localResult })),
+  tool("cancel_local_task", "Codex에서 승인한 작업을 취소하고 계획, Worktree와 미커밋 변경을 원래 위치에 보존합니다. read_task의 closureVersion을 사용하고 결과는 get_operation_status에서 확인합니다.",
+    object(closure)),
   tool("finish_pr", "검토한 PR의 병합과 정리를 연결한 탭에 승인 요청합니다. 결과는 get_operation_status에서 확인합니다.",
     object({ ...execution, phaseId: id, completionVersion: version, pr: object({ ...pr, head, base: head, baseRef: id }),
       mergeMethod: { type: "string", enum: ["merge", "squash", "rebase"] } },
@@ -134,9 +147,10 @@ export type MapTaskProgress = {
   status: "ready" | "completed";
 };
 
+export type LocalClosureKind = "complete_local_task" | "cancel_local_task";
 export type MapOperation = {
   operationId: string;
-  kind: "prepare_task" | "finish_pr" | "show_code_flow" | "add_repository";
+  kind: "prepare_task" | "finish_pr" | "show_code_flow" | "add_repository" | LocalClosureKind;
   status: "awaiting_approval" | "running" | "rejected" | "expired" | "failed" | "succeeded";
   title: string;
   details: string[];
