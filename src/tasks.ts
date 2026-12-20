@@ -69,6 +69,8 @@ export interface TaskChatTarget {
 export interface TaskCatalog {
   readonly root: string;
   list(): TaskList;
+  lookupTask(query: { title?: string; taskId?: string }): Promise<TaskLookup>;
+  sharedPreparation(id: string, expectedKey?: string): Promise<{ title: string; plan: PreparationPlan }>;
   preview(task: string, listRevision: number): TaskPreview;
   linkedPulls(key: string, id: string, phaseId?: string): PullRequestReference[];
   phaseApprovalVersion(key: string, id: string, phaseId: string): string | undefined;
@@ -95,6 +97,33 @@ async function readJson(root: string, file: string, collect?: (source: string) =
   collect?.(content);
   try { return JSON.parse(content); }
   catch { throw new Error("JSON 형식을 확인해 주세요."); }
+}
+
+type TaskMatch = { key: string; id: string; title: string; repositoryIds: string[] };
+type TaskLookup =
+  | { status: "not_found" }
+  | { status: "ambiguous"; candidates: Omit<TaskMatch, "key">[] }
+  | { status: "found"; task: { key: string; id: string; title: string; folder: string };
+      planVersion?: string; delivery: "shared" | "separate"; review: TaskPlan["review"];
+      workspaces: TaskPlan["workspaces"]; implementation: TaskPlan["implementation"];
+      phases: (PhasePlan & { title: string; dependsOn: string[]; planVersion?: string })[];
+      linkedPulls: PullRequestReference[] };
+
+async function taskMatches(root: string): Promise<TaskMatch[]> {
+  const folders = await readdir(root, { withFileTypes: true });
+  const matches: TaskMatch[] = [];
+  for (const folder of folders.sort((a, b) => a.name.localeCompare(b.name))) {
+    if (!folder.isDirectory() || isProtected(root, join(root, folder.name))) continue;
+    const raw = await readJson(root, join(root, folder.name, commonPlanName)).catch(() => undefined) as {
+      id?: unknown; title?: unknown; workspaces?: { repositoryId?: unknown }[];
+    } | undefined;
+    if (typeof raw?.id !== "string" || typeof raw?.title !== "string" || !raw.id.trim() || !raw.title.trim()) continue;
+    const repositoryIds = Array.isArray(raw.workspaces)
+      ? raw.workspaces.flatMap(space => typeof space?.repositoryId === "string" ? [space.repositoryId] : [])
+      : [];
+    matches.push({ key: folder.name, id: raw.id.trim(), title: raw.title.trim(), repositoryIds: [...new Set(repositoryIds)] });
+  }
+  return matches;
 }
 
 async function taskFolder(project: string, config: string, argv: string[]): Promise<string> {
@@ -628,15 +657,19 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     throw error;
   }
 
+  async function readActiveTask(key: string, id: string) {
+    const folder = join(root, key);
+    if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
+    const entry = await readTask(root, key, entries.get(key));
+    if (entry?.plan?.id !== id) throw new RequestError(409, entry?.item.error ?? "진행 중 작업과 계획을 다시 열어 주세요.");
+    return { entry, folder, plan: entry.plan };
+  }
+
   async function currentTask(key: string, id: string) {
     if (error || entries.get(key)?.plan?.id !== id || entries.get(key)?.item.error) {
       throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
     }
-    const folder = join(root, key);
-    if (await realpath(folder) !== folder) throw new Error("작업 폴더의 실제 경로를 확인해 주세요.");
-    const entry = await readTask(root, key, entries.get(key));
-    if (entry?.plan?.id !== id) throw new Error("진행 중 작업과 계획을 다시 열어 주세요.");
-    return { entry, folder };
+    return readActiveTask(key, id);
   }
 
   async function preparation(key: string, id: string, phaseId?: string) {
@@ -662,6 +695,42 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
     root,
     refreshPullReviews,
     list: () => ({ tasks: Array.from(entries.values(), ({ item }) => item), revision: publishedRevision, error }),
+    async lookupTask({ title, taskId }) {
+      if (error) throw new RequestError(409, error);
+      const tasks = await taskMatches(root);
+      const hits = tasks.filter(task => taskId === undefined ? task.title === title?.trim() : task.id === taskId);
+      if (!hits.length) return { status: "not_found" };
+      if (hits.length > 1) return { status: "ambiguous", candidates: hits.map(({ id, title, repositoryIds }) => ({ id, title, repositoryIds })) };
+      const [hit] = hits;
+      if (tasks.some(task => task.key !== hit.key && task.id === hit.id)) {
+        throw new RequestError(409, "같은 작업 ID가 중복됩니다. 계획의 작업 ID를 확인해 주세요.");
+      }
+      const { entry, folder, plan } = await readActiveTask(hit.key, hit.id);
+      if (title !== undefined && plan.title !== title.trim()) {
+        throw new RequestError(409, "작업 이름이 바뀌었습니다. 최신 이름으로 다시 조회해 주세요.");
+      }
+      const ordered = [...new Set(plan.phases.flatMap(({ id }) => phaseOrder(plan, id)))];
+      const phases = ordered.map(({ id, title, dependsOn }) => {
+        const phase = entry.phases.get(id);
+        if (!phase || typeof phase === "string") throw new RequestError(409, phase ?? "세부 계획을 확인해 주세요.");
+        return { ...phase, title, dependsOn, planVersion: entry.phaseVersions?.get(id),
+          tests: phase.tests ?? (plan.phases.length === 1 ? plan.review.tests : undefined) };
+      });
+      return { status: "found", task: { key: hit.key, id: plan.id, title: plan.title, folder },
+        planVersion: entry.planVersion, delivery: plan.delivery ?? "shared", review: plan.review,
+        workspaces: plan.workspaces, implementation: plan.implementation, phases, linkedPulls: references(entry) };
+    },
+    async sharedPreparation(id, expectedKey) {
+      if (error) throw new RequestError(409, error);
+      const matches = (await taskMatches(root)).filter(task => task.id === id);
+      if (matches.length !== 1 || (expectedKey !== undefined && matches[0].key !== expectedKey)) {
+        throw new RequestError(409, "준비할 진행 중 작업의 ID를 다시 확인해 주세요.");
+      }
+      const { key } = matches[0];
+      const { entry, folder, plan } = await readActiveTask(key, id);
+      if (plan.delivery === "separate") throw new RequestError(409, "단계별 PR 계획은 기존 단계 준비를 사용해 주세요.");
+      return { title: plan.title, plan: taskPreparation(entry, folder, id) };
+    },
     chatTarget(key, id, phaseId) {
       const entry = entries.get(key);
       if (error || entry?.plan?.id !== id || entry.item.error) return;

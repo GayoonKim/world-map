@@ -61,6 +61,7 @@ export async function runMcp(args: string[]): Promise<void> {
     "사용자가 World Map을 열어 달라면 open_world_map을 호출하세요. 실행 중인 서버가 없으면 World Map이 시작합니다. awaiting_tab이면 반환한 주소를 내장 브라우저에서 여세요.",
     "기존 World Map 탭은 현재 대화의 connectionId를 사용하거나, 사용자가 가리킨 미연결 탭의 wmView를 reuseViewId로 전달하세요. 같은 요청을 조회해 connected를 확인하세요.",
     "원격 저장소 URL을 지도에 추가해 달라는 요청에는 add_repository를 사용하세요.",
+    "작업 이름을 명시하면 read_task로 프로젝트의 최신 계획을 읽으세요. 동명이면 대화에서 구분하고, 작업을 임의로 선택하지 마세요.",
     approvalMode === "codex"
       ? "준비와 PR 마무리는 Codex의 도구 승인을 받은 호출에서 실행합니다. get_operation_status로 결과를 확인해 대화에 전달하세요."
       : "구현 준비와 PR 마무리의 실행 승인은 연결한 World Map 탭에서 받습니다.",
@@ -68,7 +69,7 @@ export async function runMcp(args: string[]): Promise<void> {
   const registeredTools = worldMapTools.map(tool => {
     if (approvalMode !== "codex") return tool;
     if (tool.name === "prepare_task") return { ...tool, description:
-      "Codex에서 승인한 작업과 단계의 전용 worktree를 준비합니다. get_operation_status로 결과를 확인합니다." };
+      "Codex에서 승인한 Worktree를 준비합니다. 이름으로 찾은 공유 작업 전체에는 read_task 응답의 task.id를 taskId로, planVersion과 target: task를 함께 전달합니다. 기존 단계 선택은 selectionRevision과 phaseId를 사용합니다. get_operation_status로 결과를 확인합니다." };
     if (tool.name === "finish_pr") return { ...tool, description:
       "Codex에서 승인한 PR 커밋을 지정한 대상 브랜치에 병합하고 지도와 작업 상태를 갱신합니다. get_operation_status로 결과를 확인합니다." };
     return tool;
@@ -115,7 +116,13 @@ export async function runMcp(args: string[]): Promise<void> {
       isError = true;
       value = { code: "WORLD_MAP_UNAVAILABLE", error: error instanceof Error ? error.message : "World Map 연결을 확인해 주세요." };
     }
-    return { isError, structuredContent: value, content: [{ type: "text", text: JSON.stringify(value) }] };
+    const content = [{ type: "text" as const, text: JSON.stringify(value) }];
+    const result = value.result;
+    if (!isError && value.kind === "prepare_task" && value.status === "succeeded" && result &&
+        typeof result === "object" && !Object.hasOwn(result, "phaseId")) {
+      content.push({ type: "text", text: "공유 Worktree 준비가 끝났습니다. 앞서 read_task에서 읽은 계획과 이 응답의 result.worktrees를 사용하세요. 같은 계획은 처음 조회한 내용을 재사용하고, 준비만 요청받았다면 이 결과를 보고 마치세요." });
+    }
+    return { isError, structuredContent: value, content };
   });
   await server.connect(new StdioServerTransport());
 }
