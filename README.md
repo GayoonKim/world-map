@@ -33,7 +33,7 @@ npm이 설치 여부를 물으면 `y`를 입력하세요. 처음 실행하면 Wo
 world-map mcp
 ```
 
-Codex 사용자 설정의 `config.toml`에 실행 명령과 두 도구의 승인 설정을 함께 등록합니다.
+Codex 사용자 설정의 `config.toml`에 실행 명령과 준비, 로컬 종료 및 PR 마무리의 승인 설정을 함께 등록합니다.
 
 ```toml
 [mcp_servers.world-map]
@@ -41,6 +41,12 @@ command = "world-map"
 args = ["mcp", "--approval", "codex"]
 
 [mcp_servers.world-map.tools.prepare_task]
+approval_mode = "prompt"
+
+[mcp_servers.world-map.tools.complete_local_task]
+approval_mode = "prompt"
+
+[mcp_servers.world-map.tools.cancel_local_task]
 approval_mode = "prompt"
 
 [mcp_servers.world-map.tools.finish_pr]

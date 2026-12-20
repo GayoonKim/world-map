@@ -6,12 +6,13 @@ import { basename, join } from "node:path";
 import { readFinishFile, writeFinishFile, finishKey, withFinishLock, type FinishRecord } from "./finish-record.js";
 import { executeFinishPr } from "./finish-pr.js";
 import { RequestError } from "./local-http.js";
-import { mapViewLeaseMilliseconds, worldMapTools, type MapOperation, type MapSelection, type MapTaskProgress, type MapViewSnapshot, type McpApprovalMode } from "./mcp-contract.js";
+import { mapViewLeaseMilliseconds, worldMapTools, type MapOperation, type MapSelection, type MapTaskProgress, type MapViewSnapshot, type McpApprovalMode, type LocalClosureKind } from "./mcp-contract.js";
 import { createTaskPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
 import type { WorkspacePreparationView } from "./plan.js";
 import { currentPull, matchesPull, type ReviewBasis } from "./pr-review.js";
 import { git } from "./remote-sync.js";
 import { remoteRepositoryUrl } from "./mcp-repository.js";
+import { isLocalClosure, type LocalClosureInput } from "./local-task-closure.js";
 
 const linkLife = 5 * 60_000;
 const approvalLife = 10 * 60_000;
@@ -35,6 +36,7 @@ type Dependencies = {
   prepare: RunPreparation;
   prepared(plan: PreparationPlan): Promise<WorkspacePreparationView>;
   busy(plan: PreparationPlan): Promise<boolean>;
+  closeLocal(kind: LocalClosureKind, operationId: string, input: LocalClosureInput): Promise<Record<string, unknown>>;
   changed(viewId: string): void;
 };
 
@@ -234,7 +236,8 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       return viewOf(prior);
     }
     const sharedPreparation = kind === "prepare_task" && input.target === "task";
-    const selectionBound = kind !== "add_repository" && !sharedPreparation;
+    const localClosure = isLocalClosure(kind);
+    const selectionBound = kind !== "add_repository" && !sharedPreparation && !localClosure;
     if (selectionBound) selectionVersion(view, input.selectionRevision);
     let title: string;
     let details: string[];
@@ -258,6 +261,18 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       }
       title = String(flow.title);
       details = [];
+    } else if (localClosure) {
+      if (link.approvalMode !== "codex") return failure("로컬 작업 종료는 Codex 실행 승인으로 연결해 주세요.");
+      const closing = await catalog().localClosure(String(input.taskId));
+      if (closing.version !== input.closureVersion) {
+        return failure("작업 계획이 바뀌었습니다. 최신 작업을 읽고 다시 승인해 주세요.");
+      }
+      if (kind === "complete_local_task" && closing.linkedPulls.length) {
+        return failure("연결된 PR은 PR 마무리 흐름으로 처리해 주세요.");
+      }
+      title = closing.title;
+      details = [closing.folder];
+      input = { ...input, taskKey: closing.key };
     } else if (sharedPreparation) {
       if (link.approvalMode !== "codex") return failure("공유 Worktree 준비는 Codex 실행 승인으로 연결해 주세요.");
       const prepared = await catalog().sharedPreparation(String(input.taskId));
@@ -296,7 +311,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       if (duplicate.fingerprint !== fingerprint) return failure("같은 요청 ID에는 같은 실행 대상을 사용해 주세요.");
       return viewOf(duplicate);
     }
-    const execution = kind === "prepare_task" || kind === "finish_pr";
+    const execution = kind === "prepare_task" || kind === "finish_pr" || localClosure;
     const approvalMode = execution ? link.approvalMode : undefined;
     const runNow = !execution || approvalMode === "codex";
     const operation: Operation = {
@@ -345,6 +360,11 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
 
   async function execute(operation: Operation, recovering = false) {
     const { input } = operation;
+    if (isLocalClosure(operation.kind)) {
+      const { taskId, taskKey, closureVersion, result } = input as LocalClosureInput;
+      return complete(operation, await dependencies.closeLocal(operation.kind, operation.operationId,
+        { taskId, taskKey, closureVersion, result }));
+    }
     if (operation.kind === "add_repository") {
       return complete(operation, await dependencies.addRepository(String(input.url)));
     }
@@ -462,7 +482,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     return {
       viewId, selection: view.selection, selectionRevision: view.selectionRevision, flow: view.flow, flowOperationId: view.flowOperationId,
       connected: alreadyConnected(viewId), taskProgress: [...taskProgress.values()],
-      operations: operations.slice(-30).map(op => ({
+      operations: operations.filter(op => !isLocalClosure(op.kind)).slice(-30).map(op => ({
         ...viewOf(op),
         ...(op.kind === "show_code_flow" && op.status === "running" ? { flow: { ...record(op.input.flow), publications: op.input.publications } } : {}),
       })),
@@ -556,7 +576,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         return { ...result, taskId: result.id, taskFolder,
           phaseFiles: (record(input.task).phases as { id: string; file: string }[]).map(phase => ({ phaseId: phase.id, path: join(taskFolder, phase.file) })) };
       }
-      if (name === "prepare_task" || name === "finish_pr" || name === "show_code_flow" || name === "add_repository") {
+      if (name === "prepare_task" || name === "finish_pr" || name === "show_code_flow" || name === "add_repository" || isLocalClosure(name)) {
         return makeOperation(input, name, link, view, viewId);
       }
       throw new RequestError(404, "World Map 도구를 찾을 수 없습니다.");

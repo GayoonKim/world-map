@@ -63,7 +63,7 @@ export async function runMcp(args: string[]): Promise<void> {
     "원격 저장소 URL을 지도에 추가해 달라는 요청에는 add_repository를 사용하세요.",
     "작업 이름을 명시하면 read_task로 프로젝트의 최신 계획을 읽으세요. 동명이면 대화에서 구분하고, 작업을 임의로 선택하지 마세요.",
     approvalMode === "codex"
-      ? "준비와 PR 마무리는 Codex의 도구 승인을 받은 호출에서 실행합니다. get_operation_status로 결과를 확인해 대화에 전달하세요."
+      ? "준비, 로컬 완료와 보존 취소, PR 마무리는 Codex의 도구 승인을 받은 호출에서 실행합니다. get_operation_status로 결과를 확인해 대화에 전달하세요."
       : "구현 준비와 PR 마무리의 실행 승인은 연결한 World Map 탭에서 받습니다.",
   ].join(" ");
   const registeredTools = worldMapTools.map(tool => {
