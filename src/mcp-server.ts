@@ -173,10 +173,11 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       return { connectionId: link.id, status: "expired" };
     }
     await dependencies.ensureProjectMap();
-    if (link.connected && link.viewId) return {
-      connectionId: link.id, viewId: link.viewId, status: "connected", url: tabUrl(link.viewId),
-      active: (leases.get(link.viewId)?.expiresAt ?? 0) > Date.now(),
-    };
+    if (link.connected && link.viewId) {
+      await writes;
+      return { connectionId: link.id, viewId: link.viewId, status: "connected", url: tabUrl(link.viewId),
+        active: (leases.get(link.viewId)?.expiresAt ?? 0) > Date.now() };
+    }
     return { connectionId: link.id, viewId: link.viewId, status: "awaiting_tab",
       url: tabUrl(link.viewId ?? "", linkToken(link.id)), expiresAt: link.expiry };
   }
@@ -724,7 +725,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     },
     async publish(address: string) {
       origin = address;
-      await writeFinishFile(join(directory, "server.json"), { port: Number(new URL(origin).port), secret, pid: process.pid, codexApproval: true });
+      await writeFinishFile(join(directory, "server.json"), { port: Number(new URL(origin).port), secret, pid: process.pid, run: runId, codexApproval: true });
       for (const operation of state.operations) {
         if (operation.status === "running" && operation.kind !== "show_code_flow") run(operation, true);
       }

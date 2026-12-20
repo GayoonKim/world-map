@@ -5,27 +5,29 @@ import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { FinishBusy, finishKey, readFinishFile, withFinishLock } from "./finish-record.js";
 
-type Descriptor = { port: number; secret: string; pid?: number; codexApproval?: true };
+type Descriptor = { port: number; secret: string; pid?: number; run?: string; codexApproval?: true };
 
 async function serverDescriptor(project: string): Promise<Descriptor | undefined> {
   const descriptor = await readFinishFile<Descriptor>(join(project, ".worldmap", "mcp", "server.json"));
   if (descriptor && Number.isSafeInteger(descriptor.port) && descriptor.port >= 1024 && descriptor.port <= 65535 &&
-      typeof descriptor.secret === "string" && /^[a-f0-9]{64}$/.test(descriptor.secret)) return descriptor;
+      typeof descriptor.secret === "string" && /^[a-f0-9]{64}$/.test(descriptor.secret) &&
+      (descriptor.run === undefined || typeof descriptor.run === "string" && /^[a-f0-9-]{36}$/.test(descriptor.run))) return descriptor;
 }
 
-async function projectPortResponds(port: number, projectId: string, legacy: boolean) {
+async function projectPortResponds(port: number, projectId: string, legacy: boolean, descriptor?: Descriptor) {
   try {
     const response = await fetch(`http://127.0.0.1:${port}${legacy ? "/" : "/api/mcp/health"}`, {
       method: "HEAD", redirect: "error", signal: AbortSignal.timeout(700), headers: { "X-World-Map-Project": projectId },
     });
-    return response.headers.get("X-World-Map-Project") === projectId && (legacy || response.status === 204);
+    return response.headers.get("X-World-Map-Project") === projectId && (legacy || response.status === 204) &&
+      (!descriptor || response.headers.get("X-World-Map-Run") === (descriptor.run ?? null));
   } catch { return false; }
 }
 
 export async function readyServer(project: string, projectId: string): Promise<Descriptor | undefined> {
   const descriptor = await serverDescriptor(project);
   if (!descriptor) return;
-  if (await projectPortResponds(descriptor.port, projectId, descriptor.pid === undefined)) return descriptor;
+  if (await projectPortResponds(descriptor.port, projectId, descriptor.pid === undefined, descriptor)) return descriptor;
 }
 
 export async function startMapServer(project: string, projectId: string): Promise<Descriptor> {

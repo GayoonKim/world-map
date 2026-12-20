@@ -14,6 +14,7 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
 import { chromium } from "playwright-core";
 import { remoteRepositoryUrl } from "../dist/mcp-repository.js";
+import { readyServer } from "../dist/mcp-launcher.js";
 import { closeLocalTask } from "../dist/local-task-closure.js";
 import { phaseIntegration } from "../dist/pr-integration.js";
 import { finishKey, prepareFinishFolder, withFinishLock, writeFinishFile } from "../dist/finish-record.js";
@@ -648,6 +649,10 @@ test("Codex 승인으로 실행하고 승인 카드 없이 연결 탭의 단계�
   await b.goto(f.url);
   const connected = await until(() => ok("open_world_map", open), value => value.status === "connected", "Codex 탭 연결");
   const link = { connectionId: connected.connectionId };
+  const views = JSON.parse(await readFile(join(f.config, "mcp", "views.json"), "utf8"));
+  const savedLink = views.links.find(entry => entry.id === connected.connectionId);
+  assert.equal(savedLink.connected, true);
+  assert.equal(savedLink.approvalMode, "codex");
   const modeMismatch = await shared("open_world_map", { ...link, requestId: uuid() });
   assert.equal(modeMismatch.isError, true);
   assert.match(modeMismatch.structuredContent.error, /승인 방식/);
@@ -1536,6 +1541,17 @@ if (args.includes('clone') && args.at(-2) === config.remote) {
 
     const descriptorPath = join(temp, ".worldmap", "mcp", "server.json");
     const initial = await readFile(descriptorPath, "utf8").then(JSON.parse);
+    const projectId = createHash("sha256").update(temp).digest("hex");
+    assert.ok(initial.run);
+    try {
+      for (const stale of [{ run: uuid() }, { run: undefined }, { run: undefined, pid: undefined }]) {
+        await writeFinishFile(descriptorPath, { ...initial, ...stale, secret: "0".repeat(64) });
+        assert.equal(await readyServer(temp, projectId), undefined);
+      }
+    } finally {
+      await writeFinishFile(descriptorPath, initial);
+    }
+    assert.equal((await readyServer(temp, projectId))?.pid, initial.pid);
     process.kill(initial.pid, "SIGTERM");
     await until(() => {
       try { process.kill(initial.pid, 0); return true; }

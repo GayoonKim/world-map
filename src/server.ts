@@ -834,6 +834,7 @@ async function matchesReviewSource(entry: Entry, commit: string, source: { path:
 async function route(request: IncomingMessage, response: ServerResponse): Promise<void> {
   if (request.headers.host !== new URL(origin).host) throw new RequestError(403, "이 World Map의 로컬 주소로 접속해 주세요.");
   response.setHeader("X-World-Map-Project", projectId);
+  if (request.method === "HEAD") response.setHeader("X-World-Map-Run", runId);
   const expectedProject = request.headers["x-world-map-project"];
   if (expectedProject !== undefined && expectedProject !== projectId) {
     throw new RequestError(409, "기존 탭과 같은 프로젝트에서 World Map을 실행해 주세요.");
