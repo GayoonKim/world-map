@@ -28,7 +28,7 @@ import { observeFinishPr } from "./finish-pr-observer.js";
 import { createMcp } from "./mcp-server.js";
 import { closeLocalTask, readLocalClosure } from "./local-task-closure.js";
 import { prepareMcpRepository, remoteRepositoryUrl } from "./mcp-repository.js";
-import { cleanBranch, git, githubRepository, includesCommit, syncRemote, validBranch, validRepository, type RemoteBranch } from "./remote-sync.js";
+import { cleanBranch, git, githubRepository, includesCommit, syncRemote, validBranch, validRepository, verifyPreparationRemote, type RemoteBranch } from "./remote-sync.js";
 
 const project = await realpath(process.cwd());
 const registerCurrentRepository = process.argv.slice(2).includes("--register-current-repository");
@@ -240,12 +240,22 @@ const preparation = workspacePreparation(config, id => repositories.get(id)?.sta
 }, verifyWorktree, task => {
   emitEvent("task-preparation", { task });
   void tasks?.refreshPullReviews();
-}, (id, prepare) => withFinishLock(config, finishKey(id), async () => {
-  if (await readLocalClosure(config, id)) throw new Error("이미 종료된 작업입니다.");
-  const finishing = await readFinish(config, finishKey(id));
-  if (finishing && finishing.state !== "waiting") throw new Error("진행 중인 PR 마무리를 먼저 확인해 주세요.");
-  await prepare();
-}));
+}, async (id, prepare, wait) => {
+  for (;;) {
+    try {
+      return await withFinishLock(config, finishKey(id), async () => {
+        if (await readLocalClosure(config, id)) throw new Error("이미 종료된 작업입니다.");
+        const finishing = await readFinish(config, finishKey(id));
+        if (finishing?.state === "removing" && wait) throw new FinishBusy();
+        if (finishing && finishing.state !== "waiting") throw new Error("진행 중인 PR 마무리를 먼저 확인해 주세요.");
+        await prepare();
+      });
+    } catch (error) {
+      if (!wait || !(error instanceof FinishBusy) || stopping) throw error;
+      await new Promise<void>(resolve => setTimeout(resolve, 200));
+    }
+  }
+});
 async function implementationActivity(plan: PreparationPlan, request?: string) {
   const paths = plan.targets.map(target => join(plan.folder, target.path));
   try {
@@ -1283,15 +1293,23 @@ async function start(): Promise<void> {
         return repository !== undefined && await verifyWorktree(path, repository).then(() => true, () => false);
       });
     },
-    async prepare(plan, latest) {
-      completion.checkPreparation(plan);
+    async checkPreparationRemote(repositoryId, remote, commits, approvedBase) {
+      const repository = repositories.get(repositoryId);
+      if (!repository || repository.remote?.repository !== remote.repository || repository.remote.branch !== remote.branch) {
+        throw new Error("등록된 원격 저장소 또는 대상 브랜치가 바뀌었습니다.");
+      }
+      return verifyPreparationRemote(repository.state.path, remote, commits, approvedBase);
+    },
+    pinnedBases: preparation.pinnedBases,
+    async prepare(plan, latest, approveBases) {
+      if (!approveBases) completion.checkPreparation(plan);
       if (await implementationActivity(plan) === "busy") throw new Error("이 작업 공간의 구현이 끝난 뒤 다시 요청해 주세요.");
-      await preparation.approve(plan, plan.planVersion, async () => {
+      const result = await preparation.approve(plan, plan.planVersion, async () => {
         const current = await latest();
         completion.checkPreparation(current);
         return current;
-      });
-      return preparation.wait(plan);
+      }, approveBases);
+      return approveBases ? result : preparation.wait(plan);
     },
     changed: viewId => emitEvent("mcp-view", { viewId }),
   }).catch(error => {

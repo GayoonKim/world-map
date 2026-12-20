@@ -10,12 +10,13 @@ import { mapViewLeaseMilliseconds, worldMapTools, type MapOperation, type MapSel
 import { createTaskPlan, type CompletionPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
 import type { WorkspacePreparationView } from "./plan.js";
 import { currentPull, matchesPull, pullKey, type CurrentPull, type ReviewBasis } from "./pr-review.js";
-import { git, type MergedPull } from "./remote-sync.js";
+import { git, type MergedPull, type RemoteBranch } from "./remote-sync.js";
 import type { PullRequestReference } from "./plan.js";
 import { phaseIntegration } from "./pr-integration.js";
 import { pullPollingMilliseconds } from "./pull-query-budget.js";
 import { remoteRepositoryUrl } from "./mcp-repository.js";
 import { isLocalClosure, type LocalClosureInput } from "./local-task-closure.js";
+import type { PreparationBases } from "./workspace-preparation.js";
 
 const linkLife = 5 * 60_000;
 const approvalLife = 10 * 60_000;
@@ -30,7 +31,13 @@ type Link = { id: string; client: string; requestId: string; targetView?: string
 type Operation = MapOperation & { viewId: string; connectionId: string; requestId: string; fingerprint: string;
   selectionRevision: number; input: ToolInput; touched: number };
 type State = { views: Record<string, View>; links: Link[]; operations: Operation[] };
-type RunPreparation = (plan: PreparationPlan, latest: () => Promise<PreparationPlan>) => Promise<WorkspacePreparationView>;
+type RunPreparation = (plan: PreparationPlan, latest: () => Promise<PreparationPlan>,
+  approveBases?: () => Promise<PreparationBases | undefined>) => Promise<WorkspacePreparationView>;
+type NamedPreparation = Awaited<ReturnType<TaskCatalog["namedPreparation"]>>;
+type PreparationRemote = { id: string; remote: RemoteBranch; commits: string[] };
+type PhaseRead = { fingerprint: string; remotes: PreparationRemote[] };
+type PhaseCandidate = { connectionId: string; taskId: string; phaseId: string; key: string; planVersion: string; fingerprint: string;
+  bases?: PreparationBases; branches: Record<string, RemoteBranch>; expiresAt: number };
 type Dependencies = {
   catalog(): TaskCatalog | undefined;
   ensureProjectMap(): Promise<void>;
@@ -38,6 +45,8 @@ type Dependencies = {
   addRepository(url: string): Promise<Record<string, unknown>>;
   prepare: RunPreparation;
   prepared(plan: PreparationPlan): Promise<WorkspacePreparationView>;
+  pinnedBases(plan: PreparationPlan): Promise<PreparationBases | undefined>;
+  checkPreparationRemote(id: string, remote: RemoteBranch, commits: readonly string[], approvedBase?: string): Promise<string>;
   busy(plan: PreparationPlan): Promise<boolean>;
   closeLocal(kind: LocalClosureKind, operationId: string, input: LocalClosureInput): Promise<Record<string, unknown>>;
   pendingPull(ref: PullRequestReference, branch: string): Promise<MergedPull | undefined>;
@@ -239,6 +248,92 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     return branches.size === 1 ? branches.values().next().value : undefined;
   }
 
+  const preparationCandidates = new Map<string, PhaseCandidate>();
+
+  async function preparationScope(named: NamedPreparation): Promise<PhaseRead | undefined> {
+    const { plan, prerequisites } = named;
+    const registry = dependencies.repositories();
+    const targets = new Map<string, PreparationRemote>();
+    const requireRemote = (id: string) => {
+      const remote = registry.find(repo => repo.id === id)?.remote;
+      if (!remote) return failure("후속 작업의 저장소와 대상 브랜치를 지도 갱신 대상으로 등록해 주세요.");
+      const current = targets.get(id) ?? { id, remote, commits: [] };
+      targets.set(id, current);
+    };
+    const scope = [];
+    if (prerequisites.length) {
+      const record = await readFinish(config, finishKey(plan.id));
+      for (const phaseId of prerequisites) {
+        const prior = await catalog().completion(plan.key, plan.id, phaseId).catch(() => undefined);
+        if (!prior) return;
+        const evidence = phaseIntegration(prior, record, ref => phaseBranch(prior, ref));
+        if (evidence.status !== "confirmed") return;
+        for (const pull of evidence.confirmed) {
+          for (const id of new Set(prior.targets.map(target => target.repositoryId))) {
+            const remote = registry.find(repo => repo.id === id)?.remote;
+            if (remote?.repository === pull.repository && remote.branch === pull.base) requireRemote(id);
+          }
+        }
+        scope.push({ phaseId, approved: prior.approvalVersion,
+          pulls: evidence.confirmed.map(({ repository, number, base, head, merge }) => ({ repository, number, base, head, merge })) });
+      }
+      for (const target of plan.targets) requireRemote(target.repositoryId);
+    }
+    const remotes = [...targets.values()].sort((a, b) => a.id.localeCompare(b.id));
+    const proofs = scope.flatMap(entry => entry.pulls);
+    for (const target of remotes) {
+      const commits = proofs.filter(pull => pull.repository === target.remote.repository && pull.base === target.remote.branch);
+      target.commits = [...new Set(commits.map(pull => pull.merge))].sort();
+    }
+    return { fingerprint: digest(canonical({ id: plan.id, key: plan.key, phase: named.phase.id, version: plan.planVersion, scope, remotes })), remotes };
+  }
+
+  async function checkPhaseRemote({ remotes }: PhaseRead, pinned?: PreparationBases) {
+    return new Map(await Promise.all(remotes.map(async ({ id, remote, commits }) => {
+      const approvedBase = pinned && Object.hasOwn(pinned, id) ? pinned[id] : undefined;
+      const tip = await dependencies.checkPreparationRemote(id, remote, commits, approvedBase);
+      return [id, tip] as const;
+    })));
+  }
+
+  async function readNamedPreparation(taskId: string, phaseId: string, connectionId: string) {
+    const named = await catalog().namedPreparation(taskId, phaseId);
+    const { phase, plan, prerequisites } = named;
+    const response = { taskId, phaseId, prerequisites, planVersion: plan.planVersion };
+    try {
+      const scope = await preparationScope(named);
+      if (!scope) return { ...response, status: "waiting", reason: "선행 단계의 필수 PR이 모두 승인한 커밋으로 병합됐는지 확인해 주세요." };
+      const pinned = scope.remotes.length ? await dependencies.pinnedBases(plan) : undefined;
+      if (pinned && plan.targets.some(target => !Object.hasOwn(pinned, target.repositoryId))) {
+        return { ...response, status: "blocked", reason: "고정한 기준과 수정할 저장소가 일치하지 않습니다." };
+      }
+      const tips = await checkPhaseRemote(scope, pinned);
+      const bases = scope.remotes.length ? Object.fromEntries(plan.targets.map(target =>
+        [target.repositoryId, pinned?.[target.repositoryId] ?? tips.get(target.repositoryId)!])) : undefined;
+      const latest = await catalog().namedPreparation(taskId, phaseId, plan.key);
+      const latestScope = await preparationScope(latest);
+      if (latestScope?.fingerprint !== scope.fingerprint) {
+        return { ...response, status: "blocked", reason: "조회 중 계획 또는 선행 PR 근거가 바뀌었습니다. 다시 읽어 주세요." };
+      }
+      const now = Date.now();
+      for (const [id, entry] of preparationCandidates) if (entry.expiresAt <= now) preparationCandidates.delete(id);
+      if (preparationCandidates.size >= 128) preparationCandidates.delete(preparationCandidates.keys().next().value!);
+      const preparationId = randomUUID();
+      const branches = Object.fromEntries(scope.remotes.map(({ id, remote }) => [id, remote]));
+      preparationCandidates.set(preparationId, { connectionId, taskId, phaseId, key: plan.key, planVersion: plan.planVersion,
+        fingerprint: scope.fingerprint, bases, branches, expiresAt: now + approvalLife });
+      return { ...response, status: "ready", title: named.title, phase: phase.title,
+        worktrees: plan.targets.map(({ repositoryId, path, baseCommit }) => {
+          const remote = branches[repositoryId];
+          return { repositoryId, path, baseCommit: bases?.[repositoryId] ?? baseCommit,
+            ...(remote ? { repository: remote.repository, baseBranch: remote.branch } : {}) };
+        }),
+        prepareTarget: { target: "phase", taskId, phaseId, planVersion: plan.planVersion, preparationId } };
+    } catch (error) {
+      return { ...response, status: "blocked", reason: safeError(error) };
+    }
+  }
+
   async function namedPhase(taskId: string, phaseId: string) {
     const found = await catalog().lookupTask({ taskId });
     if (found.status !== "found" || found.delivery !== "separate") return failure("단계별 PR 계획의 작업과 단계를 확인해 주세요.");
@@ -310,9 +405,10 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       return viewOf(prior);
     }
     const sharedPreparation = kind === "prepare_task" && input.target === "task";
+    const phasePreparation = kind === "prepare_task" && input.target === "phase";
     const localClosure = isLocalClosure(kind);
     const explicitPr = kind === "finish_pr" && input.target === "phase";
-    const selectionBound = kind !== "add_repository" && !sharedPreparation && !explicitPr && !localClosure;
+    const selectionBound = kind !== "add_repository" && !sharedPreparation && !phasePreparation && !explicitPr && !localClosure;
     if (selectionBound) selectionVersion(view, input.selectionRevision);
     let title: string;
     let details: string[];
@@ -358,6 +454,24 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       title = task.title;
       details = [phaseId, pr.repository + " #" + pr.number, "승인할 PR 커밋 " + pr.head, "대상 브랜치 " + pr.baseRef];
       input = { ...input, taskKey: task.key, taskTitle: title };
+    } else if (phasePreparation) {
+      if (link.approvalMode !== "codex") return failure("단계 Worktree 준비는 Codex 실행 승인으로 연결해 주세요.");
+      const candidate = preparationCandidates.get(String(input.preparationId));
+      if (!candidate || candidate.connectionId !== link.id || candidate.expiresAt <= Date.now() || candidate.taskId !== input.taskId ||
+          candidate.phaseId !== input.phaseId || candidate.planVersion !== input.planVersion) {
+        return failure("승인할 단계와 기준 커밋을 다시 읽어 주세요.");
+      }
+      const named = await catalog().namedPreparation(candidate.taskId, candidate.phaseId, candidate.key);
+      if (named.plan.planVersion !== candidate.planVersion) {
+        return failure("단계 계획이 바뀌었습니다. 최신 계획을 다시 읽어 주세요.");
+      }
+      title = named.title + " / " + named.phase.title;
+      details = named.plan.targets.map(target => {
+        const remote = candidate.branches[target.repositoryId];
+        return [remote ? remote.repository + " / " + remote.branch : target.repositoryId, target.path,
+          candidate.bases?.[target.repositoryId] ?? target.baseCommit].join(" / ");
+      });
+      input = { ...input, taskKey: candidate.key, taskTitle: title, preparation: candidate };
     } else if (sharedPreparation) {
       if (link.approvalMode !== "codex") return failure("공유 Worktree 준비는 Codex 실행 승인으로 연결해 주세요.");
       const prepared = await catalog().sharedPreparation(String(input.taskId));
@@ -462,8 +576,18 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     const taskId = String(input.taskId);
     const phaseId = typeof input.phaseId === "string" ? input.phaseId : undefined;
     if (operation.kind === "prepare_task") {
+      const candidate = input.target === "phase" ? input.preparation as PhaseCandidate : undefined;
+      const checkedPhase = candidate && phaseId ? async () => {
+        const latest = await catalog().namedPreparation(taskId, phaseId, key);
+        const scope = await preparationScope(latest);
+        if (scope?.fingerprint !== candidate.fingerprint) {
+          return failure("작업 계획, 선행 PR 병합 또는 원격 대상이 바뀌었습니다. 최신 대상을 다시 승인해 주세요.");
+        }
+        return { plan: latest.plan, scope };
+      } : undefined;
       const getPlan = async () => {
-        const plan = input.target === "task" ? (await catalog().sharedPreparation(taskId, key)).plan
+        const plan = checkedPhase ? (await checkedPhase()).plan
+          : input.target === "task" ? (await catalog().sharedPreparation(taskId, key)).plan
           : await catalog().preparation(key, taskId, phaseId);
         if (plan.planVersion !== input.planVersion || plan.targets.some(target => target.phaseId !== phaseId)) {
           return failure("계획 또는 준비 대상이 바뀌었습니다. 다시 승인해 주세요.");
@@ -471,7 +595,13 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         return plan;
       };
       const plan = await getPlan();
-      const result = recovering ? await dependencies.prepared(plan) : await dependencies.prepare(plan, getPlan);
+      const approveBases = candidate && checkedPhase ? async () => {
+        const { scope } = await checkedPhase();
+        await checkPhaseRemote(scope, candidate.bases);
+        await checkedPhase();
+        return candidate.bases;
+      } : undefined;
+      const result = recovering && !candidate ? await dependencies.prepared(plan) : await dependencies.prepare(plan, getPlan, approveBases);
       if (result.status !== "ready") return failure(result.error ?? "작업 공간 준비를 확인해 주세요. 최신 범위를 다시 승인해 주세요.");
       const worktrees = await Promise.all(result.workspaces.map(async (workspace, index) => {
         const path = join(plan.folder, workspace.path);
@@ -573,14 +703,15 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
             completion.input.completionVersion === current?.phaseApprovalVersion(taskKey, taskId, phaseId)) {
           taskProgress.set(key, { taskKey, phaseId, status: "completed" });
         }
-      } else if (operation.kind === "prepare_task") {
+      } else if (operation.kind === "prepare_task" && operation.input.target !== "phase") {
         taskProgress.set(key, { taskKey, phaseId, status: "ready" });
       }
     }
     return {
       viewId, selection: view.selection, selectionRevision: view.selectionRevision, flow: view.flow, flowOperationId: view.flowOperationId,
       connected: alreadyConnected(viewId), taskProgress: [...taskProgress.values()],
-      operations: operations.filter(op => !isLocalClosure(op.kind) && !(op.kind === "finish_pr" && op.input.target === "phase")).slice(-30).map(op => ({
+      operations: operations.filter(op => !isLocalClosure(op.kind) &&
+        !((op.kind === "finish_pr" || op.kind === "prepare_task") && op.input.target === "phase")).slice(-30).map(op => ({
         ...viewOf(op),
         ...(op.kind === "show_code_flow" && op.status === "running" ? { flow: { ...record(op.input.flow), publications: op.input.publications } } : {}),
       })),
@@ -655,6 +786,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         return expire(operation);
       }
       if (name === "read_selected_task") return readTask(view);
+      if (name === "read_task" && typeof input.phaseId === "string") return readNamedPreparation(String(input.taskId), input.phaseId, link.id);
       if (name === "read_task") return catalog().lookupTask({
         title: typeof input.title === "string" ? input.title : undefined,
         taskId: typeof input.taskId === "string" ? input.taskId : undefined,
