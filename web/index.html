@@ -12,9 +12,8 @@
   <header class="masthead">
     <button id="sidebar-toggle" class="panel-button" type="button" aria-controls="sidebar" aria-expanded="false" aria-label="탐색" title="탐색"><span class="menu-icon" aria-hidden="true"></span></button>
     <div class="brand"><span class="globe" aria-hidden="true"></span>World Map</div>
-    <button id="chat-toggle" class="panel-button" type="button" aria-controls="chat" aria-expanded="false" disabled hidden>대화</button>
   </header>
-  <main class="workspace" id="workspace" data-project="" data-chat-enabled="false" data-chat-independent="false">
+  <main class="workspace" id="workspace" data-project="">
     <aside class="sidebar" id="sidebar" aria-label="프로젝트 탐색">
       <header class="sidebar-heading panel-heading">
         <div class="sidebar-tabs" role="tablist" aria-label="왼쪽 메뉴">
@@ -170,37 +169,6 @@
         </section>
       </section>
     </section>
-    <div id="chat-divider" class="panel-divider" role="separator" aria-orientation="vertical" aria-controls="chat" aria-label="대화 패널 폭" aria-valuemin="0" title="가장자리로 끌어서 접기" tabindex="0" hidden></div>
-    <aside class="chat" id="chat" aria-labelledby="chat-title">
-      <header class="panel-heading">
-        <h2 id="chat-title">프로젝트 대화</h2>
-      </header>
-      <div class="chat-scroll" id="chat-scroll" tabindex="0" aria-label="대화 내역">
-        <ol class="chat-messages" id="chat-messages" aria-label="대화 메시지"></ol>
-        <div id="chat-approvals"></div>
-        <p id="chat-connection" class="chat-connection" role="status"></p>
-      </div>
-      <footer class="chat-footer">
-        <div class="chat-progress">
-          <span id="chat-working" hidden></span>
-          <button id="chat-awaiting" type="button" hidden>승인 대기</button>
-        </div>
-        <p id="chat-status" class="message task-error" role="status"></p>
-        <div class="chat-actions">
-          <button id="chat-new" type="button" hidden>새 대화 열기</button>
-        </div>
-        <form id="chat-form">
-          <textarea id="chat-input" name="message" rows="2" maxlength="4000" aria-label="메시지" aria-keyshortcuts="Enter" required></textarea>
-        </form>
-        <div class="chat-metadata">
-          <button id="chat-model" type="button" aria-haspopup="dialog"><span id="chat-model-label">모델 선택</span><span id="chat-next-model" hidden> / 다음 요청</span></button>
-          <button id="chat-permission" type="button" aria-haspopup="dialog">권한</button>
-          <span id="chat-context" lang="en" hidden></span>
-          <span id="chat-limits" lang="en" hidden></span>
-          <span id="chat-main-thread" lang="en" hidden>Main [default]</span>
-        </div>
-      </footer>
-    </aside>
     <section id="task-completion-summary" class="task-completion-summary floating-window" role="dialog" aria-labelledby="task-completion-title" hidden>
       <header id="task-completion-header">
         <button id="move-task-completion" class="floating-window-move" type="button" aria-label="완료 요약 이동" aria-describedby="task-completion-keyboard">⠿</button>
@@ -215,34 +183,5 @@
       <p id="task-completion-keyboard" class="visually-hidden">방향키로 조절합니다.</p>
     </section>
   </main>
-  <dialog id="chat-model-picker" aria-labelledby="chat-model-title">
-    <h2 id="chat-model-title">대화 모델</h2>
-    <form id="chat-model-form">
-      <label for="chat-model-options">모델</label>
-      <select id="chat-model-options" lang="en" required></select>
-      <label for="chat-effort">추론 강도</label>
-      <select id="chat-effort"></select>
-      <p id="chat-model-error" class="message task-error" role="status"></p>
-      <div class="model-actions">
-        <button id="chat-model-cancel" type="button">닫기</button>
-        <button id="chat-model-apply" type="submit">적용</button>
-      </div>
-    </form>
-  </dialog>
-  <dialog id="chat-permission-picker" aria-labelledby="chat-permission-title">
-    <header class="chat-permission-header">
-      <h2 id="chat-permission-title">대화 권한</h2>
-      <a href="https://learn.chatgpt.com/docs/permission-modes" target="_blank" rel="noreferrer">권한 모드 안내</a>
-    </header>
-    <form id="chat-permission-form">
-      <fieldset id="chat-permission-options" aria-label="권한 모드" hidden></fieldset>
-      <span id="chat-permission-next" role="status" hidden>다음 요청부터 적용</span>
-      <p id="chat-permission-error" class="message task-error" role="status"></p>
-      <div class="model-actions">
-        <button id="chat-permission-close" type="button">닫기</button>
-        <button id="chat-permission-apply" type="submit" disabled>적용</button>
-      </div>
-    </form>
-  </dialog>
 </body>
 </html>

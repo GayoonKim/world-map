@@ -3,7 +3,7 @@ import { showFloatingWindow } from "./source-window-browser.js";
 import type { CompletedTask, PhasePreview, TaskItem, TaskList, TaskPreview,
   TaskReview, TaskReviewAlternative } from "./plan.js";
 
-import type { IssueView, ReviewChatSelection, ReviewView } from "./pr-review.js";
+import type { IssueView, ReviewView } from "./pr-review.js";
 
 export type ReviewSourceTarget = Pick<ReviewView, "repository" | "number" | "head" | "source"> & { issueId?: string };
 
@@ -93,7 +93,7 @@ function renderReviewTable(candidates: ReviewTableOption[]): HTMLElement {
 }
 
 export function showTaskPreviews(
-  events: EventTarget, selectChat: (task?: TaskItem, reviewedPlan?: string, phaseId?: string) => void, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
+  events: EventTarget, graphFetch: (path: string, init?: RequestInit) => Promise<Response>,
   openRelatedCode: (task: TaskItem, review: ReviewSourceTarget, trigger: HTMLButtonElement) => Promise<void>,
 ) {
   const navigation = get("task-list");
@@ -142,7 +142,7 @@ export function showTaskPreviews(
   let activeTab = planTab;
   let renderedPullReviews = "";
   let highlightedReview: string | undefined;
-  let highlightedContext: ReviewChatSelection | undefined;
+  let highlightedContext: ReturnType<typeof selectionFor>;
 
   function showTab(next: HTMLButtonElement): void {
     activeTab = next;
@@ -550,16 +550,10 @@ export function showTaskPreviews(
     return section;
   }
 
-  function selectionFor(task: TaskItem, review: ReviewView): ReviewChatSelection | undefined {
+  function selectionFor(task: TaskItem, review: ReviewView) {
     const issueHeads = review.issues?.map(({ id, head }) => ({ id, head }));
     if (!task.id || !issueHeads?.length) return;
-    return { taskKey: task.key, taskId: task.id, repository: review.repository, number: review.number,
-      head: issueHeads[0].head, issueIds: issueHeads.map(issue => issue.id), issueHeads };
-  }
-
-  function reviewContext(): ReviewChatSelection | undefined {
-    if (!selected?.id || selected.error || selectedPhase !== undefined) return;
-    return highlightedContext;
+    return { repository: review.repository, number: review.number, issueHeads };
   }
 
   function listView(): void {
@@ -602,7 +596,7 @@ export function showTaskPreviews(
         taskHeading.addEventListener("click", event => {
           event.preventDefault();
           taskFolder.open = !taskFolder.open;
-          selectConversation(task);
+          selectTask(task);
         });
         const name = document.createElement("span");
         name.textContent = task.title;
@@ -635,7 +629,7 @@ export function showTaskPreviews(
           const phaseItem = document.createElement("li");
           const active = sameTask && selectedPhase === phase.id;
           const row = button(phase.title, JSON.stringify([repository, taskKey, phase.id]), active,
-            () => selectConversation(task, phase.id));
+            () => selectTask(task, phase.id));
           row.className = "sidebar-tree-item";
           row.title = phase.title;
           const label = document.createElement("span");
@@ -668,7 +662,6 @@ export function showTaskPreviews(
     selectedPhase = undefined;
     highlightedReview = highlightedContext = undefined;
     renderedPullReviews = "";
-    selectChat();
     previewRequest++;
     taskMap.hidden = back.hidden = true;
     base.hidden = false;
@@ -678,13 +671,12 @@ export function showTaskPreviews(
     contextChanged();
   }
 
-  function selectConversation(task: TaskItem, phaseId?: string): void {
+  function selectTask(task: TaskItem, phaseId?: string): void {
     viewingMcpMap = false;
     const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
     showTab(planTab);
     open(task, phaseId);
     if (changedTask) events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
-    events.dispatchEvent(new Event("task-conversation-selected"));
   }
 
   function open(task: TaskItem, phaseId?: string): void {
@@ -698,7 +690,6 @@ export function showTaskPreviews(
     const key = taskViewKey(task);
     const cached = cache.get(key);
     const current = !task.error && cached?.revision === catalog.revision;
-    selectChat(task, current ? cached.preview.planVersion : undefined, phaseId);
     const number = ++previewRequest;
     completionWindow.cancelDrag();
     base.hidden = !viewingMcpMap;
@@ -724,7 +715,6 @@ export function showTaskPreviews(
       if (result.review) {
         cache.set(key, { revision, preview: result });
         showPlan();
-        selectChat(task, result.planVersion, phaseId);
       } else if (result.pullReviews !== undefined) {
         const old = cache.get(key)?.preview;
         cache.set(key, { revision: cached?.revision ?? -1, preview: {
@@ -841,7 +831,7 @@ export function showTaskPreviews(
     if (before !== previewRequest) return;
     const task = catalog.tasks.find(item => item.id === selection.taskId);
     if (task) {
-      selectConversation(task, task.phases.some(phase => phase.id === selection.phaseId) ? selection.phaseId : undefined);
+      selectTask(task, task.phases.some(phase => phase.id === selection.phaseId) ? selection.phaseId : undefined);
       if (selection.pr && !selectedPhase) {
         const preview = await currentPreview(task).catch(() => undefined);
         const pr = selection.pr;
@@ -869,5 +859,5 @@ export function showTaskPreviews(
     repositoryNames = names;
     listView();
   };
-  return { updateTaskRepositories, reviewContext, readSelectedTask, readSelectedPull, mapSelection, restoreMapSelection, showMcpMap };
+  return { updateTaskRepositories, readSelectedTask, readSelectedPull, mapSelection, restoreMapSelection, showMcpMap };
 }

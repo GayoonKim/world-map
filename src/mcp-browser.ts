@@ -243,7 +243,7 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
   events.addEventListener("mcp-selection", () => {
     if (initialized) enqueue(publishSelection, false);
   });
-  events.addEventListener("chat-flow-dismissed", () => {
+  events.addEventListener("map-flow-dismissed", () => {
     restoringFlow = false;
     const flow = visibleFlow;
     visibleFlow = undefined;

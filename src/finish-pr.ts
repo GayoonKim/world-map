@@ -123,7 +123,7 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
       const task = item ?? record?.task;
       const recovering = record?.state === "removing" && known() && record.scopes[scope]?.plan === approvedVersion;
       if (!task || (!recovering && (!item || item.error))) throw new Error("World Map에 등록된 현재 작업 계획을 확인해 주세요.");
-      const context = catalog.chatTarget(task.key, id);
+      const context = catalog.taskContext(task.key, id);
       if (!recovering && !context?.planVersion) throw new Error("최신 작업 계획을 확인해 주세요.");
       if (context && ((context.delivery === "separate") !== (phase !== undefined))) {
         throw new Error("단계별 PR은 --phase로 해당 단계를 지정하고 공유 PR은 작업 전체를 지정해 주세요.");
@@ -160,7 +160,7 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
         for (const phase of [undefined, ...context?.phaseVersions?.keys() ?? []]) {
           const prior = await legacyRecord(task.key, phase);
           if (prior && prior.data.state !== "waiting") {
-            throw new Error("기존 방식에서 정리를 시작한 작업은 World Map에서 마무리를 먼저 이어가 주세요.");
+            throw new Error("이전 World Map에서 시작한 정리가 있습니다. Codex에서 read_pr_cleanup으로 확인한 뒤 정리를 재개해 주세요.");
           }
         }
         if (!plan || !context?.planVersion) throw new Error("최신 작업 계획을 확인해 주세요.");

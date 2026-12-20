@@ -3,7 +3,7 @@ import { join } from "node:path";
 import { setTimeout as wait } from "node:timers/promises";
 
 const [logging, command, ...args] = process.argv.slice(2);
-const root = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;
+const root = process.env.WORLDMAP_PULL_FIXTURE_ROOT;
 const pulls = JSON.parse(readFileSync(join(root, "pulls.json"), "utf8"));
 async function readPull(number, repository) {
   const value = pulls[number];

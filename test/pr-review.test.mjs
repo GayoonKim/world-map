@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { issueCriteria, issueEvidenceView, issueState, parseReviewChatSelection, parseReviewFile, pullKey, reviewView } from "../dist/pr-review.js";
+import { issueCriteria, issueEvidenceView, issueState, parseReviewFile, pullKey, reviewView } from "../dist/pr-review.js";
 import { parsePhasePlan } from "../dist/plan.js";
 
 const base = { repository: "Team/Fixture", number: 12, head: "1".repeat(40), base: "2".repeat(40), baseRef: "main" };
@@ -122,13 +122,4 @@ test("합의와 전체 검증 조합을 분리하며 오래된 근거와 미병�
   assert.equal(state(checked([base, { ...second, merge }]), [first, { ...other, open: false, merge }]), "confirmed");
   assert.equal(state(checked([base, { ...second, merge }]), [first, { ...other, open: false, merge: second.head }]), "stale");
   assert.equal(state(checked([base, second]), [first, { ...other, open: false, merge }]), "stale");
-});
-
-test("대화 문맥은 고정 ID와 쟁점별 당시 커밋을 확인한다", () => {
-  const context = { taskKey: "photo", taskId: "photo-size", ...base, issueIds: [issueId, "second-question"],
-    issueHeads: [{ id: issueId, head: base.head }, { id: "second-question", head: second.head }] };
-  assert.deepEqual(parseReviewChatSelection(context).issueHeads, context.issueHeads);
-  assert.throws(() => parseReviewChatSelection({ ...context, issueIds: [issueId, issueId] }), /중복/);
-  assert.throws(() => parseReviewChatSelection({ ...context, issueIds: ["bad id"] }), /ID/);
-  assert.throws(() => parseReviewChatSelection({ ...context, head: second.head }), /검토 커밋/);
 });

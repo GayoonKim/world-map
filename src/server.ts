@@ -8,9 +8,6 @@ import { performance } from "node:perf_hooks";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { watch } from "chokidar";
-import { ChatService, validCompletionRequest } from "./chat.js";
-import { handleChatRequest } from "./chat-http.js";
-import { connectChatServer, implementationStatus, independentCodexSupported } from "./codex-transport.js";
 import { json, readJsonInput, RequestError } from "./local-http.js";
 import { readCodeSearch, readGraph } from "./database.js";
 import type { AnalysisRequest, AnalysisResult, GroupView, HttpConnection, HttpFact, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
@@ -19,7 +16,7 @@ import { searchTerms } from "./search.js";
 import { isAnalyzedSource, isSourceRule, sourceWatchScope, verifyAnalysisRules } from "./sources.js";
 import { currentPull, matchesPull } from "./pr-review.js";
 import { createTaskPlan, openTaskCatalog } from "./tasks.js";
-import type { PreparationPlan, TaskCatalog } from "./tasks.js";
+import type { TaskCatalog } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
 import { remoteCompletion } from "./remote-completion.js";
 import { registeredRepositories, verifyWorktree } from "./registered-repositories.js";
@@ -65,8 +62,7 @@ const staticFiles = new Map([
   ["/mcp-browser.js", [new URL("./mcp-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/mcp-contract.js", [new URL("./mcp-contract.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/task-mcp-browser.js", [new URL("./task-mcp-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
-  ["/chat-flow.js", [new URL("./chat-flow.js", import.meta.url), "text/javascript; charset=utf-8"]],
-  ["/chat-browser.js", [new URL("./chat-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/flow-input.js", [new URL("./flow-input.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/flow-graph.js", [new URL("./flow-graph.js", import.meta.url), "text/javascript; charset=utf-8"]],
 ] as const);
 
@@ -223,12 +219,6 @@ function emit(state: RepositoryState): void {
 
 }
 
-const chatEnabled = process.argv.slice(2).includes("--codex-chat");
-const independentChat = chatEnabled && independentCodexSupported;
-const chats = chatEnabled && !independentChat
-  ? new ChatService(project, (target, all, completion, flow) => emitEvent("chat", {
-    taskId: target?.id ?? null, taskKey: target?.key ?? null, phaseId: target?.phaseId ?? null, all, completion, flow,
-  })) : undefined;
 let tasks: TaskCatalog | undefined;
 let tasksError: string | undefined;
 const preparation = workspacePreparation(config, id => repositories.get(id)?.state.path, async (repository, ...args) => {
@@ -256,23 +246,13 @@ const preparation = workspacePreparation(config, id => repositories.get(id)?.sta
     }
   }
 });
-async function implementationActivity(plan: PreparationPlan, request?: string) {
-  const paths = plan.targets.map(target => join(plan.folder, target.path));
-  try {
-    if (independentChat) return await implementationStatus(project, paths, request, plan.planVersion);
-    if (request !== undefined) return chats?.claimImplementation(request, paths, plan.planVersion) ?? "missing";
-    return chats?.implementationBusy(paths) ? "busy" : "idle";
-  } catch (error) {
-    throw new RequestError(409, (error as Error).message);
-  }
-}
 async function currentPublication(id: string, published: { tip: string; publication: string }) {
   const entry = repositories.get(id);
   return !!entry?.remote && entry.database?.publication === published.publication &&
       entry.database?.commit === published.tip && await cleanBranch(entry.state.path, entry.remote).catch(() => "") === published.tip;
 }
 const completion = remoteCompletion(config, () => tasks, {
-  busy: async plan => await implementationActivity(plan) === "busy",
+  busy: async plan => (await preparation.view(plan)).status === "preparing",
   remote: id => repositories.get(id)?.remote,
   sync: refreshForCompletion,
   current: currentPublication,
@@ -860,7 +840,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     throw new RequestError(403, "World Map 화면에서 요청해 주세요.");
   }
   response.setHeader("X-Content-Type-Options", "nosniff");
-  response.setHeader("Content-Security-Policy", `default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'${independentChat ? "; connect-src 'self' http://127.0.0.1:*" : ""}`);
+  response.setHeader("Content-Security-Policy", "default-src 'self'; object-src 'none'; frame-ancestors 'none'; base-uri 'none'");
   const url = new URL(request.url ?? "/", origin);
   const route = url.pathname;
   const repositoryId = url.searchParams.get("repository");
@@ -888,39 +868,12 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
     json(response, result.created ? 201 : 200, result);
     return;
   }
-  if (route === "/api/task-completion" && (request.method === "GET" || request.method === "POST")) {
-    const key = url.searchParams.get("task");
-    const id = url.searchParams.get("id");
-    const token = url.searchParams.get("request");
-    if (!key || !id || !validCompletionRequest(token) || !chatEnabled) {
-      throw new RequestError(400, "마무리할 작업과 요청을 확인해 주세요.");
-    }
-    if (request.method === "GET") {
-      const state = await completion.view(key, id, token);
-      json(response, state ? 200 : 404, state ?? {});
-    } else {
-      const { action, remote } = await readJsonInput(request);
-      if (action === "prepare") completion.prepare(key, id, token);
-      else if (action === "cancel") completion.cancel(key, id, token);
-      else if (action === "start") completion.start(key, id, token);
-      else if (action === "finish" && typeof remote === "boolean") await completion.arm(key, id, token, remote);
-      else if (action === "resume") {
-        json(response, 200, { request: await completion.resume(key, id, token) });
-        return;
-      } else throw new RequestError(400, "작업 마무리 요청을 확인해 주세요.");
-      json(response, 200, {});
-    }
-    return;
-  }
   if (route === "/api/task-preparation" && (request.method === "GET" || request.method === "POST")) {
     const key = url.searchParams.get("task");
     const id = url.searchParams.get("id");
     if (!tasks || !key || !id) throw new RequestError(400, "진행 중 작업을 다시 선택해 주세요.");
     const phaseId = url.searchParams.get("phase") ?? undefined;
-    const requestId = url.searchParams.get("request") ?? undefined;
-    if (requestId !== undefined && !validCompletionRequest(requestId)) {
-      throw new RequestError(400, "구현을 요청한 작업 대화를 확인해 주세요.");
-    }
+    if (url.searchParams.has("request")) throw new RequestError(400, "Codex에서 World Map MCP로 작업 공간을 준비해 주세요.");
     const getPlan = () => tasks!.preparation(key, id, phaseId);
     const plan = await getPlan().catch(error => { throw new RequestError(409, (error as Error).message); });
     if (request.method === "GET") json(response, 200, await preparation.view(plan));
@@ -932,13 +885,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       if (planVersion !== plan.planVersion) {
         throw new RequestError(409, "검토한 뒤 계획이 바뀌었습니다. 최신 계획을 확인하고 다시 승인해 주세요.");
       }
-      completion.checkImplementation(plan, phaseId, requestId);
-      const activity = await implementationActivity(plan, requestId);
-      if (activity === "busy") {
-        throw new RequestError(409, "같은 작업 공간에서 구현 요청을 처리하고 있습니다. 먼저 시작한 실행이 끝난 뒤 다시 요청해 주세요.");
-      }
-      if (activity === "missing") throw new RequestError(409, "진행 중인 대화 요청과 구현 범위를 확인해 주세요.");
-      completion.checkImplementation(plan, phaseId, requestId);
+      completion.checkImplementation(plan, phaseId);
       json(response, 202, await preparation.approve(plan, planVersion, getPlan));
     }
     return;
@@ -949,9 +896,7 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       response.writeHead(200, { "Content-Type": asset[1] });
       const content = await readFile(asset[0]);
       if (route === "/") {
-        response.end(content.toString().replace('data-project=""', `data-project="${projectId}"`)
-          .replace('data-chat-enabled="false"', `data-chat-enabled="${chatEnabled}"`)
-          .replace('data-chat-independent="false"', `data-chat-independent="${independentChat}"`));
+        response.end(content.toString().replace('data-project=""', `data-project="${projectId}"`));
       } else {
         response.end(content);
       }
@@ -1104,21 +1049,6 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       return;
     }
   }
-  if (route === "/api/chat" && (request.method === "GET" || request.method === "POST")) {
-    if (!chats) throw new RequestError(404, "이 실행에서 Codex 대화가 열려 있지 않습니다.");
-    await handleChatRequest(chats, tasks, tasks?.root, url, request, response);
-    return;
-  }
-  if (request.method === "POST" && route === "/api/chat-connection") {
-    if (!independentChat) throw new RequestError(404, "독립 대화 연결을 사용할 수 없습니다.");
-    try {
-      const connection = await connectChatServer(project, origin, tasks?.root, shutdown.signal);
-      json(response, 200, connection);
-    } catch {
-      throw new RequestError(503, "AI 대화 서버에 연결할 수 없습니다. 연결 상태를 확인해 주세요.");
-    }
-    return;
-  }
   if (request.method === "POST" && route === "/api/repository") {
     if (registering) throw new RequestError(409, "저장소 등록이 진행 중입니다.");
     registering = true;
@@ -1186,9 +1116,9 @@ finishObserver = await observeFinishPr(config, {
   sync: refreshForCompletion,
   current: currentPublication,
   blocked: async record => {
-    if (!tasks || !tasks.chatTarget(record.task.key, record.id)) return true;
+    if (!tasks || !tasks.taskContext(record.task.key, record.id)) return true;
     const plan = await tasks.preparation(record.task.key, record.id);
-    return (await preparation.view(plan)).status === "preparing" || await implementationActivity(plan) === "busy";
+    return (await preparation.view(plan)).status === "preparing";
   },
 });
 const server = createServer((request, response) => {
@@ -1249,7 +1179,6 @@ async function stop(): Promise<void> {
     clearTimeout(repository.watchTimer);
   }
   shutdown.abort();
-  chats?.close();
   for (const listener of listeners) listener.end();
   server.close();
   server.closeAllConnections();
@@ -1283,13 +1212,15 @@ async function start(): Promise<void> {
     })),
     addRepository: addMcpRepository,
     pendingPull: completion.pendingPull,
+    readCleanup: completion.readCleanup,
+    resumeCleanup: completion.resumeCleanup,
     prepared: preparation.view,
-    busy: async plan => await implementationActivity(plan) === "busy",
+    busy: async plan => (await preparation.view(plan)).status === "preparing",
     async closeLocal(kind, operationId, input) {
       if (!tasks) throw new RequestError(409, "현재 작업 폴더를 열 수 없습니다.");
       return closeLocalTask(config, tasks, kind, operationId, input, preparation.view, async plan =>
         await completion.pending(plan.key, plan.id, plan.phaseIds) ||
-        Boolean(plan.preparation && await implementationActivity(plan.preparation) === "busy"), async (repositoryId, path) => {
+        Boolean(plan.preparation && (await preparation.view(plan.preparation)).status === "preparing"), async (repositoryId, path) => {
         const repository = repositories.get(repositoryId)?.state.path;
         return repository !== undefined && await verifyWorktree(path, repository).then(() => true, () => false);
       });
@@ -1304,7 +1235,6 @@ async function start(): Promise<void> {
     pinnedBases: preparation.pinnedBases,
     async prepare(plan, latest, approveBases) {
       if (!approveBases) completion.checkPreparation(plan);
-      if (await implementationActivity(plan) === "busy") throw new Error("이 작업 공간의 구현이 끝난 뒤 다시 요청해 주세요.");
       const result = await preparation.approve(plan, plan.planVersion, async () => {
         const current = await latest();
         completion.checkPreparation(current);
@@ -1339,14 +1269,6 @@ async function start(): Promise<void> {
     await mcp?.publish(origin);
     console.log(`World Map ${origin}`);
     analyzeRegisteredRepositories();
-    if (registerCurrentRepository) {
-      const [program, args] = process.platform === "darwin" ? ["open", [origin]]
-        : process.platform === "win32" ? ["rundll32.exe", ["url.dll,FileProtocolHandler", origin]]
-          : ["xdg-open", [origin]];
-      execFile(program, args, { timeout: 3_000 }, (error) => {
-        if (error && !stopping) console.error("기본 브라우저를 열 수 없습니다. 터미널에 표시된 주소를 직접 여세요.");
-      });
-    }
   }
 }
 process.on("SIGINT", () => void stop());

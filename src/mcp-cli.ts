@@ -66,7 +66,8 @@ export async function runMcp(args: string[]): Promise<void> {
       ? "준비, 로컬 완료와 보존 취소, PR 마무리는 Codex의 도구 승인을 받은 호출에서 실행합니다. get_operation_status로 결과를 확인해 대화에 전달하세요."
       : "구현 준비와 PR 마무리의 실행 승인은 연결한 World Map 탭에서 받습니다.",
   ].join(" ");
-  const registeredTools = worldMapTools.map(tool => {
+  const registeredTools = worldMapTools.filter(tool => approvalMode === "codex" ||
+    (tool.name !== "read_pr_cleanup" && tool.name !== "resume_pr_cleanup")).map(tool => {
     if (approvalMode !== "codex") return tool;
     if (tool.name === "prepare_task") return { ...tool, description:
       "Codex에서 승인한 Worktree를 준비합니다. 이름으로 찾은 공유 작업 전체에는 read_task 응답의 task.id를 taskId로, planVersion과 target: task를 함께 전달합니다. 명시한 단계는 read_task에 taskId와 phaseId를 주고 반환된 prepareTarget을 사용합니다. 화면 선택형 준비는 selectionRevision과 phaseId를 사용합니다. get_operation_status로 결과를 확인합니다." };

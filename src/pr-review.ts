@@ -37,13 +37,6 @@ export type IssueView = Pick<ReviewIssue, "id" | "observation" | "question"> & {
   head: string; decision?: IssueDecisionSource; state: "decision" | "verification" | "stale" | "failed" | "confirmed";
   evidence: IssueEvidenceView[]; verificationEvidence?: IssueEvidenceView[];
 };
-export type ReviewChatSelection = PullRequestReference & { taskKey: string; taskId: string; head: string; issueIds: string[]; issueHeads?: { id: string; head: string }[] };
-export type ReviewChatContext = {
-  reviewed: (ReviewBasis & { issueId: string })[];
-  current?: { head: string; base: string; baseRef: string; merge?: string };
-  issueIds: string[];
-  decisions: { id: string; phaseId: string; file: string; changeId: string }[];
-};
 function record(value: unknown, label: string): Record<string, unknown> {
   if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error(label + " 형식을 확인해 주세요.");
   return value as Record<string, unknown>;
@@ -208,29 +201,6 @@ export function issueEvidenceView(evidence: Evidence[], pulls: ReadonlyArray<Rev
     const pull = pulls.find(candidate => pullKey(candidate) === pullKey(item));
     return { ...item, head: pull?.merge ?? pull?.head };
   });
-}
-
-export function parseReviewChatSelection(value: unknown): ReviewChatSelection {
-  const input = record(value, "강조한 PR");
-  if (!validRepository(input.repository) || !positive(input.number) || !commit(input.head)) {
-    throw new Error("강조한 PR과 검토 커밋을 확인해 주세요.");
-  }
-  const issueIds = entries(input.issueIds, "강조한 PR의 쟁점", item => {
-    if (!validIssueId(item)) throw new Error("강조한 PR의 쟁점 ID를 확인해 주세요.");
-    return item;
-  });
-  if (new Set(issueIds).size !== issueIds.length) throw new Error("강조한 PR의 쟁점이 중복됩니다.");
-  const issueHeads = input.issueHeads === undefined ? undefined : entries(input.issueHeads, "쟁점별 검토 커밋", value => {
-    const item = record(value, "쟁점별 검토 커밋");
-    if (!validIssueId(item.id) || !commit(item.head)) throw new Error("쟁점별 검토 커밋을 확인해 주세요.");
-    return { id: item.id, head: item.head };
-  });
-  if (issueHeads && (issueHeads.length !== issueIds.length || issueHeads[0].head !== input.head ||
-      issueIds.some((id, index) => issueHeads[index].id !== id))) throw new Error("쟁점과 검토 커밋의 연결을 확인해 주세요.");
-  shortText(input.taskKey, "작업 폴더");
-  shortText(input.taskId, "작업 ID");
-  return { taskKey: input.taskKey as string, taskId: input.taskId as string,
-    repository: input.repository.toLowerCase(), number: input.number, head: input.head, issueIds, issueHeads };
 }
 
 export async function currentPull(folder: string, ref: PullRequestReference, includeStatus = false): Promise<CurrentPull> {

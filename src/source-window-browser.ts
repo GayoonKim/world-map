@@ -119,9 +119,7 @@ export function showSourceWindow(pane: HTMLElement) {
   let viewport = mapViewport;
   const scrollArea = pane.closest(".map")!;
   const sidebar = document.getElementById("sidebar")!;
-  const chat = document.getElementById("chat")!;
   const sidebarDivider = document.getElementById("sidebar-divider")!;
-  const chatDivider = document.getElementById("chat-divider")!;
   const taskViews = document.getElementById("task-flow-views")!;
   const taskViewport = document.getElementById("task-current-panel")!;
   const mapSearch = document.querySelector(".map-search-fields")!;
@@ -137,11 +135,9 @@ export function showSourceWindow(pane: HTMLElement) {
       const scene = viewport.getBoundingClientRect();
       const view = scrollArea.getBoundingClientRect();
       const sidebarBounds = sidebarDivider.hidden ? undefined : sidebarDivider.getBoundingClientRect();
-      const chatBounds = chatDivider.hidden ? undefined : chatDivider.getBoundingClientRect();
       const left = sidebarBounds && sidebarBounds.top < view.bottom && sidebarBounds.bottom > view.top
         ? Math.max(0, sidebarBounds.right - scene.left) : 0;
-      const right = chatBounds && chatBounds.top < view.bottom && chatBounds.bottom > view.top
-        ? Math.min(scene.width, chatBounds.left - scene.left) : scene.width;
+      const right = scene.width;
       const toolbar = viewport === mapViewport ? mapSearch : !taskViews.hidden ? taskViews : undefined;
       const visibleTop = Math.max(view.top, toolbar?.getBoundingClientRect().bottom ?? 0);
       const top = Math.max(0, visibleTop - scene.top);
@@ -162,7 +158,6 @@ export function showSourceWindow(pane: HTMLElement) {
   observer.observe(viewport);
   observer.observe(scrollArea);
   observer.observe(sidebar);
-  observer.observe(chat);
   observer.observe(document.getElementById("base-map")!);
   scrollArea.addEventListener("scroll", fit, { passive: true });
   function attach(container: HTMLElement): void {
