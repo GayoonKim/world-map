@@ -1,7 +1,6 @@
 import type { CodeNode, GroupView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
-import { parseFlowResult, type ChatFlowDelivery } from "./chat-flow.js";
+import { parseFlowResult, type FlowDelivery } from "./flow-input.js";
 import { focusFlowOverview, resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
-import { showChat } from "./chat-browser.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
 import { showTaskPreviews, type ReviewSourceTarget } from "./task-browser.js";
 import { connectTaskTools } from "./task-mcp-browser.js";
@@ -11,113 +10,90 @@ import { showWorldMap } from "./world-map-browser.js";
 
 const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
-function showPanels(events: EventTarget): void {
+function showSidebar(): void {
   const workspace = get("workspace");
   const task = get("task-map");
+  const sidebar = get("sidebar");
+  const divider = get("sidebar-divider");
+  const toggle = get<HTMLButtonElement>("sidebar-toggle");
   const wide = matchMedia("(min-width: 901px)");
-  const chatEnabled = workspace.dataset.chatEnabled === "true";
-  const panels = [
-    { name: "sidebar", enabled: true, defaultWidth: 244, taskWidth: 202, min: 190, taskMin: 190, direction: 1 },
-    { name: "chat", enabled: chatEnabled, defaultWidth: 460, taskWidth: 246, min: 260, taskMin: 230, direction: -1 },
-  ].map(panel => ({
-    ...panel, width: undefined as number | undefined,
-    visible: panel.enabled, panel: get(panel.name), divider: get(`${panel.name}-divider`),
-    toggle: get<HTMLButtonElement>(`${panel.name}-toggle`), current: 0, max: 0, overlayWidth: 420, preview: undefined as number | undefined,
-  }));
-  let overlay: typeof panels[number] | undefined;
+  const minimum = 190;
   const snapWidth = 24;
-  const isExpanded = (panel: typeof panels[number]) => wide.matches ? panel.visible : overlay === panel;
-  const minWidth = (panel: typeof panels[number]) => task.hidden || !wide.matches ? panel.min : panel.taskMin;
+  let visible = true;
+  let overlay = false;
+  let width: number | undefined;
+  let overlayWidth = 420;
+  let preview: number | undefined;
+  let current = 0;
+  let maximum = 0;
+  const isExpanded = () => wide.matches ? visible : overlay;
 
   function draw(): void {
+    const expanded = isExpanded();
     workspace.toggleAttribute("data-task-view", !task.hidden);
-    const capacity = workspace.clientWidth - 320 - 7 * panels.filter(panel => panel.visible).length;
-    let remaining = capacity;
-    panels.forEach((panel, index) => {
-      const laterMin = panels.slice(index + 1).reduce((sum, after) => sum + (after.visible ? minWidth(after) : 0), 0);
-      const minimum = panel.preview === undefined ? minWidth(panel) : 0;
-      const width = panel.preview ?? panel.width ?? (task.hidden ? panel.defaultWidth : panel.taskWidth);
-      panel.current = panel.visible ? Math.max(minimum, Math.min(width, remaining - laterMin)) : 0;
-      remaining -= panel.current;
-    });
-    for (const panel of panels) {
-      const expanded = isExpanded(panel);
-      if (wide.matches) {
-        panel.max = Math.max(minWidth(panel), remaining + panel.current);
-      } else {
-        panel.max = Math.min(420, workspace.clientWidth - 12);
-        panel.current = expanded ? Math.min(panel.preview ?? panel.overlayWidth, panel.max) : 0;
-      }
-      panel.panel.hidden = !expanded;
-      panel.panel.toggleAttribute("data-narrowing", expanded && panel.current < minWidth(panel));
-      panel.divider.hidden = !expanded;
-      panel.toggle.setAttribute("aria-expanded", String(expanded));
-      panel.divider.setAttribute("aria-valuemax", String(panel.max));
-      panel.divider.setAttribute("aria-valuenow", String(panel.current));
-      workspace.style.setProperty(`--${panel.name}-width`, `${panel.current}px`);
-      workspace.style.setProperty(`--${panel.name}-divider`, expanded && wide.matches ? "7px" : "0px");
-    }
+    maximum = wide.matches ? Math.max(minimum, workspace.clientWidth - 327) : Math.min(420, workspace.clientWidth - 12);
+    const desired = preview ?? (wide.matches ? width ?? (task.hidden ? 244 : 202) : overlayWidth);
+    const min = preview === undefined && wide.matches ? minimum : 0;
+    current = expanded ? Math.max(min, Math.min(desired, maximum)) : 0;
+    sidebar.hidden = divider.hidden = !expanded;
+    sidebar.toggleAttribute("data-narrowing", expanded && current < minimum);
+    toggle.setAttribute("aria-expanded", String(expanded));
+    divider.setAttribute("aria-valuemax", String(maximum));
+    divider.setAttribute("aria-valuenow", String(current));
+    workspace.style.setProperty("--sidebar-width", `${current}px`);
+    workspace.style.setProperty("--sidebar-divider", expanded && wide.matches ? "7px" : "0px");
   }
 
-  for (const panel of panels) {
-    panel.toggle.disabled = !panel.enabled;
-    panel.toggle.hidden = !panel.enabled;
-    const setExpanded = (expanded: boolean) => {
-      if (wide.matches) panel.visible = expanded;
-      else overlay = expanded ? panel : undefined;
-      draw();
-      if (!expanded) panel.toggle.focus({ preventScroll: true });
-    };
-    panel.toggle.addEventListener("click", () => setExpanded(!isExpanded(panel)));
-    if (panel.name === "chat" && panel.enabled) {
-      events.addEventListener("task-conversation-selected", () => {
-        if (isExpanded(panel)) return;
-        setExpanded(true);
-        if (!wide.matches) panel.toggle.focus({ preventScroll: true });
-      });
-    }
-    const resize = (width: number, max: number) => {
-      const chosen = Math.round(Math.min(max, Math.max(minWidth(panel), width)));
-      if (wide.matches) panel.width = chosen;
-      else panel.overlayWidth = chosen;
-      draw();
-    };
-    let drag: { id: number; x: number; width: number; max: number } | undefined;
-    panel.divider.addEventListener("pointerdown", event => {
-      if (event.button !== 0 || drag) return;
-      drag = { id: event.pointerId, x: event.clientX, width: panel.current, max: panel.max };
-      panel.divider.setPointerCapture(event.pointerId);
-      event.preventDefault();
-    });
-    panel.divider.addEventListener("pointermove", event => {
-      if (drag?.id !== event.pointerId) return;
-      panel.preview = Math.max(0, Math.round(Math.min(drag.max, drag.width + (event.clientX - drag.x) * panel.direction)));
-      draw();
-    });
-    panel.divider.addEventListener("pointerup", event => {
-      if (drag?.id !== event.pointerId) return;
-      const { x, width, max } = drag;
-      const finalWidth = width + (event.clientX - x) * panel.direction;
-      drag = undefined;
-      panel.preview = undefined;
-      if (finalWidth <= snapWidth) setExpanded(false);
-      else if (event.clientX !== x) resize(finalWidth, max);
-      else draw();
-    });
-    panel.divider.addEventListener("lostpointercapture", event => {
-      if (drag?.id !== event.pointerId) return;
-      drag = undefined;
-      panel.preview = undefined;
-      draw();
-    });
-    panel.divider.addEventListener("keydown", event => {
-      if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home") return;
-      event.preventDefault();
-      const step = (event.key === "ArrowRight" ? 20 : -20) * panel.direction;
-      if (event.key === "Home" || (step < 0 && panel.current <= minWidth(panel))) setExpanded(false);
-      else resize(panel.current + step, panel.max);
-    });
+  function setExpanded(expanded: boolean): void {
+    if (wide.matches) visible = expanded;
+    else overlay = expanded;
+    draw();
+    if (!expanded) toggle.focus({ preventScroll: true });
   }
+
+  function resize(desired: number, max: number): void {
+    const chosen = Math.round(Math.min(max, Math.max(minimum, desired)));
+    if (wide.matches) width = chosen;
+    else overlayWidth = chosen;
+    draw();
+  }
+
+  toggle.addEventListener("click", () => setExpanded(!isExpanded()));
+  let drag: { id: number; x: number; width: number; max: number } | undefined;
+  divider.addEventListener("pointerdown", event => {
+    if (event.button !== 0 || drag) return;
+    drag = { id: event.pointerId, x: event.clientX, width: current, max: maximum };
+    divider.setPointerCapture(event.pointerId);
+    event.preventDefault();
+  });
+  divider.addEventListener("pointermove", event => {
+    if (drag?.id !== event.pointerId) return;
+    preview = Math.max(0, Math.round(Math.min(drag.max, drag.width + event.clientX - drag.x)));
+    draw();
+  });
+  divider.addEventListener("pointerup", event => {
+    if (drag?.id !== event.pointerId) return;
+    const { x, width, max } = drag;
+    const finalWidth = width + event.clientX - x;
+    drag = undefined;
+    preview = undefined;
+    if (finalWidth <= snapWidth) setExpanded(false);
+    else if (event.clientX !== x) resize(finalWidth, max);
+    else draw();
+  });
+  divider.addEventListener("lostpointercapture", event => {
+    if (drag?.id !== event.pointerId) return;
+    drag = undefined;
+    preview = undefined;
+    draw();
+  });
+  divider.addEventListener("keydown", event => {
+    if (event.key !== "ArrowLeft" && event.key !== "ArrowRight" && event.key !== "Home") return;
+    event.preventDefault();
+    const step = event.key === "ArrowRight" ? 20 : -20;
+    if (event.key === "Home" || (step < 0 && current <= minimum)) setExpanded(false);
+    else resize(current + step, maximum);
+  });
   new ResizeObserver(draw).observe(workspace);
   new MutationObserver(draw).observe(task, { attributes: true, attributeFilter: ["hidden"] });
   draw();
@@ -156,8 +132,8 @@ let refreshNumber = 0;
 let view: GroupView = { repositories: [], connections: [] };
 let renderedFiles = "";
 let activeFlow: {
-  baseDelivery: ChatFlowDelivery;
-  followUpDelivery?: ChatFlowDelivery;
+  baseDelivery: FlowDelivery;
+  followUpDelivery?: FlowDelivery;
   graph: ResolvedFlowGraph;
   publications: string;
 } | undefined;
@@ -578,7 +554,7 @@ function flowPublications(): string {
 
 function leaveFlow(): void {
   activeFlow = undefined;
-  events.dispatchEvent(new Event("chat-flow-dismissed"));
+  events.dispatchEvent(new Event("map-flow-dismissed"));
   closeNodeSource(false);
   worldMap.update(view, repositoryNames());
   worldMap.clear();
@@ -690,7 +666,7 @@ function connectGraph(events: EventTarget): void {
       previousRun = run;
       events.dispatchEvent(new CustomEvent("open", { detail: { restarted, reconnected } }));
     });
-    for (const name of ["repository", "tasks", "chat", "remote-completion", "mcp-view"]) {
+    for (const name of ["repository", "tasks", "remote-completion", "mcp-view"]) {
       stream.addEventListener(name, (event: MessageEvent<string>) => {
         if (source === stream && verified) events.dispatchEvent(new MessageEvent(name, { data: event.data }));
       });
@@ -711,14 +687,13 @@ function connectGraph(events: EventTarget): void {
 }
 
 const events = new EventTarget();
-showPanels(events);
+showSidebar();
 showSidebarTabs();
 const currentPublications = () => Object.fromEntries(view.repositories.flatMap(({ repository, publication }) =>
   publication ? [[repository.id, publication]] : []));
-const selectChat = showChat(events, graphFetch, currentPublications, () => reviewContext());
-const { updateTaskRepositories, reviewContext, readSelectedTask, readSelectedPull, mapSelection, restoreMapSelection, showMcpMap } =
-  showTaskPreviews(events, selectChat, graphFetch, openRelatedCode);
-function renderFlow(delivery: ChatFlowDelivery, openMap = false, resolved = resolveFlowGraph(view, delivery)): ResolvedFlowGraph {
+const { updateTaskRepositories, readSelectedTask, readSelectedPull, mapSelection, restoreMapSelection, showMcpMap } =
+  showTaskPreviews(events, graphFetch, openRelatedCode);
+function renderFlow(delivery: FlowDelivery, openMap = false, resolved = resolveFlowGraph(view, delivery)): ResolvedFlowGraph {
   const publications = flowPublications();
   const previous = activeFlow?.graph;
   const retained = delivery.result.overview?.followUp && activeFlow?.publications === publications
@@ -748,10 +723,6 @@ function renderFlow(delivery: ChatFlowDelivery, openMap = false, resolved = reso
   }
   return flow;
 }
-events.addEventListener("chat-flow-result", event => {
-  const flow = renderFlow((event as CustomEvent<ChatFlowDelivery>).detail);
-  events.dispatchEvent(new CustomEvent<ResolvedFlowGraph>("chat-flow-graph", { detail: flow }));
-});
 connectTaskTools(graphFetch, {
   readTask: readSelectedTask,
   readPull: readSelectedPull,

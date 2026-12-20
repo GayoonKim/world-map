@@ -1,4 +1,4 @@
-import type { ChatFlowDelivery, FlowLocation, FlowOverview, FlowSegment } from "./chat-flow.js";
+import type { FlowDelivery, FlowLocation, FlowOverview, FlowSegment } from "./flow-input.js";
 import type { CodeNode, Graph, GroupView, HttpFact } from "./graph.js";
 
 export interface FlowNode {
@@ -202,7 +202,7 @@ export function focusFlowOverview(base: ResolvedFlowGraph, followUp: ResolvedFlo
   };
 }
 
-export function resolveFlowGraph(view: GroupView, delivery: ChatFlowDelivery): ResolvedFlowGraph {
+export function resolveFlowGraph(view: GroupView, delivery: FlowDelivery): ResolvedFlowGraph {
   const { result, publications } = delivery;
   const nodes = new Map<string, FlowNode>();
   const connections = new Map<string, FlowConnection>();

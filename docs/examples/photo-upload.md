@@ -58,9 +58,9 @@ SWIFT
 
 두 한도는 각각 10,000,000바이트와 20,000,000바이트입니다. 같은 호출 변경과 브라우저 갱신은 소스 저장소의 `test/first-graph.test.mjs`에서도 검사합니다.
 
-## 작업 대화에서 사진 업로드 계획 고치기
+## Codex에서 사진 업로드 계획 고치기
 
-별도의 임시 Swift 저장소에서 구현 승인 전에 계획만 고쳐 봅니다. Node.js 22, Git, Chrome과 계정 연결이 완료된 Codex CLI를 준비하세요. World Map 소스 폴더에서 `npm ci`와 `npm run build`를 실행한 뒤 다음 명령을 이어서 실행하세요.
+별도의 임시 Swift 저장소에서 구현 승인 전에 계획만 고쳐 봅니다. Node.js 22, Git과 내장 브라우저가 있는 Codex 앱을 준비하세요. [Codex에 World Map 등록](../../README.md#에이전트-앱에서-world-map-사용하기) World Map 소스 폴더에서 `npm ci`와 `npm run build`를 실행한 뒤 다음 명령을 이어서 실행하세요.
 
 ```sh
 world_map_dir="$PWD"
@@ -104,11 +104,10 @@ EOF
   git add .gitignore AGENTS.md PhotoUpload.swift
   git -c user.name='World Map 예제' -c user.email=worldmap@example.invalid \
     commit --quiet --no-gpg-sign -m '합성 사진 업로드 기준'
-  node "$world_map_dir/dist/server.js" --codex-chat --register-current-repository
 )
 ```
 
-1. 출력된 주소를 Chrome에서 열고 프로젝트 대화에서 `PhotoUpload.submit(sourceURL:)`의 한도를 10,000,000바이트에서 20,000,000바이트로 높이는 계획을 요청합니다. 기준값과 기존 `UploadError.tooLarge` 오류를 사용 예시와 완료 기준에 적어 달라고 요청하세요. Codex가 저장 권한을 요청하면 펼친 명령이 예제의 계획 JSON만 쓰는지 확인한 뒤 응답하세요.
-2. **진행 중 작업**에서 방금 생성한 작업을 선택하고 **작업 계획** 탭에서 20,000,000바이트 기준을 검토합니다. 오른쪽 작업 대화에서 “예정 업로드 한도를 20MB에서 25MB로 바꿔줘”를 보냅니다.
+1. Codex에서 `$sample`을 프로젝트로 열고, 왼쪽에서 “World Map 열어줘”라고 요청하세요. 지도를 오른쪽 내장 브라우저에 연결한 뒤 `PhotoUpload.submit(sourceURL:)`의 한도를 10,000,000바이트에서 20,000,000바이트로 높이는 계획을 요청합니다. 기준값과 기존 `UploadError.tooLarge` 오류를 사용 예시와 완료 기준에 적어 달라고 요청하세요. Codex가 저장 권한을 요청하면 펼친 명령이 예제의 계획 JSON만 쓰는지 확인한 뒤 응답하세요.
+2. **진행 중 작업**에서 방금 생성한 작업을 선택하고 **작업 계획** 탭에서 20,000,000바이트 기준을 검토합니다. 왼쪽 Codex에서 “예정 업로드 한도를 20MB에서 25MB로 바꿔줘”를 보냅니다.
 3. Codex가 저장하면 열린 탭의 구현 설명, 사용 예시와 완료 기준에 25,000,000바이트가 표시됩니다. 정확히 25,000,000바이트인 파일은 허용하고 25,000,001바이트부터 기존 오류가 발생하는 예시를 확인합니다.
 4. 전체 지도로 돌아가 `PhotoUpload.submit(sourceURL:)`의 Swift 원문에서 `10_000_000`을 확인합니다. 이 예제의 마지막 단계는 구현 승인 전 검토입니다.

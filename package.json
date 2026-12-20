@@ -11,6 +11,8 @@
     "dist/**/*.js",
     "!dist/pr-review-cli.js",
     "!dist/pr-review-publisher.js",
+    "!dist/chat*.js",
+    "!dist/codex*.js",
     "web/index.html",
     "web/style.css",
     "scripts/add-repository.mjs",
@@ -38,8 +40,7 @@
     "tree-sitter": "0.22.4",
     "tree-sitter-swift": "0.7.1",
     "typescript": "5.9.3",
-    "web-tree-sitter": "0.25.10",
-    "ws": "8.23.1"
+    "web-tree-sitter": "0.25.10"
   },
   "optionalDependencies": {
     "@ladybugdb/core-darwin-arm64": "0.23.1",
@@ -50,7 +51,6 @@
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
-    "@types/ws": "8.18.1",
     "playwright-core": "1.56.1",
     "prismjs": "1.30.0"
   }

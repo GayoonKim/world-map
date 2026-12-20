@@ -138,6 +138,10 @@ export const worldMapTools = [
         { required: ["selectionRevision"], not: { required: ["target"] } },
         { required: ["target", "phaseId"], not: { required: ["selectionRevision"] } },
       ] }, false, true),
+  tool("read_pr_cleanup", "이전 World Map 자체 대화에서 중단된 PR 정리 기록을 작업 ID로 읽습니다. 이미 병합한 기록과 재개 승인 대상을 반환합니다.",
+    object({ ...connection, taskId: id }), true),
+  tool("resume_pr_cleanup", "Codex에서 승인한 이전 PR 정리만 재개합니다. read_pr_cleanup이 반환한 resumeTarget을 사용하고 get_operation_status로 결과를 확인합니다.",
+    object({ ...connection, ...request, taskId: id, phaseId: id, cleanupVersion: version }, ["connectionId", "requestId", "taskId", "cleanupVersion"]), false, true),
   tool("get_operation_status", "연결한 탭에서 요청한 작업의 승인, 실행 및 최종 결과를 조회합니다.",
     object({ ...connection, operationId: uuid }), true),
 ];
@@ -159,7 +163,7 @@ export type MapTaskProgress = {
 export type LocalClosureKind = "complete_local_task" | "cancel_local_task";
 export type MapOperation = {
   operationId: string;
-  kind: "prepare_task" | "finish_pr" | "show_code_flow" | "add_repository" | LocalClosureKind;
+  kind: "prepare_task" | "finish_pr" | "resume_pr_cleanup" | "show_code_flow" | "add_repository" | LocalClosureKind;
   status: "awaiting_approval" | "running" | "rejected" | "expired" | "failed" | "succeeded";
   title: string;
   details: string[];

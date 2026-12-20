@@ -2,7 +2,6 @@ import { createHash, randomUUID } from "node:crypto";
 import { constants } from "node:fs";
 import { link, lstat, mkdir, open, realpath, rename, rm, rmdir, unlink, writeFile } from "node:fs/promises";
 import { basename, dirname, join } from "node:path";
-import { validCompletionRequest } from "./chat.js";
 import { RequestError } from "./local-http.js";
 import { commonPlanName, isPhaseFile, type CompletedTask } from "./plan.js";
 import { pullReviewFile } from "./pr-review.js";
@@ -13,6 +12,8 @@ import { readSource } from "./sources.js";
 import { taskThreadFileName, type CompletionPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
 import type { CleanupTarget } from "./workspace-preparation.js";
 
+const validCompletionRequest = (value: unknown): value is string => typeof value === "string" &&
+  /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(value);
 const digest = (value: string) => createHash("sha256").update(value).digest("hex");
 type Ticket = { key: string; id: string; planVersion: string; phaseVersions?: ReadonlyMap<string, string>;
   expires?: number };
@@ -28,6 +29,7 @@ type Record = {
   pulls?: FileReceipt[];
   reviewRequirement?: "v3" | "present";
   reviewParked?: true;
+  cleanupOperation?: string;
 };
 type UnconfirmedPull = { target: PullLookup; query?: Promise<MergedPull | undefined> };
 type Job = {
@@ -102,7 +104,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   let closed = false;
   const slot = completionSlot;
   const path = (key: string, id: string, phaseId?: string) => join(directory, slot(key, id, phaseId) + ".json");
-  const phasesFor = (key: string, id: string) => catalog()?.chatTarget(key, id)?.phaseVersions?.keys() ?? [];
+  const phasesFor = (key: string, id: string) => catalog()?.taskContext(key, id)?.phaseVersions?.keys() ?? [];
   const busy = (job: Job) => job.record.phaseId === undefined &&
     [...tickets.values()].some(ticket => (ticket.expires === undefined || ticket.expires > Date.now()) &&
       ticket.key === job.record.key && ticket.id === job.record.id);
@@ -140,11 +142,16 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
           (record.relinkVersion !== undefined && (typeof record.relinkVersion !== "string" || !/^[a-f0-9]{64}$/.test(record.relinkVersion))) ||
           (record.reviewRequirement !== undefined && !["v3", "present"].includes(record.reviewRequirement)) ||
           (record.reviewParked !== undefined && record.reviewParked !== true) ||
+          (record.cleanupOperation !== undefined && !validCompletionRequest(record.cleanupOperation)) ||
+          (record.removal !== undefined && !Array.isArray(record.removal?.files)) ||
           (record.removal?.pinnedPulls !== undefined && !validPullReceipts(record.removal.pinnedPulls)) ||
           (record.removal?.reviewDigest != null &&
             (typeof record.removal.reviewDigest !== "string" || !/^[a-f0-9]{64}$/.test(record.removal.reviewDigest))) ||
           (record.pulls !== undefined && !validPullReceipts(record.pulls))) {
         throw new Error("마무리 기록을 확인해 주세요.");
+      }
+      if (record.removal) {
+        record.removal.files = record.removal.files.filter(item => item.name !== taskThreadFileName(record.id, item.phaseId));
       }
       // 공통 계획이 남아 있으면 임시 종료 전 저장된 완료 기록에서 정리를 재개한다.
       if (record.phaseId === undefined && record.state === "completed" && await sameFolder(record) &&
@@ -309,14 +316,6 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
   async function filesToRemove(plan: CompletionPlan, pulls: readonly FileReceipt[]) {
     if (plan.phaseId !== undefined) return [];
     const files: Removal["files"] = [];
-    const bindings = [
-      { name: taskThreadFileName(plan.id) },
-      ...plan.phases.map(({ id }) => ({ name: taskThreadFileName(plan.id, id), phaseId: id })),
-    ];
-    for (const binding of bindings) {
-      const value = await fileDigest(plan.folder, binding.name);
-      if (value) files.push({ ...binding, digest: value });
-    }
     for (const receipt of new Map(pulls.map(item => [item.name, item])).values()) {
       if (await fileDigest(plan.folder, receipt.name).catch(() => undefined) === receipt.digest) files.push(receipt);
     }
@@ -332,8 +331,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     await checkFolder(record);
     let plansIntact = true;
     for (const item of record.removal!.files) {
-      if (item.name !== commonPlanName && item.name !== taskThreadFileName(record.id, item.phaseId) &&
-          !isPhaseFile(item.name) && !isPullReceiptName(item.name)) throw new Error("정리할 작업 기록을 확인해 주세요.");
+      if (item.name !== commonPlanName && !isPhaseFile(item.name) && !isPullReceiptName(item.name)) throw new Error("정리할 작업 기록을 확인해 주세요.");
       const planFile = item.name === commonPlanName || isPhaseFile(item.name);
       const now = await fileDigest(record.folder, item.name);
       if (now && now !== item.digest && !(allowUpdatedPlans && planFile)) {
@@ -764,8 +762,45 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     }
   }
 
+  const canResumeCleanup = (record: Record) => Boolean(record.removal &&
+    (record.state === "cleaning" || record.state === "files"));
+  const cleanupVersion = (record: Record) => digest(JSON.stringify(record));
+
   const api = {
     checkPreparation,
+    async readCleanup(key: string, id: string, phases: string[]) {
+      if (await dependencies.transferred?.(id)) return [];
+      const records = await Promise.all([...phases, undefined].map(phaseId => load(key, id, phaseId)));
+      return records.flatMap(record => record && canResumeCleanup(record) ? [{
+        phaseId: record.phaseId, state: record.state, cleanupVersion: cleanupVersion(record),
+        merged: record.removal!.groups.flatMap(({ id, merges }) => merges.map(commit => ({ repositoryId: id, commit }))),
+      }] : []);
+    },
+    async resumeCleanup(key: string, id: string, phaseId: string | undefined, version: string, operationId: string) {
+      const resume = async () => {
+        if (closed || await dependencies.transferred?.(id)) throw new RequestError(409, "같은 작업의 새 PR 마무리 상태를 먼저 확인해 주세요.");
+        const record = await load(key, id, phaseId);
+        if (!record || (record.cleanupOperation !== operationId &&
+            (!canResumeCleanup(record) || cleanupVersion(record) !== version))) {
+          throw new RequestError(409, "이전 정리 기록이 바뀌었습니다. 현재 정리 대상을 다시 읽어 주세요.");
+        }
+        if (record.state === "completed") return;
+        if (!catalog()?.list().tasks.some(task => task.id === id && task.key === key)) {
+          throw new RequestError(409, "이전 정리 대상 작업을 다시 확인해 주세요.");
+        }
+        if (record.cleanupOperation !== operationId) {
+          await save({ ...record, cleanupOperation: operationId });
+          record.cleanupOperation = operationId;
+        }
+        await process({ record }, new Map(), () => {});
+        if (!await load(key, id, phaseId).then(current => current?.state === "completed")) {
+          throw new RequestError(409, "병합과 지도 공개 근거를 모두 확인할 때 정리를 이어갈 수 있습니다.");
+        }
+      };
+      if (dependencies.register) await dependencies.register(id, resume);
+      else await resume();
+      return { cleanup: "completed", taskId: id, phaseId, taskCompleted: phaseId === undefined };
+    },
     async pending(key: string, id: string, phases: string[]) {
       const job = slot(key, id);
       if (arming.has(job) || resuming.has(job)) return true;
@@ -776,7 +811,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       return pulls?.request(pullKey(ref, branch), { ref, branch, verifyTarget: true }) ?? Promise.resolve(undefined);
     },
     prepare(key: string, id: string, request: string) {
-      const target = catalog()?.chatTarget(key, id);
+      const target = catalog()?.taskContext(key, id);
       if (!target || !target.planVersion) return;
       const activeJob = active.get(slot(key, id));
       if (activeJob && (activeJob.removing ||
@@ -791,21 +826,10 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       tickets.set(request, { key, id, planVersion: target.planVersion, phaseVersions: target.phaseVersions,
         expires: Date.now() + 30 * 60_000 });
     },
-    checkImplementation(plan: PreparationPlan, phaseId: string | undefined, request?: string) {
-      const { key, id, planVersion } = plan;
+    checkImplementation(plan: PreparationPlan, phaseId?: string) {
       checkPreparation(plan);
-      if (request === undefined && phaseId === undefined && plan.targets.every(target => target.phaseId === undefined)) return;
-      const ticket = request === undefined ? undefined : tickets.get(request);
-      const reviewed = phaseId === undefined ? ticket?.planVersion : ticket?.phaseVersions?.get(phaseId);
-      if (!ticket || ticket.key !== key || ticket.id !== id || ticket.expires !== undefined || reviewed !== planVersion) {
-        throw new RequestError(409, "현재 대화에서 검토한 구현 범위와 최신 계획을 확인해 주세요.");
-      }
-    },
-    cancel(key: string, id: string, request: string) {
-      const ticket = tickets.get(request);
-      if (ticket?.key === key && ticket.id === id && ticket.expires !== undefined) {
-        tickets.delete(request);
-        dependencies.changed(key, id);
+      if (phaseId !== undefined || plan.targets.some(target => target.phaseId !== undefined)) {
+        throw new RequestError(409, "Codex에서 해당 단계의 작업 공간 준비를 승인해 주세요.");
       }
     },
     start(key: string, id: string, request: string) {
@@ -825,7 +849,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
         if (await dependencies.transferred?.(id)) throw new RequestError(409, "이 작업은 finish-pr로 마무리해 주세요.");
         const catalogNow = catalog();
         const task = catalogNow?.list().tasks.find(item => item.id === id && item.key === key);
-        const split = catalogNow?.chatTarget(key, id)?.delivery === "separate";
+        const split = catalogNow?.taskContext(key, id)?.delivery === "separate";
         if (!task || !catalogNow) throw new RequestError(409, "현재 진행 중인 작업을 다시 선택해 주세요.");
         const parent = active.get(jobKey);
         if (parent?.work) await parent.work;
@@ -913,7 +937,7 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     async resume(key: string, id: string, request: string) {
       if (await dependencies.transferred?.(id)) return;
       const keyId = slot(key, id);
-      if (resuming.has(keyId) || arming.has(keyId) || !catalog()?.chatTarget(key, id)) return;
+      if (resuming.has(keyId) || arming.has(keyId) || !catalog()?.taskContext(key, id)) return;
       resuming.add(keyId);
       let resumed = false;
       try {

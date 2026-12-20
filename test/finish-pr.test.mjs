@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { execFile, execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rm, writeFile } from "node:fs/promises";
@@ -11,6 +11,9 @@ import { setTimeout as pause } from "node:timers/promises";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { chromium } from "playwright-core";
+import { Client } from "@modelcontextprotocol/sdk/client/index.js";
+import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js";
+import { taskThreadFileName } from "../dist/tasks.js";
 
 const exec = promisify(execFile);
 const cli = fileURLToPath(new URL("../scripts/world-map.mjs", import.meta.url));
@@ -32,7 +35,7 @@ async function until(read, match, message, timeout = 12000) {
   assert.fail(message + " " + JSON.stringify(value));
 }
 
-async function fixture(t, serverFlags = []) {
+async function fixture(t) {
   const root = await realpath(await mkdtemp(join(process.env.WORLDMAP_FINISH_TEST_ROOT ?? tmpdir(), "worldmap-finish-pr-")));
   const project = join(root, "map");
   const config = join(project, ".worldmap");
@@ -74,7 +77,7 @@ async function fixture(t, serverFlags = []) {
   let server, stopped;
   let url;
   async function start() {
-    server = spawn(process.execPath, [serverEntry, ...serverFlags], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
+    server = spawn(process.execPath, [serverEntry], { cwd: project, env, stdio: ["ignore", "pipe", "pipe"] });
     stopped = once(server, "exit");
     const output = createInterface({ input: server.stdout });
     let errors = "";
@@ -123,6 +126,8 @@ async function fixture(t, serverFlags = []) {
       "--plan-version", planVersion, "--expected-head", head, "--merge-method", "squash"];
     const hook = interruptAt ? [
       'import fs from "node:fs/promises"; import { syncBuiltinESMExports } from "node:module";',
+      interruptAt === "files" ?
+        'const rename = fs.rename; fs.rename = async (src, dst) => { await rename(src, dst); if (dst.includes("/remote-completion/") && JSON.parse(await fs.readFile(dst, "utf8")).state === "files") process.kill(process.pid, "SIGTERM"); };' :
       interruptAt === "phase" ?
         'const unlink = fs.unlink; fs.unlink = async (path) => { await unlink(path); if (path.endsWith("/worldmap-plan-upload.json")) process.kill(process.pid, "SIGTERM"); };' :
         'const rename = fs.rename; fs.rename = async (src, dst) => { await rename(src, dst); if (dst.endsWith("/state.json") && JSON.parse(await fs.readFile(dst, "utf8")).state === "completed") process.kill(process.pid, "SIGTERM"); };',
@@ -134,12 +139,28 @@ async function fixture(t, serverFlags = []) {
     ];
     return exec(process.execPath, argv, { cwd: project, env, timeout: 30000 }).then(result => JSON.parse(result.stdout));
   };
-  return { config, task, worktree, bare, calls, states, pulls, head1, head2, approve,
+  return { project, config, task, worktree, bare, calls, states, pulls, head1, head2, approve,
     start, stop, command, url: () => url };
+}
+
+async function writeHistory(task) {
+  const references = [undefined, "upload"].map((phaseId, index) => ({
+    phaseId, name: taskThreadFileName("photo", phaseId),
+    text: JSON.stringify({ threadId: `00000000-0000-4000-8000-00000000000${index}` }) + "\n",
+  }));
+  for (const reference of references) await writeFile(join(task, reference.name), reference.text);
+  return references;
+}
+
+async function checkHistory(task, references) {
+  for (const reference of references) {
+    assert.equal(await readFile(join(task, reference.name), "utf8"), reference.text);
+  }
 }
 
 test("finish-pr이 기본 World Map에서 공유 PR 두 개를 마무리하고 임시 기록을 지운다", { timeout: 55000 }, async t => {
   const f = await fixture(t);
+  const history = await writeHistory(f.task);
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -163,6 +184,7 @@ test("finish-pr이 기본 World Map에서 공유 PR 두 개를 마무리하고 �
   assert.equal(await exists(join(f.task, "worldmap-task.json")), false);
   assert.equal(await exists(join(f.task, "worldmap-plan-upload.json")), false);
   assert.deepEqual(await readdir(join(f.config, "finish-pr")), []);
+  await checkHistory(f.task, history);
   if (process.env.WORLDMAP_FINISH_SCREENSHOT) {
     await page.screenshot({ path: process.env.WORLDMAP_FINISH_SCREENSHOT });
   }
@@ -273,25 +295,120 @@ test("검토 뒤 계획이 바뀌면 이전 계획 버전으로 PR을 병합하�
   await access(f.worktree);
 });
 
-test("finish-pr으로 인수한 대기 작업을 World Map의 다음 PR 폴링에서 제외한다", { timeout: 55000 }, async t => {
-  const f = await fixture(t, ["--codex-chat"]);
-  const params = new URLSearchParams({ task: "photo-work", id: "photo", request: randomUUID() });
-  for (const action of ["prepare", "start", "finish"]) {
-    const response = await fetch(f.url() + "/api/task-completion?" + params, {
-      method: "POST", headers: { Origin: f.url(), "Content-Type": "application/json" }, body: JSON.stringify({ action, remote: true }),
-    });
-    assert.equal(response.status, 200);
-  }
-  const logs = async () => (await readFile(f.calls, "utf8")).trim().split("\n").filter(Boolean).map(JSON.parse);
-  const queries = async () => (await logs()).filter(([command, action, value]) => command === "api" && action === "--hostname" && value.includes("query=")).length;
-  await until(queries, count => count > 0, "기존 병합 조회 시작", 16000);
-  await pause(350);
+async function interruptedCleanup(f) {
+  const history = await writeHistory(f.task);
   assert.equal((await f.command(42)).status, "pending");
-  await access(f.worktree);
-  const before = await queries();
-  await pause(10500);
-  assert.equal(await queries(), before);
   await f.approve(f.head1);
+  await assert.rejects(f.command(43, f.head2, 8000, "files"), error => error.signal === "SIGTERM");
+  const finishDirectory = join(f.config, "finish-pr");
+  const [key] = await readdir(finishDirectory);
+  const recovery = join(finishDirectory, key, "remote-completion");
+  const [filename] = await readdir(recovery);
+  const recordPath = join(recovery, filename);
+  const record = JSON.parse(await readFile(recordPath, "utf8"));
+  assert.equal(record.state, "files");
+  assert.ok(record.removal.files.some(({ name }) => name === "worldmap-task.json"));
+  for (const { name, phaseId, text } of history) {
+    record.removal.files.unshift({ name, phaseId, digest: createHash("sha256").update(text).digest("hex") });
+  }
+  await json(recordPath, record);
+  await checkHistory(f.task, history);
+  await access(join(f.task, "worldmap-task.json"));
+
+  return { history, finishDirectory, record, filename };
+}
+
+test("이전 PR 마무리 기록을 이어가도 상위와 단계의 대화 참조를 보존한다", { timeout: 40000 }, async t => {
+  const f = await fixture(t);
+  const { history, finishDirectory } = await interruptedCleanup(f);
   assert.equal((await f.command(43)).status, "completed");
-  assert.deepEqual(await readdir(join(f.config, "remote-completion")), []);
+  await checkHistory(f.task, history);
+  assert.equal(await exists(join(f.task, "worldmap-task.json")), false);
+  assert.equal(await exists(join(f.task, "worldmap-plan-upload.json")), false);
+  assert.equal(await exists(f.worktree), false);
+  assert.deepEqual(await readdir(finishDirectory), []);
+  const merges = (await readFile(f.calls, "utf8")).trim().split("\n").map(JSON.parse).filter(([, action]) => action === "merge");
+  assert.deepEqual(merges.map(([, , number]) => number), ["42", "43"]);
+});
+
+test("Codex에서 명시적으로 승인한 이전 자체 대화의 PR 정리만 재개한다", { timeout: 55000 }, async t => {
+  const f = await fixture(t);
+  const { history, finishDirectory, record, filename } = await interruptedCleanup(f);
+  await f.stop();
+  const legacy = join(f.config, "remote-completion");
+  await mkdir(legacy);
+  const saved = join(legacy, filename);
+  await json(saved, record);
+  // 이전 자체 대화에서는 같은 정리 자료를 프로젝트의 공용 기록 아래 저장했다.
+  await rm(finishDirectory, { recursive: true });
+  await f.start();
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+
+  async function open(approval) {
+    const page = await browser.newPage();
+    const client = new Client({ name: "pr-cleanup-verification", version: "1.0.0" });
+    await client.connect(new StdioClientTransport({ command: process.execPath, args: [cli, "mcp",
+      ...(approval === "codex" ? ["--approval", "codex"] : [])], cwd: f.project }));
+    t.after(() => client.close());
+    const names = (await client.listTools()).tools.map(tool => tool.name);
+    assert.equal(names.includes("resume_pr_cleanup"), approval === "codex");
+    const requestId = randomUUID();
+    const start = await client.callTool({ name: "open_world_map", arguments: { projectPath: f.project, requestId } });
+    assert.equal(start.isError, false);
+    const { url, connectionId } = start.structuredContent;
+    await page.goto(url);
+    const call = (name, input) => client.callTool({ name, arguments: { projectPath: f.project, connectionId, ...(name === "open_world_map" ? { requestId } : {}), ...input } });
+    await until(() => client.callTool({ name: "open_world_map", arguments: { projectPath: f.project, requestId } }),
+      result => result.structuredContent?.status === "connected", "내장 지도 연결");
+    return { call, page };
+  }
+
+  const browserConnection = await open("browser");
+  assert.equal((await browserConnection.call("read_pr_cleanup", { taskId: "photo" })).isError, true);
+  const { call, page } = await open("codex");
+  await page.getByRole("tab", { name: "진행 중 작업" }).click();
+  await page.getByText("사진 업로드 마무리", { exact: true }).waitFor();
+  assert.equal((await call("read_selected_task", {})).structuredContent.selected, null);
+  const read = await call("read_pr_cleanup", { taskId: "photo" });
+  assert.equal(read.isError, false);
+  assert.equal(read.structuredContent.status, "ready");
+  const { resumeTarget } = read.structuredContent;
+  assert.deepEqual(read.structuredContent.scopes[0].merged.map(item => item.commit), [f.head1, f.head2]);
+  const mismatched = await call("resume_pr_cleanup", { ...resumeTarget, requestId: randomUUID(), cleanupVersion: "0".repeat(64) });
+  assert.equal(mismatched.isError, true);
+  await access(join(f.task, "worldmap-task.json"));
+  await checkHistory(f.task, history);
+  const reviewPath = join(f.task, "worldmap-pr-review.json");
+  const review = JSON.parse(await readFile(reviewPath, "utf8"));
+  const updatedReview = { ...review, schemaVersion: 3, issues: [{ id: "pending-photo-review",
+    observation: "사진 정리 조건을 확인해야 합니다.", question: "이 기록을 정리해도 될까요?",
+    pulls: [review.reviews[0]], evidence: [{ kind: "artifact", path: "evidence/pending.json" }] }] };
+  await json(reviewPath, updatedReview);
+  const blocked = await call("resume_pr_cleanup", { ...resumeTarget, requestId: randomUUID() });
+  assert.equal(blocked.isError, false);
+  const held = await until(() => call("get_operation_status", { operationId: blocked.structuredContent.operationId }),
+    result => result.structuredContent?.status === "failed", "미해결 검토에 따른 정리 보류");
+  assert.match(held.structuredContent.error, /미해결 PR 쟁점/);
+  await access(join(f.task, "worldmap-task.json"));
+  await checkHistory(f.task, history);
+  await json(reviewPath, { ...updatedReview, issues: [] });
+  const retried = await call("read_pr_cleanup", { taskId: "photo" });
+  assert.equal(retried.structuredContent.status, "ready");
+  const arguments_ = { ...retried.structuredContent.resumeTarget, requestId: randomUUID() };
+  const start = await call("resume_pr_cleanup", arguments_);
+  assert.equal(start.isError, false);
+  const { operationId } = start.structuredContent;
+  const status = await until(() => call("get_operation_status", { operationId }),
+    result => ["succeeded", "failed"].includes(result.structuredContent?.status), "이전 PR 정리 재개");
+  assert.equal(status.structuredContent.status, "succeeded", JSON.stringify(status.structuredContent));
+  assert.equal(status.structuredContent.result.taskCompleted, true);
+  assert.equal((await call("resume_pr_cleanup", arguments_)).structuredContent.operationId, operationId);
+  await page.getByText("사진 업로드 마무리", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await page.getByRole("button", { name: "승인", exact: true }).count(), 0);
+  await checkHistory(f.task, history);
+  assert.equal((await readFile(saved, "utf8").then(JSON.parse)).state, "completed");
+  assert.equal(await exists(f.worktree), false);
+  const merges = (await readFile(f.calls, "utf8")).trim().split("\n").map(JSON.parse).filter(([, action]) => action === "merge");
+  assert.deepEqual(merges.map(([, , number]) => number), ["42", "43"]);
 });

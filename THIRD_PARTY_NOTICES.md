@@ -17,7 +17,6 @@ World Map 자체 코드의 라이선스는 [PolyForm Noncommercial 1.0.0](LICENS
 | `tree-sitter-swift` | 0.7.1 | MIT | [`LICENSE`](https://github.com/alex-pinkus/tree-sitter-swift/blob/0.7.1/LICENSE) |
 | `typescript` | 5.9.3 | Apache-2.0 | `LICENSE.txt`, [`ThirdPartyNoticeText.txt`](https://github.com/microsoft/TypeScript/blob/v5.9.3/ThirdPartyNoticeText.txt) |
 | `web-tree-sitter` | 0.25.10 | MIT | `LICENSE` |
-| `ws` | 8.23.1 | MIT | `LICENSE` |
 
 전이 및 플랫폼별 선택 의존성은 소스 저장소의 `package-lock.json`에 기록되어 있고, 각 고지 원문은 해당 패키지의 배포본에서 확인할 수 있습니다.
 
@@ -43,7 +42,6 @@ Mac arm64의 LadybugDB 바이너리는 OpenSSL 3을 동적으로 참조하고, �
 | 구성요소 | 버전 | 라이선스 | 원본 고지 |
 | --- | --- | --- | --- |
 | `@types/node` | 22.20.7 | MIT | `LICENSE` |
-| `@types/ws` | 8.18.1 | MIT | `LICENSE` |
 | `playwright-core` | 1.56.1 | Apache-2.0 | `LICENSE`, `NOTICE`, `ThirdPartyNotices.txt` |
 
 Node.js와 Git은 실행 및 개발 환경에서 별도로 준비합니다. Chrome은 브라우저 검사에, Codex CLI는 선택적인 대화 기능에 사용합니다. 이 도구는 각각 별도로 설치합니다. [실행 및 개발 환경](README.md#개발-검사)

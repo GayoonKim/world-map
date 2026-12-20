@@ -366,21 +366,21 @@ test("한 단계의 나머지 PR을 기다리면서도 먼저 응답한 미병�
     const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-budget-job-")));
     const log = join(root, "pull-reads.jsonl");
     const oldPath = process.env.PATH;
-    const oldFixtureRoot = process.env.WORLDMAP_CHAT_FIXTURE_ROOT;
+    const oldFixtureRoot = process.env.WORLDMAP_PULL_FIXTURE_ROOT;
     const [config, tasks, bin] = ["config", "tasks", "bin"].map(name => join(root, name));
     const folder = join(tasks, "photos");
     await Promise.all([mkdir(config), mkdir(folder, { recursive: true }), mkdir(bin)]);
     t.after(async () => {
       process.env.PATH = oldPath;
-      if (oldFixtureRoot === undefined) delete process.env.WORLDMAP_CHAT_FIXTURE_ROOT;
-      else process.env.WORLDMAP_CHAT_FIXTURE_ROOT = oldFixtureRoot;
+      if (oldFixtureRoot === undefined) delete process.env.WORLDMAP_PULL_FIXTURE_ROOT;
+      else process.env.WORLDMAP_PULL_FIXTURE_ROOT = oldFixtureRoot;
       await rm(root, { recursive: true, force: true });
     });
     const cli = fileURLToPath(new URL("./support/remote-pull-cli.mjs", import.meta.url));
     const quote = value => "'" + value.replaceAll("'", "'\\''") + "'";
     await writeFile(join(bin, "gh"), "#!/bin/sh\nexec " + [process.execPath, cli, "number"].map(quote).join(" ") + ' "$@"\n', { mode: 0o700 });
     process.env.PATH = bin + ":" + oldPath;
-    process.env.WORLDMAP_CHAT_FIXTURE_ROOT = root;
+    process.env.WORLDMAP_PULL_FIXTURE_ROOT = root;
     const entries = Object.fromEntries(indexes(1, 620).map(number => [number, { number, state: "OPEN",
       baseRefName: "main", url: "https://github.com/worldmap/photos/pull/" + number }]));
     await writeFile(join(root, "pulls.json"), JSON.stringify(entries));
@@ -389,7 +389,7 @@ test("한 단계의 나머지 PR을 기다리면서도 먼저 응답한 미병�
       planVersion: version, completionVersion: version, relinkVersion: version, summary: { changes: [], locations: [] },
       targets: [{ id: "photos", repositoryId: "photos", path: "photos" }],
       references: indexes(1, 620).map(number => target(number).ref) };
-    const catalog = { root: tasks, list: () => ({ tasks: [plan] }), chatTarget: () => plan, completion: async () => plan };
+    const catalog = { root: tasks, list: () => ({ tasks: [plan] }), taskContext: () => plan, completion: async () => plan };
     let tick;
     const setInterval = globalThis.setInterval;
     globalThis.setInterval = callback => {

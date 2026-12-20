@@ -9,7 +9,7 @@ import type { PhasePlan, PhasePreview, PullRequestReference, TaskItem, TaskList,
 import { currentPull, holdView, issueCriteria, issueEvidenceView, issueState, parseReviewFile, pullKey,
   pullReviewFile, reviewView, stalePlanReview } from "./pr-review.js";
 import type { CurrentPull, IssueDecisionSource, IssueView, ReviewAssessment, ReviewBasis,
-  ReviewChatContext, ReviewChatSelection, ReviewFile, ReviewIssue, ReviewView } from "./pr-review.js";
+  ReviewFile, ReviewIssue, ReviewView } from "./pr-review.js";
 import type { MergedPull } from "./remote-sync.js";
 import { isProtected, readSource } from "./sources.js";
 import { RequestError } from "./local-http.js";
@@ -57,7 +57,7 @@ export function taskThreadFileName(id: string, phaseId?: string): string {
   return phaseId === undefined ? `worldmap-codex-${version}.json` : `worldmap-codex-phase-${version}.json`;
 }
 
-export interface TaskChatTarget {
+export interface TaskContext {
   key: string;
   id: string;
   folder: string;
@@ -100,8 +100,7 @@ export interface TaskCatalog {
     Promise<{ digest: string | null; state?: TaskEntry["reviewState"]; error?: string }>;
   issueSource(key: string, id: string, selection: PullRequestReference & { head: string; issueId: string; path: string; line: number }):
     Promise<{ source: { path: string; line: number }; head: string } | undefined>;
-  reviewChat(target: TaskChatTarget, context: ReviewChatSelection): Promise<ReviewChatContext>;
-  chatTarget(key: string, id: string, phaseId?: string): TaskChatTarget | undefined;
+  taskContext(key: string, id: string, phaseId?: string): TaskContext | undefined;
   close(): Promise<void>;
 }
 
@@ -780,7 +779,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       if (plan.delivery === "separate") throw new RequestError(409, "단계별 PR 계획은 기존 단계 준비를 사용해 주세요.");
       return { title: plan.title, plan: taskPreparation(entry, folder, id) };
     },
-    chatTarget(key, id, phaseId) {
+    taskContext(key, id, phaseId) {
       const entry = entries.get(key);
       if (error || entry?.plan?.id !== id || entry.item.error) return;
       if (phaseId !== undefined && !entry.plan.phases.some(phase => phase.id === phaseId)) return;
@@ -842,37 +841,6 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       }
       const prepared = taskPreparation(entry, folder, id, reviewPhase(entry, ref));
       return { review, prepared, planVersion: file.planVersion };
-    },
-    async reviewChat(target, selection) {
-      if (target.phaseId !== undefined || selection.taskId !== target.id || selection.taskKey !== target.key) {
-        throw new Error("강조한 PR은 같은 상위 작업 대화에서 확인해 주세요.");
-      }
-      const { entry } = await currentTask(target.key, target.id);
-      const file = entry.reviewFile;
-      if (!file || typeof file === "string" || file.schemaVersion !== 3) {
-        throw new Error("강조한 PR의 최신 검토 기록을 열고 다시 보내 주세요.");
-      }
-      const pull = pullKey(selection);
-      const decisions = issueDecisions(entry);
-      const reviewed: ReviewChatContext["reviewed"] = [];
-      const decisionRefs: ReviewChatContext["decisions"] = [];
-      for (const id of selection.issueIds) {
-        const issue = file.issues.find(issue => issue.id === id);
-        const ref = issue?.pulls.find(ref => pullKey(ref) === pull);
-        if (!ref || ref.head !== (selection.issueHeads?.find(item => item.id === id)?.head ?? selection.head)) {
-          throw new Error("강조한 PR과 당시 쟁점 기준을 검토 기록에서 찾을 수 없습니다. PR 탭을 다시 열어 주세요.");
-        }
-        reviewed.push({ ...ref, issueId: id });
-        const decision = decisions.get(id);
-        if (decision) decisionRefs.push({ id, phaseId: decision.phaseId, file: decision.file, changeId: decision.changeId });
-      }
-      const remote = await currentPull(root, selection).catch(() => undefined);
-      const { entry: latest } = await currentTask(target.key, target.id);
-      if (latest.reviewDigest !== entry.reviewDigest || latest.completionVersion !== entry.completionVersion) {
-        throw new Error("작업 계획이나 PR 검토 기록이 바뀌었습니다. PR 탭을 다시 열어 주세요.");
-      }
-      const current = remote && { head: remote.head, base: remote.base, baseRef: remote.baseRef, merge: remote.merge };
-      return { reviewed, current, issueIds: selection.issueIds, decisions: decisionRefs };
     },
     async issueSource(key, id, selection) {
       const { entry } = await currentTask(key, id);
