@@ -116,7 +116,13 @@ export async function runMcp(args: string[]): Promise<void> {
       isError = true;
       value = { code: "WORLD_MAP_UNAVAILABLE", error: error instanceof Error ? error.message : "World Map 연결을 확인해 주세요." };
     }
-    return { isError, structuredContent: value, content: [{ type: "text", text: JSON.stringify(value) }] };
+    const content = [{ type: "text" as const, text: JSON.stringify(value) }];
+    const result = value.result;
+    if (!isError && value.kind === "prepare_task" && value.status === "succeeded" && result &&
+        typeof result === "object" && !Object.hasOwn(result, "phaseId")) {
+      content.push({ type: "text", text: "공유 Worktree 준비가 끝났습니다. 앞서 read_task에서 읽은 계획과 이 응답의 result.worktrees를 사용하세요. 같은 계획은 처음 조회한 내용을 재사용하고, 준비만 요청받았다면 이 결과를 보고 마치세요." });
+    }
+    return { isError, structuredContent: value, content };
   });
   await server.connect(new StdioServerTransport());
 }

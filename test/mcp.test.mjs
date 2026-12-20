@@ -581,9 +581,18 @@ test("Codex가 이름으로 최신 전체 작업을 읽고 지도 선택과 관�
   const dirty = "export const unsaved = true;\n";
   await writeFile(join(f.repo, "main.ts"), dirty);
   const approved = { ...input, requestId: uuid(), planVersion: current.planVersion };
-  const operation = await ok("prepare_task", approved);
-  const result = await until(() => status(operation.operationId), value => ["succeeded", "failed"].includes(value.status), "공유 Worktree 준비");
+  const accepted = await call("prepare_task", approved);
+  const operation = accepted.structuredContent;
+  assert.equal(operation.status, "running", JSON.stringify(accepted));
+  assert.equal(accepted.content.length, 1);
+  const response = await until(() => call("get_operation_status", { ...link, operationId: operation.operationId }),
+    ({ structuredContent }) => ["succeeded", "failed"].includes(structuredContent?.status), "공유 Worktree 준비");
+  const result = response.structuredContent;
   assert.equal(result.status, "succeeded", JSON.stringify(result));
+  assert.deepEqual(JSON.parse(response.content[0].text), result);
+  assert.equal(response.content.length, 2);
+  assert.match(response.content[1].text, /read_task.*result\.worktrees/);
+  assert.match(response.content[1].text, /준비만 요청받았다면.*마치세요/);
   assert.equal(result.result.taskId, shared.task.id);
   assert.equal(result.result.worktrees.length, 1);
   const [tree] = result.result.worktrees;
@@ -613,8 +622,10 @@ test("Codex가 이름으로 최신 전체 작업을 읽고 지도 선택과 관�
   const multiple = await readId(partial.task.id);
   const multiInput = { ...approved, taskId: multiple.task.id, planVersion: multiple.planVersion };
   const attempt = await ok("prepare_task", { ...multiInput, requestId: uuid() });
-  const partialResult = await until(() => status(attempt.operationId), value => ["succeeded", "failed"].includes(value.status), "일부 준비 실패");
-  assert.equal(partialResult.status, "failed");
+  const partialResponse = await until(() => call("get_operation_status", { ...link, operationId: attempt.operationId }),
+    ({ structuredContent }) => ["succeeded", "failed"].includes(structuredContent?.status), "일부 준비 실패");
+  assert.equal(partialResponse.structuredContent.status, "failed");
+  assert.equal(partialResponse.content.length, 1);
   assert.equal(await readFile(note, "utf8"), "기존 파일");
   const first = join(partial.folder, "photos");
   const firstBranch = git(first, "branch", "--show-current");
