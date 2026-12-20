@@ -233,7 +233,9 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       if (prior.fingerprint !== fingerprint) return failure("같은 요청 ID에는 같은 실행 대상을 사용해 주세요.");
       return viewOf(prior);
     }
-    if (kind !== "add_repository") selectionVersion(view, input.selectionRevision);
+    const sharedPreparation = kind === "prepare_task" && input.target === "task";
+    const selectionBound = kind !== "add_repository" && !sharedPreparation;
+    if (selectionBound) selectionVersion(view, input.selectionRevision);
     let title: string;
     let details: string[];
     if (kind === "add_repository") {
@@ -256,6 +258,15 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       }
       title = String(flow.title);
       details = [];
+    } else if (sharedPreparation) {
+      if (link.approvalMode !== "codex") return failure("공유 Worktree 준비는 Codex 실행 승인으로 연결해 주세요.");
+      const prepared = await catalog().sharedPreparation(String(input.taskId));
+      if (prepared.plan.planVersion !== input.planVersion) {
+        return failure("작업 계획이 바뀌었습니다. 최신 작업을 읽고 다시 승인해 주세요.");
+      }
+      title = prepared.title;
+      details = prepared.plan.targets.map(target => target.repositoryId + " / " + target.path + " / " + target.baseCommit);
+      input = { ...input, taskKey: prepared.plan.key, taskTitle: prepared.title };
     } else {
       const { item, taskId, selection, chat } = selected(view);
       if (taskId !== input.taskId) return failure("탭에서 선택한 작업을 다시 확인해 주세요.");
@@ -279,7 +290,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       }
       input = { ...input, taskKey: item.key, taskTitle: item.title };
     }
-    if (kind !== "add_repository") selectionVersion(view, input.selectionRevision);
+    if (selectionBound) selectionVersion(view, input.selectionRevision);
     const duplicate = state.operations.find(op => op.connectionId === link.id && op.requestId === requestId);
     if (duplicate) {
       if (duplicate.fingerprint !== fingerprint) return failure("같은 요청 ID에는 같은 실행 대상을 사용해 주세요.");
@@ -342,9 +353,10 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     const phaseId = typeof input.phaseId === "string" ? input.phaseId : undefined;
     if (operation.kind === "prepare_task") {
       const getPlan = async () => {
-        const plan = await catalog().preparation(key, taskId, phaseId);
+        const plan = input.target === "task" ? (await catalog().sharedPreparation(taskId, key)).plan
+          : await catalog().preparation(key, taskId, phaseId);
         if (plan.planVersion !== input.planVersion || plan.targets.some(target => target.phaseId !== phaseId)) {
-          return failure("단계 계획 또는 준비 대상이 바뀌었습니다. 다시 승인해 주세요.");
+          return failure("계획 또는 준비 대상이 바뀌었습니다. 다시 승인해 주세요.");
         }
         return plan;
       };
@@ -356,6 +368,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         const branch = await git(path, "branch", "--show-current");
         return { ...workspace, repositoryId: plan.targets[index].repositoryId, path, branch };
       }));
+      if (input.target === "task") await getPlan();
       return complete(operation, { taskId, phaseId, worktrees });
     }
     if (!recovering) {
@@ -524,6 +537,10 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         return expire(operation);
       }
       if (name === "read_selected_task") return readTask(view);
+      if (name === "read_task") return catalog().lookupTask({
+        title: typeof input.title === "string" ? input.title : undefined,
+        taskId: typeof input.taskId === "string" ? input.taskId : undefined,
+      });
       if (name === "read_selected_pr") return readPull(view, input);
       if (name === "create_task_plan") {
         selectionVersion(view, input.selectionRevision);

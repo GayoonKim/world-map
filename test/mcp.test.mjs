@@ -112,7 +112,7 @@ test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 
     await client.connect(transport);
     t.after(() => client.close());
     const actual = (await client.listTools()).tools.map(tool => tool.name);
-    assert.deepEqual(actual, ["open_world_map", "add_repository", "read_selected_task", "read_selected_pr", "create_task_plan",
+    assert.deepEqual(actual, ["open_world_map", "add_repository", "read_selected_task", "read_task", "read_selected_pr", "create_task_plan",
       "show_code_flow", "prepare_task", "finish_pr", "get_operation_status"]);
     const call = (name, args) => client.callTool({ name, arguments: args });
     const ok = async (name, args) => {
@@ -477,6 +477,153 @@ test("Codex 승인으로 실행하고 승인 카드 없이 연결 탭의 단계�
   await a.getByRole("tab", { name: "진행 중 작업" }).click();
   await phaseRow(a).getByText("완료", { exact: true }).waitFor({ state: "hidden" });
   assert.equal(await phaseRow(a).getByText("작업 공간 준비됨", { exact: true }).count(), 0);
+});
+
+test("Codex가 이름으로 최신 전체 작업을 읽고 지도 선택과 관계없이 공유 Worktree를 준비한다", { timeout: 60_000 }, async t => {
+  const f = await fixture(t);
+  await f.stop();
+  const secondary = join(f.project, "secondary-repo");
+  git(f.project, "clone", "--quiet", f.repo, secondary);
+  const registration = join(f.project, ".worldmap", "repository.json");
+  const primary = JSON.parse(await readFile(registration, "utf8"));
+  await json(registration, { repositories: [primary, { id: "secondary", path: secondary }] });
+  await f.start();
+  const client = new Client({ name: "world-map-named-task", version: "1" });
+  await client.connect(new StdioClientTransport({
+    command: process.execPath, args: [command, "mcp", "--project", f.project, "--approval", "codex"], stderr: "pipe",
+  }));
+  t.after(() => client.close());
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  const ok = async (name, args) => {
+    const result = await call(name, args);
+    assert.notEqual(result.isError, true, JSON.stringify(result));
+    return result.structuredContent;
+  };
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const open = { requestId: uuid() };
+  await page.goto((await ok("open_world_map", open)).url);
+  const connected = await until(() => ok("open_world_map", open), result => result.status === "connected", "Codex 탭 연결");
+  const link = { connectionId: connected.connectionId };
+  const status = operationId => ok("get_operation_status", { ...link, operationId });
+  const readTitle = title => ok("read_task", { ...link, title });
+  const readId = taskId => ok("read_task", { ...link, taskId });
+  const treeCount = () => git(f.repo, "worktree", "list", "--porcelain").split("\n").filter(line => line.startsWith("worktree ")).length;
+
+  async function addPlan(id, title, delivery) {
+    const folder = join(f.project, ".worldmap", "tasks", id);
+    await mkdir(folder, { recursive: true });
+    const { task, phases } = draft(f.base);
+    task.id = id;
+    task.title = title;
+    task.delivery = delivery;
+    task.phases[1].dependsOn = ["phase-1"];
+    phases[1].changes = [{ id: "photo", reason: "사진 응답 확인" }];
+    await Promise.all(task.phases.map(({ file }, i) => json(join(folder, file), phases[i])));
+    await json(join(folder, "worldmap-task.json"), task);
+    return { folder, task, phases };
+  }
+
+  assert.equal((await ok("read_selected_task", link)).selected, null);
+  const title = "사진 검색 작업";
+  assert.deepEqual(await readTitle(title), { status: "not_found" });
+  const shared = await addPlan("named-photo", title, undefined);
+  const other = await addPlan("other-photo", "다른 사진 작업", "separate");
+  const original = await readTitle(title);
+  assert.equal(original.status, "found");
+  assert.equal(original.task.id, shared.task.id);
+  assert.equal(original.delivery, "shared");
+  assert.deepEqual(original.phases.map(({ id, dependsOn }) => [id, dependsOn]), [["phase-1", []], ["phase-2", ["phase-1"]]]);
+  assert.equal(original.implementation[0].baseCommit, f.base);
+  assert.equal((await ok("read_selected_task", link)).selected, null);
+  assert.equal((await call("read_task", { ...link, title, taskId: shared.task.id })).isError, true);
+
+  const duplicate = await addPlan("another-photo", title, "shared");
+  const ambiguous = await readTitle(title);
+  assert.equal(ambiguous.status, "ambiguous");
+  assert.deepEqual(ambiguous.candidates.map(candidate => candidate.id), [duplicate.task.id, shared.task.id]);
+  assert.equal(treeCount(), 1);
+  await rm(duplicate.folder, { recursive: true });
+
+  const input = { ...link, requestId: uuid(), target: "task", taskId: original.task.id, planVersion: original.planVersion };
+  const browserClient = new Client({ name: "world-map-browser-approval", version: "1" });
+  await browserClient.connect(new StdioClientTransport({
+    command: process.execPath, args: [command, "mcp", "--project", f.project], stderr: "pipe",
+  }));
+  t.after(() => browserClient.close());
+  const browserCall = (name, args) => browserClient.callTool({ name, arguments: args });
+  const browserPage = await browser.newPage();
+  const browserOpen = { requestId: uuid() };
+  await browserPage.goto((await browserCall("open_world_map", browserOpen)).structuredContent.url);
+  const browserLink = await until(async () => (await browserCall("open_world_map", browserOpen)).structuredContent,
+    value => value.status === "connected", "기본 승인 탭 연결");
+  const browserRejected = await browserCall("prepare_task", { ...input, connectionId: browserLink.connectionId });
+  assert.equal(browserRejected.isError, true);
+  assert.match(browserRejected.structuredContent.error, /Codex 실행 승인/);
+  assert.equal(await browserPage.locator(".mcp-operation-panel").isVisible(), false);
+  assert.equal((await call("prepare_task", { ...input, selectionRevision: 0 })).isError, true);
+  assert.equal((await call("prepare_task", { ...input, phaseId: "phase-1" })).isError, true);
+  const separate = await readId(other.task.id);
+  assert.equal((await call("prepare_task", { ...input, taskId: separate.task.id, planVersion: separate.planVersion })).isError, true);
+  shared.phases[1].summary = "바뀐 계획에서 사진 응답을 확인합니다.";
+  await json(join(shared.folder, shared.task.phases[1].file), shared.phases[1]);
+  const current = await readTitle(title);
+  assert.equal(current.phases[1].summary, shared.phases[1].summary);
+  assert.notEqual(current.planVersion, original.planVersion);
+  assert.equal((await call("prepare_task", input)).isError, true);
+  assert.equal(treeCount(), 1);
+
+  await page.getByRole("tab", { name: "진행 중 작업" }).click();
+  const row = page.locator("details.task-folder").filter({ hasText: other.task.title });
+  await row.locator(":scope > summary").click();
+  await until(() => ok("read_selected_task", link), result => result.selected?.task.id === other.task.id, "다른 지도 작업 선택");
+  const dirty = "export const unsaved = true;\n";
+  await writeFile(join(f.repo, "main.ts"), dirty);
+  const approved = { ...input, requestId: uuid(), planVersion: current.planVersion };
+  const operation = await ok("prepare_task", approved);
+  const result = await until(() => status(operation.operationId), value => ["succeeded", "failed"].includes(value.status), "공유 Worktree 준비");
+  assert.equal(result.status, "succeeded", JSON.stringify(result));
+  assert.equal(result.result.taskId, shared.task.id);
+  assert.equal(result.result.worktrees.length, 1);
+  const [tree] = result.result.worktrees;
+  assert.equal(tree.path, join(shared.folder, "photos"));
+  assert.equal(tree.baseCommit, f.base);
+  assert.equal(git(tree.path, "rev-parse", "HEAD"), f.base);
+  assert.equal(git(f.repo, "worktree", "list", "--porcelain").includes(tree.path), true);
+  assert.equal(await readFile(join(f.repo, "main.ts"), "utf8"), dirty);
+  assert.equal((await ok("read_selected_task", link)).selected.task.id, other.task.id);
+  assert.equal(await page.locator(".mcp-operation-panel").isVisible(), false);
+  assert.equal(await page.getByText("작업 공간 준비됨", { exact: true }).count(), 0);
+  assert.equal((await ok("prepare_task", approved)).operationId, operation.operationId);
+  const reuse = await ok("prepare_task", { ...approved, requestId: uuid() });
+  const reused = await until(() => status(reuse.operationId), value => ["succeeded", "failed"].includes(value.status), "공유 Worktree 재사용");
+  assert.equal(reused.status, "succeeded", JSON.stringify(reused));
+  assert.equal(reused.result.worktrees[0].path, tree.path);
+  assert.equal(treeCount(), 2);
+
+  const partial = await addPlan("multi-photo", "다중 저장소 사진 작업", "shared");
+  partial.task.workspaces.push({ id: "secondary", repositoryId: "secondary", path: "secondary" });
+  partial.task.implementation.push({ workspace: "secondary", baseCommit: f.base });
+  await json(join(partial.folder, "worldmap-task.json"), partial.task);
+  const occupied = join(partial.folder, "secondary");
+  await mkdir(occupied);
+  const note = join(occupied, "기존 파일.txt");
+  await writeFile(note, "기존 파일");
+  const multiple = await readId(partial.task.id);
+  const multiInput = { ...approved, taskId: multiple.task.id, planVersion: multiple.planVersion };
+  const attempt = await ok("prepare_task", { ...multiInput, requestId: uuid() });
+  const partialResult = await until(() => status(attempt.operationId), value => ["succeeded", "failed"].includes(value.status), "일부 준비 실패");
+  assert.equal(partialResult.status, "failed");
+  assert.equal(await readFile(note, "utf8"), "기존 파일");
+  const first = join(partial.folder, "photos");
+  const firstBranch = git(first, "branch", "--show-current");
+  await rm(occupied, { recursive: true });
+  const retry = await ok("prepare_task", { ...multiInput, requestId: uuid() });
+  const retried = await until(() => status(retry.operationId), value => ["succeeded", "failed"].includes(value.status), "일부 준비 재시도");
+  assert.equal(retried.status, "succeeded", JSON.stringify(retried));
+  assert.deepEqual(retried.result.worktrees.map(({ path }) => path), [first, occupied]);
+  assert.equal(git(first, "branch", "--show-current"), firstBranch);
 });
 
 test("앱 공통 MCP가 꺼진 프로젝트를 열고 URL 저장소를 같은 지도에 한 번만 추가한다",

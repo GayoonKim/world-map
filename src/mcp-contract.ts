@@ -84,7 +84,8 @@ const request = { requestId: uuid };
 const connection = { connectionId: uuid };
 const selection = { ...connection, selectionRevision: { type: "integer", minimum: 0 } };
 const execution = { ...request, ...selection, taskId: id, planVersion: version };
-function tool(name: string, description: string, inputSchema: ReturnType<typeof object>, readOnly = false, destructive = false) {
+function tool<Schema extends ReturnType<typeof object>>(name: string, description: string, inputSchema: Schema,
+  readOnly = false, destructive = false) {
   return { name, description, inputSchema, annotations: { readOnlyHint: readOnly, destructiveHint: destructive } };
 }
 export const worldMapTools = [
@@ -95,14 +96,22 @@ export const worldMapTools = [
     object({ ...connection, ...request, url: { type: "string", minLength: 1, maxLength: 2048 } })),
   tool("read_selected_task", "연결된 World Map 탭의 선택과 최신 작업 또는 단계 계획을 읽습니다.",
     object(connection), true),
+  tool("read_task", "연결된 프로젝트에서 정확한 작업 이름 또는 작업 ID로 진행 중인 작업의 최신 전체 계획을 읽습니다. 동명이면 왼쪽 대화에서 대상을 확인해 주세요.",
+    { ...object({ ...connection, title: identifier, taskId: id }, ["connectionId"]),
+      oneOf: [{ required: ["title"] }, { required: ["taskId"] }] }, true),
   tool("read_selected_pr", "탭에서 강조한 PR이나 선택한 작업에 이미 연결한 PR의 검토와 승인에 필요한 최신 식별값을 읽습니다.",
     object({ ...connection, pr: object(pr) }, ["connectionId"]), true),
   tool("create_task_plan", "사용자가 합의한 설계의 세부 계획 작성을 요청하면 공통 계획과 전체 단계 계획을 저장합니다.",
     object({ ...selection, task: commonPlan, phases: { type: "array", minItems: 1, items: phasePlan } })),
   tool("show_code_flow", "원문에서 확인한 코드 위치와 연결을 이 World Map 탭의 지도에 표시합니다. 저장소별 publication을 먼저 읽어 주세요.",
     object({ ...selection, ...request, publications: { type: "object", minProperties: 1, additionalProperties: id }, flow: flowInput })),
-  tool("prepare_task", "선택한 단계의 전용 작업 공간을 준비하도록 연결한 탭에 승인을 요청합니다. 결과는 get_operation_status에서 확인합니다.",
-    object({ ...execution, phaseId: id })),
+  tool("prepare_task", "선택한 단계의 전용 작업 공간 또는 Codex에서 명시한 전체 작업의 공유 Worktree를 준비합니다. 결과는 get_operation_status에서 확인합니다.",
+    { ...object({ ...execution, phaseId: id, target: { type: "string", const: "task" } },
+      ["connectionId", "requestId", "taskId", "planVersion"]),
+      oneOf: [
+        { required: ["selectionRevision", "phaseId"], not: { required: ["target"] } },
+        { required: ["target"], not: { anyOf: [{ required: ["selectionRevision"] }, { required: ["phaseId"] }] } },
+      ] }),
   tool("finish_pr", "검토한 PR의 병합과 정리를 연결한 탭에 승인 요청합니다. 결과는 get_operation_status에서 확인합니다.",
     object({ ...execution, phaseId: id, completionVersion: version, pr: object({ ...pr, head, base: head, baseRef: id }),
       mergeMethod: { type: "string", enum: ["merge", "squash", "rebase"] } },
