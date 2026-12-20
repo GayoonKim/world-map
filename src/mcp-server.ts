@@ -3,14 +3,17 @@ import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation/types.
 import { createHash, createHmac, randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import { mkdir, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
-import { readFinishFile, writeFinishFile, finishKey, withFinishLock, type FinishRecord } from "./finish-record.js";
+import { readFinish, readFinishFile, writeFinishFile, finishKey, withFinishLock, type FinishRecord } from "./finish-record.js";
 import { executeFinishPr } from "./finish-pr.js";
 import { RequestError } from "./local-http.js";
 import { mapViewLeaseMilliseconds, worldMapTools, type MapOperation, type MapSelection, type MapTaskProgress, type MapViewSnapshot, type McpApprovalMode, type LocalClosureKind } from "./mcp-contract.js";
-import { createTaskPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
+import { createTaskPlan, type CompletionPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
 import type { WorkspacePreparationView } from "./plan.js";
-import { currentPull, matchesPull, type ReviewBasis } from "./pr-review.js";
-import { git } from "./remote-sync.js";
+import { currentPull, matchesPull, pullKey, type CurrentPull, type ReviewBasis } from "./pr-review.js";
+import { git, type MergedPull } from "./remote-sync.js";
+import type { PullRequestReference } from "./plan.js";
+import { phaseIntegration } from "./pr-integration.js";
+import { pullPollingMilliseconds } from "./pull-query-budget.js";
 import { remoteRepositoryUrl } from "./mcp-repository.js";
 import { isLocalClosure, type LocalClosureInput } from "./local-task-closure.js";
 
@@ -37,6 +40,7 @@ type Dependencies = {
   prepared(plan: PreparationPlan): Promise<WorkspacePreparationView>;
   busy(plan: PreparationPlan): Promise<boolean>;
   closeLocal(kind: LocalClosureKind, operationId: string, input: LocalClosureInput): Promise<Record<string, unknown>>;
+  pendingPull(ref: PullRequestReference, branch: string): Promise<MergedPull | undefined>;
   changed(viewId: string): void;
 };
 
@@ -122,6 +126,8 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
   const secret = randomBytes(32).toString("hex");
   const leases = new Map<string, { documentId: string; expiresAt: number }>();
   const jobs = new Map<string, Promise<void>>();
+  const pullReads = new Map<string, { until: number; result: Promise<CurrentPull> }>();
+  const config = join(project, ".worldmap");
   let writes = Promise.resolve();
   let stopping = false;
   let origin = "";
@@ -227,6 +233,74 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     } };
   }
 
+  function phaseBranch(plan: CompletionPlan, ref: PullRequestReference) {
+    const branches = new Set(dependencies.repositories().flatMap(repo => repo.remote?.repository === ref.repository &&
+      plan.targets.some(target => target.repositoryId === repo.id) ? [repo.remote.branch] : []));
+    return branches.size === 1 ? branches.values().next().value : undefined;
+  }
+
+  async function namedPhase(taskId: string, phaseId: string) {
+    const found = await catalog().lookupTask({ taskId });
+    if (found.status !== "found" || found.delivery !== "separate") return failure("단계별 PR 계획의 작업과 단계를 확인해 주세요.");
+    const plan = await catalog().completion(found.task.key, taskId, phaseId);
+    return { task: found.task, plan };
+  }
+
+  function observePull(ref: PullRequestReference) {
+    const now = Date.now();
+    for (const [key, pending] of pullReads) if (pending.until <= now) pullReads.delete(key);
+    const key = pullKey(ref);
+    const previous = pullReads.get(key);
+    if (previous) return previous.result;
+    const result = currentPull(project, ref, true);
+    pullReads.set(key, { until: now + pullPollingMilliseconds, result });
+    return result;
+  }
+
+  async function readNamedPull(input: ToolInput) {
+    const taskId = String(input.taskId);
+    const phaseId = String(input.phaseId);
+    const { plan } = await namedPhase(taskId, phaseId);
+    const requested = input.pr as PullRequestReference | undefined;
+    const refs = requested ? plan.references.filter(ref => pullKey(ref) === pullKey(requested)) : plan.references;
+    if (!refs.length) return failure("이 단계의 계획에 연결된 PR을 지정해 주세요.");
+    const integration = phaseIntegration(plan, await readFinish(config, finishKey(taskId)), ref => phaseBranch(plan, ref));
+    const pulls = await Promise.all(refs.map(async ref => {
+      const branch = phaseBranch(plan, ref);
+      if (!branch) return { pr: ref, status: "target_unregistered", finishTarget: null };
+      const proof = integration.confirmed.find(pull => pullKey(pull) === pullKey(ref));
+      if (proof) return { pr: ref, status: "merged", proof, finishTarget: null };
+      const running = state.operations.find(operation => operation.kind === "finish_pr" && operation.status === "running" &&
+        operation.input.taskId === taskId && operation.input.phaseId === phaseId &&
+        pullKey(operation.input.pr as PullRequestReference) === pullKey(ref));
+      if (running) return { pr: ref, status: "merge_pending", finishTarget: null };
+      const current = await observePull(ref);
+      const basis = { ...ref, head: current.head, base: current.base, baseRef: current.baseRef };
+      let status = "review_pending";
+      let finishTarget = null;
+      if (current.baseRef !== branch) status = "target_changed";
+      else if (current.merge) status = "merge_unconfirmed";
+      else if (!current.open || current.draft) status = current.draft ? "draft" : "closed";
+      else if (current.reviewDecision === "CHANGES_REQUESTED" || current.reviewDecision === "REVIEW_REQUIRED") status = "review_required";
+      else if (current.checks !== "success") status = current.checks === "failed" ? "ci_failed" : current.checks === "pending" ? "ci_pending" : "ci_unverified";
+      else {
+        const reviewed = await catalog().review(plan.key, taskId, ref);
+        if (reviewed?.review.status === "review") status = "review_required";
+        else if (reviewed?.review.status === "pass" && matchesPull(reviewed.review, current) &&
+            (await dependencies.prepared(plan)).status === "ready") {
+          status = "ready";
+          finishTarget = { target: "phase", taskId, phaseId, pr: basis, planVersion: plan.planVersion, completionVersion: plan.approvalVersion };
+        }
+      }
+      return { pr: basis, status, checks: current.checks, reviewDecision: current.reviewDecision, finishTarget };
+    }));
+    const latest = await catalog().completion(plan.key, taskId, phaseId);
+    if (latest.planVersion !== plan.planVersion || latest.approvalVersion !== plan.approvalVersion) {
+      return failure("PR을 조회하는 동안 단계 계획이 바뀌었습니다. 다시 조회해 주세요.");
+    }
+    return { taskId, phaseId, pulls, integration };
+  }
+
   async function makeOperation(input: ToolInput, kind: Operation["kind"], link: Link, view: View, viewId: string) {
     const requestId = String(input.requestId);
     const fingerprint = digest(canonical({ kind, input }));
@@ -237,7 +311,8 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     }
     const sharedPreparation = kind === "prepare_task" && input.target === "task";
     const localClosure = isLocalClosure(kind);
-    const selectionBound = kind !== "add_repository" && !sharedPreparation && !localClosure;
+    const explicitPr = kind === "finish_pr" && input.target === "phase";
+    const selectionBound = kind !== "add_repository" && !sharedPreparation && !explicitPr && !localClosure;
     if (selectionBound) selectionVersion(view, input.selectionRevision);
     let title: string;
     let details: string[];
@@ -273,6 +348,16 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       title = closing.title;
       details = [closing.folder];
       input = { ...input, taskKey: closing.key };
+    } else if (explicitPr) {
+      if (link.approvalMode !== "codex") return failure("명시한 단계의 PR은 Codex 실행 승인으로 연결해 주세요.");
+      const taskId = String(input.taskId);
+      const phaseId = String(input.phaseId);
+      const { task } = await namedPhase(taskId, phaseId);
+      await finishTarget(task.key, taskId, phaseId, input);
+      const pr = input.pr as ReviewBasis;
+      title = task.title;
+      details = [phaseId, pr.repository + " #" + pr.number, "승인할 PR 커밋 " + pr.head, "대상 브랜치 " + pr.baseRef];
+      input = { ...input, taskKey: task.key, taskTitle: title };
     } else if (sharedPreparation) {
       if (link.approvalMode !== "codex") return failure("공유 Worktree 준비는 Codex 실행 승인으로 연결해 주세요.");
       const prepared = await catalog().sharedPreparation(String(input.taskId));
@@ -330,13 +415,18 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     const repository = pr.repository.toLowerCase();
     const ref = { repository, number: pr.number };
     const plan = await catalog().completion(key, taskId, phaseId);
-    const registered = dependencies.repositories().some(repo => plan.targets.some(target => target.repositoryId === repo.id) &&
-      repo.remote?.repository === repository && repo.remote.branch === pr.baseRef);
+    const explicit = input.target === "phase";
+    const registered = explicit ? phaseBranch(plan, ref) === pr.baseRef :
+      dependencies.repositories().some(repo => plan.targets.some(target => target.repositoryId === repo.id) &&
+        repo.remote?.repository === repository && repo.remote.branch === pr.baseRef);
     if (!registered || plan.planVersion !== input.planVersion || plan.approvalVersion !== input.completionVersion ||
         !plan.references.some(pull => pull.repository === repository && pull.number === pr.number)) {
       return failure("계획, PR 연결 또는 대상 브랜치가 바뀌었습니다. 다시 확인해 주세요.");
     }
-    const [assessment, remote] = await Promise.all([catalog().review(key, taskId, ref), currentPull(project, ref)]);
+    const [assessment, remote] = await Promise.all([catalog().review(key, taskId, ref), currentPull(project, ref, explicit)]);
+    if (explicit && (remote.checks !== "success" || remote.reviewDecision === "CHANGES_REQUESTED" || remote.reviewDecision === "REVIEW_REQUIRED")) {
+      return failure("최신 필수 CI 통과와 필요한 리뷰 승인을 확인해 주세요.");
+    }
     if (!remote.open || remote.draft || !matchesPull(pr, remote) || !assessment ||
         assessment.review.status !== "pass" || !matchesPull(assessment.review, remote) ||
         (await dependencies.prepared(plan)).status !== "ready") {
@@ -391,10 +481,16 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       if (input.target === "task") await getPlan();
       return complete(operation, { taskId, phaseId, worktrees });
     }
+    const explicit = input.target === "phase";
+    let approvedPlan: CompletionPlan | undefined;
     if (!recovering) {
-      const plan = await finishTarget(key, taskId, phaseId, input);
-      if (await dependencies.busy(plan)) return failure("작업 공간에서 진행 중인 구현을 먼저 마쳐 주세요.");
+      approvedPlan = await finishTarget(key, taskId, phaseId, input);
+      if (await dependencies.busy(approvedPlan)) return failure("작업 공간에서 진행 중인 구현을 먼저 마쳐 주세요.");
+    } else if (explicit) {
+      approvedPlan = await catalog().completion(key, taskId, phaseId).catch(() => undefined);
     }
+    const integrationFor = (saved: FinishRecord | undefined) => explicit && approvedPlan
+      ? phaseIntegration(approvedPlan, saved, ref => phaseBranch(approvedPlan!, ref)) : undefined;
     const pr = input.pr as ReviewBasis;
     const target = { repository: pr.repository.toLowerCase(), number: pr.number };
     const result = await executeFinishPr({
@@ -402,22 +498,24 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       method: input.mergeMethod as "merge" | "squash" | "rebase",
     }, {
       operationId: operation.operationId, base: pr.base, baseRef: pr.baseRef,
-      completionVersion: String(input.completionVersion), resumeOnly: recovering,
+      completionVersion: String(input.completionVersion), resumeOnly: recovering, codexNamedPhase: explicit,
+      pendingPull: explicit ? dependencies.pendingPull : undefined,
       completed: async (finish: FinishRecord) => complete(operation, {
         taskId, phaseId, pr: target, mergeCommit: finish.pulls.find(pull =>
           pull.repository === target.repository && pull.number === target.number)?.merge,
         merged: finish.pulls.length, required: finish.required, map: finish.map, cleanup: "completed",
-        taskCompleted: true, task: finish.task,
+        taskCompleted: true, task: finish.task, integration: integrationFor(finish),
       }),
     });
     if (operation.result?.taskCompleted) return;
+    const integration = explicit ? integrationFor(await readFinish(config, finishKey(taskId))) : undefined;
     if (result.status === "merge_pending" || result.status === "awaiting_world_map") {
-      operation.result = { taskId, phaseId, ...result };
+      operation.result = { taskId, phaseId, ...result, integration };
       await notify(operation);
       return;
     }
     if (result.status === "pending" && "reason" in result && result.reason) {
-      operation.result = { taskId, phaseId, pr: target, ...result, cleanup: "preserved", taskCompleted: false };
+      operation.result = { taskId, phaseId, pr: target, ...result, cleanup: "preserved", taskCompleted: false, integration };
       if (!("mergeCommit" in result) || !result.mergeCommit) {
         operation.status = "failed";
         operation.error = result.reason;
@@ -425,7 +523,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       return notify(operation);
     }
     await complete(operation, { taskId, phaseId, pr: target, ...result,
-      cleanup: "phaseCompleted" in result && result.phaseCompleted ? "phase_completed" : "waiting_for_other_prs", taskCompleted: false });
+      cleanup: "phaseCompleted" in result && result.phaseCompleted ? "phase_completed" : "waiting_for_other_prs", taskCompleted: false, integration });
   }
 
   function run(operation: Operation, recovering = false) {
@@ -471,7 +569,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       const key = JSON.stringify([taskKey, phaseId]);
       const completion = completions.get(JSON.stringify([taskKey, phaseId, planVersion]));
       if (completion && completion.touched >= operation.touched) {
-        if (completion.viewId === viewId && typeof completion.input.completionVersion === "string" &&
+        if (completion.input.target !== "phase" && completion.viewId === viewId && typeof completion.input.completionVersion === "string" &&
             completion.input.completionVersion === current?.phaseApprovalVersion(taskKey, taskId, phaseId)) {
           taskProgress.set(key, { taskKey, phaseId, status: "completed" });
         }
@@ -482,7 +580,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     return {
       viewId, selection: view.selection, selectionRevision: view.selectionRevision, flow: view.flow, flowOperationId: view.flowOperationId,
       connected: alreadyConnected(viewId), taskProgress: [...taskProgress.values()],
-      operations: operations.filter(op => !isLocalClosure(op.kind)).slice(-30).map(op => ({
+      operations: operations.filter(op => !isLocalClosure(op.kind) && !(op.kind === "finish_pr" && op.input.target === "phase")).slice(-30).map(op => ({
         ...viewOf(op),
         ...(op.kind === "show_code_flow" && op.status === "running" ? { flow: { ...record(op.input.flow), publications: op.input.publications } } : {}),
       })),
@@ -562,6 +660,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
         taskId: typeof input.taskId === "string" ? input.taskId : undefined,
       });
       if (name === "read_selected_pr") return readPull(view, input);
+      if (name === "read_task_pr") return readNamedPull(input);
       if (name === "create_task_plan") {
         selectionVersion(view, input.selectionRevision);
         const current = catalog();

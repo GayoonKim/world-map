@@ -71,7 +71,7 @@ export async function runMcp(args: string[]): Promise<void> {
     if (tool.name === "prepare_task") return { ...tool, description:
       "Codex에서 승인한 Worktree를 준비합니다. 이름으로 찾은 공유 작업 전체에는 read_task 응답의 task.id를 taskId로, planVersion과 target: task를 함께 전달합니다. 기존 단계 선택은 selectionRevision과 phaseId를 사용합니다. get_operation_status로 결과를 확인합니다." };
     if (tool.name === "finish_pr") return { ...tool, description:
-      "Codex에서 승인한 PR 커밋을 지정한 대상 브랜치에 병합하고 지도와 작업 상태를 갱신합니다. get_operation_status로 결과를 확인합니다." };
+      "Codex에서 승인한 PR 커밋을 지정한 대상 브랜치에 병합합니다. 화면 선택 없이 단계를 지정하려면 read_task_pr에서 반환한 finishTarget으로 호출합니다. get_operation_status에서 실제 병합과 지도 반영 상태를 확인합니다." };
     return tool;
   });
   const tools = fixedProject ? registeredTools : registeredTools.map(tool => ({ ...tool, inputSchema: {

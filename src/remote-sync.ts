@@ -5,8 +5,8 @@ const exec = promisify(execFile);
 const noHooks = process.platform === "win32" ? "NUL" : "/dev/null";
 export type RemoteBranch = { repository: string; branch: string };
 export type PullReference = { repository: string; number: number };
-export type MergedPull = PullReference & { base: string; head: string; merge: string };
-export type PullLookup = { ref: PullReference; branch: string };
+export type MergedPull = PullReference & { base: string; head: string; merge: string; targetTip?: string };
+export type PullLookup = { ref: PullReference; branch: string; verifyTarget?: boolean };
 export type GraphqlQuota = { remaining: number; resetAt: number };
 export type PullReadControl = {
   blocked(): boolean;
@@ -106,13 +106,13 @@ export async function github(folder: string, args: string[]): Promise<unknown> {
 }
 
 export async function finishPull(folder: string, ref: PullReference, head: string,
-  method: "merge" | "squash" | "rebase", recheck: () => Promise<void>): Promise<void> {
+  method: "merge" | "squash" | "rebase", recheck: () => Promise<void>, watchIntervalSeconds = 3): Promise<void> {
   if (!validRepository(ref.repository) || !Number.isSafeInteger(ref.number) || ref.number <= 0 || !revision(head)) {
     throw new Error("병합을 승인한 PR과 커밋을 확인해 주세요.");
   }
   const args = [String(ref.number), "--repo", "github.com/" + ref.repository];
   try {
-    await exec("gh", ["pr", "checks", ...args, "--required", "--watch", "--interval", "3"],
+    await exec("gh", ["pr", "checks", ...args, "--required", "--watch", "--interval", String(watchIntervalSeconds)],
       { ...githubOptions(folder), timeout: 120_000 });
   } catch (error) {
     const failure = error as { code?: unknown; stderr?: unknown };
@@ -125,7 +125,7 @@ export async function finishPull(folder: string, ref: PullReference, head: strin
   await exec("gh", ["pr", "merge", ...args, "--match-head-commit", head, "--" + method], githubOptions(folder));
 }
 
-async function confirmPull({ ref, branch }: PullLookup, response: unknown,
+async function confirmPull({ ref, branch, verifyTarget }: PullLookup, response: unknown,
   readBranch: () => Promise<unknown>): Promise<MergedPull | undefined> {
   const result = response as {
     number?: number; url?: string; state?: string; mergedAt?: string; baseRefName?: string; headRefOid?: string;
@@ -135,18 +135,24 @@ async function confirmPull({ ref, branch }: PullLookup, response: unknown,
       result.url.toLowerCase() !== "https://github.com/" + ref.repository.toLowerCase() + "/pull/" + ref.number ||
       result.baseRefName !== branch) throw new Error("계획에 연결된 PR과 지도용 목표 브랜치를 확인해 주세요.");
   if (result.state !== "MERGED" || !result.mergedAt || !revision(result.headRefOid) || !revision(result.mergeCommit?.oid)) return;
-  if (result.reviewDecision !== "APPROVED") {
-    if (result.reviewDecision) throw new Error("연결된 PR의 필요한 리뷰 승인을 확인해 주세요.");
-    const settings = await readBranch() as { protected?: boolean; name?: string };
-    if (settings?.name !== branch || settings.protected !== false) {
+  const approved = result.reviewDecision === "APPROVED";
+  if (!approved && result.reviewDecision) throw new Error("연결된 PR의 필요한 리뷰 승인을 확인해 주세요.");
+  let targetTip: string | undefined;
+  if (!approved || verifyTarget) {
+    const settings = await readBranch() as { protected?: boolean; name?: string; commit?: { sha?: string } };
+    if (settings?.name !== branch || (!approved && settings.protected !== false)) {
       throw new Error("목표 브랜치의 리뷰 요건이 충족됐는지 확인해 주세요.");
     }
+    if (verifyTarget) {
+      if (!revision(settings.commit?.sha)) throw new Error("등록 대상 브랜치의 최신 커밋을 확인해 주세요.");
+      targetTip = settings.commit.sha;
+    }
   }
-  return { ...ref, base: branch, head: result.headRefOid, merge: result.mergeCommit!.oid! };
+  return { ...ref, base: branch, head: result.headRefOid, merge: result.mergeCommit!.oid!, ...(targetTip ? { targetTip } : {}) };
 }
 
-export async function mergedPull(folder: string, ref: PullReference, branch: string): Promise<MergedPull | undefined> {
-  const target = { ref, branch };
+export async function mergedPull(folder: string, ref: PullReference, branch: string, verifyTarget = false): Promise<MergedPull | undefined> {
+  const target = { ref, branch, verifyTarget };
   if (!validPull(target)) return;
   const result = await github(folder, ["pr", "view", String(ref.number), "--repo", "github.com/" + ref.repository, "--json",
     "number,url,state,mergedAt,baseRefName,headRefOid,mergeCommit,reviewDecision"]);

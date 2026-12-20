@@ -27,6 +27,9 @@ export type ReviewFile = { schemaVersion: 1 | 2; planVersion: string; reviews: R
   { schemaVersion: 3; planVersion: string; reviews: ReviewAssessment[]; issues: ReviewIssue[] };
 export type CurrentPull = Omit<ReviewBasis, keyof PullRequestReference> & {
   open: boolean; draft: boolean; title?: string; merge?: string;
+  reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED";
+  checks?: "success" | "pending" | "failed";
+
 };
 export type IssueDecisionSource = { phaseId: string; file: string; changeId: string; criteria: string };
 export type IssueEvidenceView = Evidence & { head?: string };
@@ -230,7 +233,7 @@ export function parseReviewChatSelection(value: unknown): ReviewChatSelection {
     repository: input.repository.toLowerCase(), number: input.number, head: input.head, issueIds, issueHeads };
 }
 
-export async function currentPull(folder: string, ref: PullRequestReference): Promise<CurrentPull> {
+export async function currentPull(folder: string, ref: PullRequestReference, includeStatus = false): Promise<CurrentPull> {
   if (!validRepository(ref.repository) || !positive(ref.number)) throw new Error("연결된 PR을 확인해 주세요.");
   const [owner, name] = ref.repository.split("/");
   const query = `query($owner: String!, $name: String!, $number: Int!) {
@@ -239,6 +242,7 @@ export async function currentPull(folder: string, ref: PullRequestReference): Pr
         number url state isDraft title headRefOid baseRefOid baseRefName
         baseRef { name target { oid } }
         mergeCommit { oid }
+        ${includeStatus ? "reviewDecision commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }" : ""}
       }
     }
   }`;
@@ -248,6 +252,9 @@ export async function currentPull(folder: string, ref: PullRequestReference): Pr
       number?: number; url?: string; state?: string; isDraft?: boolean; title?: string; headRefOid?: string;
       baseRefOid?: string; baseRefName?: string; baseRef?: { name?: string; target?: { oid?: string } };
       mergeCommit?: { oid?: string };
+      reviewDecision?: string | null;
+      commits?: { nodes?: { commit?: { oid?: string; statusCheckRollup?: { state?: string } } }[] };
+
     } | null } | null };
   };
   const data = result?.data?.repository?.pullRequest;
@@ -259,9 +266,15 @@ export async function currentPull(folder: string, ref: PullRequestReference): Pr
       (open ? data.baseRef?.name !== data.baseRefName : data.state !== "CLOSED" && data.state !== "MERGED")) {
     throw new Error("GitHub에서 PR의 최신 기준을 확인할 수 없습니다.");
   }
+  const checked = data.commits?.nodes?.at(-1)?.commit;
+  const state = checked?.oid === data.headRefOid ? checked.statusCheckRollup?.state : undefined;
+  const checks = state === "SUCCESS" ? "success" : state === "FAILURE" || state === "ERROR" ? "failed" :
+    state === "PENDING" || state === "EXPECTED" ? "pending" : undefined;
+  const decision = data.reviewDecision;
+  const reviewDecision = decision === "APPROVED" || decision === "CHANGES_REQUESTED" || decision === "REVIEW_REQUIRED" ? decision : undefined;
   return { head: data.headRefOid, base, baseRef: data.baseRefName, open, draft: data.isDraft,
     merge: data.state === "MERGED" && commit(data.mergeCommit?.oid) ? data.mergeCommit.oid : undefined,
-    title: typeof data.title === "string" ? data.title.trim() || undefined : undefined };
+    title: typeof data.title === "string" ? data.title.trim() || undefined : undefined, reviewDecision, checks };
 }
 
 export function matchesPull(review: ReviewBasis, remote: CurrentPull): boolean {

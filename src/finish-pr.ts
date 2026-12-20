@@ -3,7 +3,7 @@ import { setTimeout as pause } from "node:timers/promises";
 import { readFile, readdir, realpath, rm, rmdir } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
-import { cleanBranch, finishPull, git, mergedPull, PullQueryError, validRepository } from "./remote-sync.js";
+import { cleanBranch, finishPull, git, mergedPull, PullQueryError, validRepository, type MergedPull } from "./remote-sync.js";
 import { currentPull, matchesPull } from "./pr-review.js";
 import { openTaskCatalog, type CompletionPlan } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
@@ -59,6 +59,8 @@ type FinishApproval = {
   base: string;
   baseRef: string;
   resumeOnly?: boolean;
+  codexNamedPhase?: boolean;
+  pendingPull?: (ref: FinishTarget["target"], branch: string) => Promise<MergedPull | undefined>;
   completed(result: FinishRecord): Promise<void>;
 };
 
@@ -185,11 +187,13 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
         if (!plan || !remote) throw new Error("마무리할 PR과 작업 계획을 다시 확인해 주세요.");
         const recheck = async (attempted = false) => {
           validate(await latestPlan());
-          const current = await currentPull(project, target);
+          const current = await currentPull(project, target, approval?.codexNamedPhase);
           if (current.head !== expected || current.baseRef !== remote.branch || !current.open || current.draft ||
               (approval && current.base !== approval.base)) {
             throw new Error("승인한 커밋 또는 대상 브랜치가 바뀌었습니다. 최신 PR을 다시 검토해 주세요.");
           }
+          if (approval?.codexNamedPhase && (current.checks !== "success" || current.reviewDecision === "CHANGES_REQUESTED" ||
+              current.reviewDecision === "REVIEW_REQUIRED")) throw new Error("최신 필수 CI 통과와 필요한 리뷰 승인을 확인해 주세요.");
           const review = await catalog.review(task.key, id, target);
           if (!review || review.review.status !== "pass" || !matchesPull(review.review, current) ||
               (await preparation.view(review.prepared)).status !== "ready") {
@@ -207,9 +211,15 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
             saved.completion === plan.completionVersion;
         };
         const readProof = async () => {
-          try { return { proof: await mergedPull(project, target, remote.branch) }; }
-          catch (error) {
-            if (attempted() && error instanceof PullQueryError) return { unavailable: true } as const;
+          try {
+            const proof = approval?.resumeOnly && approval.pendingPull
+              ? await approval.pendingPull(target, remote.branch)
+              : await mergedPull(project, target, remote.branch, approval?.codexNamedPhase);
+            return { proof };
+          } catch (error) {
+            if (attempted() && (error instanceof PullQueryError || (error instanceof Error && error.cause instanceof PullQueryError))) {
+              return { unavailable: true } as const;
+            }
             throw error;
           }
         };
@@ -222,7 +232,7 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
             throw new Error("병합을 확인할 수 없습니다. 최신 PR을 다시 승인해 주세요.");
           }
           await recheck();
-          try { await finishPull(project, target, expected, method, () => recheck(true)); }
+          try { await finishPull(project, target, expected, method, () => recheck(true), approval?.codexNamedPhase ? 10 : undefined); }
           catch (error) {
             ({ proof, unavailable } = await readProof());
             if (unavailable) return pending;
@@ -237,6 +247,7 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
           const reviewed = await catalog.review(task.key, id, target);
           if (!reviewed || reviewed.review.status !== "pass" || reviewed.review.head !== expected ||
               reviewed.review.baseRef !== remote.branch || (approval && reviewed.review.base !== approval.base)) throw new Error("병합한 PR의 검토 근거를 확인해 주세요.");
+          record.approvals[pullId] = { head: proof.head, branch: proof.base, completion: plan.completionVersion };
         }
         record.pulls.push(proof);
         delete record.error;

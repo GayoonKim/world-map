@@ -772,6 +772,9 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
       const records = await Promise.all([undefined, ...phases].map(phase => load(key, id, phase)));
       return records.some(record => record && record.state !== "completed");
     },
+    pendingPull(ref: PullReference, branch: string) {
+      return pulls?.request(pullKey(ref, branch), { ref, branch, verifyTarget: true }) ?? Promise.resolve(undefined);
+    },
     prepare(key: string, id: string, request: string) {
       const target = catalog()?.chatTarget(key, id);
       if (!target || !target.planVersion) return;
