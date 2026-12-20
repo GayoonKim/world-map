@@ -1271,6 +1271,7 @@ async function start(): Promise<void> {
       id: state.id, name: basename(state.path), publication: database?.publication, remote,
     })),
     addRepository: addMcpRepository,
+    pendingPull: completion.pendingPull,
     prepared: preparation.view,
     busy: async plan => await implementationActivity(plan) === "busy",
     async closeLocal(kind, operationId, input) {

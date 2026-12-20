@@ -115,6 +115,7 @@ export function pullQueryQueue(limit: number, readBatch: ReadBatch, now = Date.n
       if (closed) return Promise.resolve(undefined);
       const existing = pending.get(key);
       if (existing && (!thisRound || existing.result === thisRound)) {
+        if (target.verifyTarget) existing.lookup.target.verifyTarget = true;
         if (retry && retry.failures > (existing.lookup.retry?.failures ?? 0)) existing.lookup.retry = retry;
         return existing.result;
       }

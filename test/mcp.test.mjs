@@ -15,6 +15,7 @@ import { StdioClientTransport } from "@modelcontextprotocol/sdk/client/stdio.js"
 import { chromium } from "playwright-core";
 import { remoteRepositoryUrl } from "../dist/mcp-repository.js";
 import { closeLocalTask } from "../dist/local-task-closure.js";
+import { phaseIntegration } from "../dist/pr-integration.js";
 
 const command = fileURLToPath(new URL("../scripts/world-map.mjs", import.meta.url));
 const serverEntry = fileURLToPath(new URL("../dist/server.js", import.meta.url));
@@ -113,7 +114,7 @@ test("공통 STDIO MCP가 연결한 탭의 2단계 승인으로만 준비하고 
     await client.connect(transport);
     t.after(() => client.close());
     const actual = (await client.listTools()).tools.map(tool => tool.name);
-    assert.deepEqual(actual, ["open_world_map", "add_repository", "read_selected_task", "read_task", "read_selected_pr", "create_task_plan",
+    assert.deepEqual(actual, ["open_world_map", "add_repository", "read_selected_task", "read_task", "read_task_pr", "read_selected_pr", "create_task_plan",
       "show_code_flow", "prepare_task", "complete_local_task", "cancel_local_task", "finish_pr", "get_operation_status"]);
     const call = (name, args) => client.callTool({ name, arguments: args });
     const ok = async (name, args) => {
@@ -478,6 +479,166 @@ test("Codex 승인으로 실행하고 승인 카드 없이 연결 탭의 단계�
   await a.getByRole("tab", { name: "진행 중 작업" }).click();
   await phaseRow(a).getByText("완료", { exact: true }).waitFor({ state: "hidden" });
   assert.equal(await phaseRow(a).getByText("작업 공간 준비됨", { exact: true }).count(), 0);
+});
+
+test("단계 병합 근거는 승인 head, 실제 병합 SHA와 등록 브랜치가 모두 일치해야 한다", () => {
+  const repository = repositoryName;
+  const reference = { repository, number: 43 };
+  const phaseId = "phase-2";
+  const head = "1".repeat(40);
+  const merge = "2".repeat(40);
+  const id = JSON.stringify([repository, reference.number]);
+  const plan = { id: "one", key: "one", phaseId, planVersion: "plan", completionVersion: "completion", approvalVersion: "approval",
+    references: [reference] };
+  const record = { id: plan.id, task: { key: plan.key }, approvals: { [id]: { head, branch: "main", completion: "completion" } },
+    scopes: { [JSON.stringify(phaseId)]: { plan: "plan", completion: "completion", approvedVersion: "approval", pulls: [id] } },
+    pulls: [{ ...reference, base: "main", head, merge }] };
+  assert.equal(phaseIntegration(plan, record, () => "main").status, "confirmed");
+  assert.equal(phaseIntegration(plan, record, () => "other").status, "waiting");
+  assert.equal(phaseIntegration(plan, record, () => undefined).status, "waiting");
+  assert.equal(phaseIntegration({ ...plan, approvalVersion: "changed" }, record, () => "main").status, "waiting");
+  delete record.pulls[0].merge;
+  assert.equal(phaseIntegration(plan, record, () => "main").status, "waiting");
+});
+
+test("Codex가 오른쪽 선택 없이 승인한 단계의 필수 PR 병합 근거를 확인한다", { timeout: 90_000 }, async t => {
+  const f = await fixture(t);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  const client = new Client({ name: "world-map-named-pr", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath,
+    args: [command, "mcp", "--project", f.project, "--approval", "codex"], stderr: "pipe" }));
+  t.after(() => client.close());
+  const call = (name, args) => client.callTool({ name, arguments: args });
+  const open = { requestId: uuid() };
+  const launch = (await call("open_world_map", open)).structuredContent;
+  await page.goto(launch.url);
+  const connected = await until(async () => (await call("open_world_map", open)).structuredContent,
+    item => item.status === "connected", "PR 검증용 탭 연결");
+  const link = { connectionId: connected.connectionId };
+  const ok = async (name, args) => {
+    const response = await call(name, { ...link, ...args });
+    assert.notEqual(response.isError, true, JSON.stringify(response));
+    return response.structuredContent;
+  };
+  const plan = draft(f.base);
+  const ref = number => ({ repository: repositoryName, number });
+  plan.phases[0].changes = [{ id: "docs", reason: "다른 단계의 PR", pullRequests: [ref(41)] }];
+  plan.phases[1].changes[1].pullRequests = [ref(44)];
+  const created = await ok("create_task_plan", { ...plan, selectionRevision: 0 });
+  await page.getByRole("tab", { name: "진행 중 작업" }).click();
+  const row = page.locator("details.task-folder").filter({ hasText: plan.task.title });
+  const phase = n => row.getByRole("button", { name: new RegExp("^" + n + "단계") });
+  await row.waitFor();
+  if (!await phase(2).isVisible()) await row.locator(":scope > summary").click();
+  await phase(2).click();
+  const selected = await until(() => ok("read_selected_task"), item => item.selected?.phaseId === "phase-2", "기존 단계 준비 선택");
+  const preparation = await ok("prepare_task", { requestId: uuid(), selectionRevision: selected.selectionRevision,
+    taskId: plan.task.id, phaseId: "phase-2", planVersion: selected.selected.planVersion });
+  const wait = operation => until(() => ok("get_operation_status", { operationId: operation.operationId }),
+    item => ["succeeded", "failed"].includes(item.status), "PR 실행 결과", 25_000);
+  const prepared = await wait(preparation);
+  assert.equal(prepared.status, "succeeded", JSON.stringify(prepared));
+  const worktree = prepared.result.worktrees[0].path;
+  const peerPage = await browser.newPage();
+  const peerOpen = { requestId: uuid() };
+  await peerPage.goto((await call("open_world_map", peerOpen)).structuredContent.url);
+  const peer = await until(async () => (await call("open_world_map", peerOpen)).structuredContent,
+    item => item.status === "connected", "다른 연결 탭 준비");
+  const peerLink = { connectionId: peer.connectionId };
+  await peerPage.getByRole("tab", { name: "진행 중 작업" }).click();
+  const peerRow = peerPage.locator("details.task-folder").filter({ hasText: plan.task.title });
+  const peerPhase = peerRow.getByRole("button", { name: /^2단계/ });
+  await peerRow.waitFor();
+  if (!await peerPhase.isVisible()) await peerRow.locator(":scope > summary").click();
+  await peerPhase.click();
+  const peerSelected = await until(async () => (await call("read_selected_task", peerLink)).structuredContent,
+    item => item.selected?.phaseId === "phase-2", "다른 탭에서 기존 준비");
+  const peerOperation = (await call("prepare_task", { ...peerLink, requestId: uuid(), selectionRevision: peerSelected.selectionRevision,
+    taskId: plan.task.id, phaseId: "phase-2", planVersion: peerSelected.selected.planVersion })).structuredContent;
+  const peerReady = await until(async () => (await call("get_operation_status", { ...peerLink, operationId: peerOperation.operationId })).structuredContent,
+    item => ["succeeded", "failed"].includes(item.status), "다른 탭 준비 상태 확인");
+  assert.equal(peerReady.status, "succeeded");
+  assert.equal(peerReady.result.worktrees[0].path, worktree);
+  await peerPhase.getByText("작업 공간 준비됨", { exact: true }).waitFor();
+  async function commit(name, branch) {
+    await writeFile(join(worktree, name + ".ts"), "export const " + name + " = 1;\n");
+    git(worktree, "add", ".");
+    git(worktree, "-c", "commit.gpgsign=false", "commit", "-qm", name);
+    git(worktree, "push", "-q", f.remote, "HEAD:refs/heads/" + branch);
+    return git(worktree, "rev-parse", "HEAD");
+  }
+  const first = await commit("first", "fixture-43");
+  const second = await commit("second", "fixture-44");
+  let remote = { 43: { head: first, postMergeViewFailures: 1 }, 44: { head: second, checksFail: true } };
+  await json(f.pulls, remote);
+  const observed = await ok("read_task", { taskId: plan.task.id });
+  const review = status => json(join(created.taskFolder, "worldmap-pr-review.json"), {
+    schemaVersion: 3, planVersion: observed.planVersion, issues: [], reviews: [
+      { ...ref(43), head: first, base: f.base, baseRef: "main", status, ...(status === "review" ?
+        { reason: "담당자 검토 대기", nextAction: "담당자 승인 확인" } : {}) },
+      { ...ref(44), head: second, base: git(f.remote, "rev-parse", "main"), baseRef: "main", status: "pass" },
+    ],
+  });
+  await phase(1).click();
+  await until(() => ok("read_selected_task"), item => item.selected?.phaseId === "phase-1", "다른 단계 선택 유지");
+  const target = { taskId: plan.task.id, phaseId: "phase-2" };
+  const read = number => ok("read_task_pr", { ...target, ...(number === undefined ? {} : { pr: ref(number) }) });
+  const wrong = await call("read_task_pr", { ...link, ...target, pr: ref(41) });
+  assert.equal(wrong.isError, true);
+  assert.equal((await read(43)).pulls[0].status, "review_pending");
+  await review("review");
+  assert.equal((await read(43)).pulls[0].status, "review_required");
+  const readCi = await read(44);
+  assert.equal(readCi.pulls[0].status, "ci_failed");
+  assert.equal(readCi.pulls[0].finishTarget, null);
+  assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+  await review("pass");
+  const ready = (await read(43)).pulls[0].finishTarget;
+  assert.equal(ready.pr.head, first);
+  assert.equal(ready.target, "phase");
+  const stale = async () => call("finish_pr", { ...link, requestId: uuid(), ...ready, mergeMethod: "merge" });
+  await json(f.pulls, { ...remote, 43: { head: second } });
+  assert.equal((await stale()).isError, true);
+  assert.equal(git(f.remote, "rev-parse", "main"), f.base);
+  await json(f.pulls, remote);
+  const operation = await ok("finish_pr", { requestId: uuid(), ...ready, mergeMethod: "merge" });
+  const pendingMerge = await until(() => ok("get_operation_status", { operationId: operation.operationId }),
+    item => item.result?.status === "merge_pending", "새 원격 병합 대기 상태 확인");
+  assert.equal(pendingMerge.result.integration.status, "waiting");
+  assert.deepEqual(pendingMerge.result.integration.confirmed, []);
+  const result = await wait(operation);
+  assert.equal(result.status, "succeeded", JSON.stringify(result));
+  const calls = (await readFile(f.calls, "utf8")).trim().split("\n").map(line => JSON.parse(line));
+  assert.equal(calls.filter(([type, action, id]) => type === "pr" && action === "merge" && id === "43").length, 1);
+  assert.equal(calls.filter(([type, action]) => type === "api" && action === "merged-batch").length, 1);
+  assert.equal(result.result.integration.status, "waiting");
+  assert.equal(result.result.integration.confirmed[0].merge, first);
+  assert.equal(result.result.integration.confirmed[0].targetTip, first);
+  assert.deepEqual(result.result.integration.pending, [ref(44)]);
+  assert.equal(await exists(worktree), true);
+  assert.equal((await ok("read_selected_task")).selected.phaseId, "phase-1");
+
+  remote = JSON.parse(await readFile(f.pulls, "utf8"));
+  remote[44].checksFail = false;
+  await json(f.pulls, remote);
+  await review("pass");
+  const secondReady = await until(() => read(44), view => Boolean(view.pulls[0].finishTarget), "새 PR 기준과 성공 CI 확인");
+  const all = await wait(await ok("finish_pr", { requestId: uuid(), ...secondReady.pulls[0].finishTarget, mergeMethod: "merge" }));
+  assert.equal(all.status, "succeeded", JSON.stringify(all));
+  assert.equal(all.result.integration.status, "confirmed");
+  assert.deepEqual(all.result.integration.confirmed.map(pull => pull.merge), [first, second]);
+  const stored = await read();
+  assert.equal(stored.integration.status, "confirmed");
+  assert.ok(stored.pulls.every(pull => pull.status === "merged" && pull.finishTarget === null));
+  assert.equal(git(f.remote, "rev-parse", "main"), second);
+  assert.equal((await ok("read_selected_task")).selected.phaseId, "phase-1");
+  await phase(2).getByText("작업 공간 준비됨", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await phase(2).getByText("완료", { exact: true }).count(), 0);
+  await peerPhase.getByText("작업 공간 준비됨", { exact: true }).waitFor({ state: "hidden" });
+  assert.equal(await peerPhase.getByText("완료", { exact: true }).count(), 0);
+  assert.equal(await page.locator(".mcp-operation-panel").isVisible(), false);
 });
 
 test("Codex가 이름으로 최신 전체 작업을 읽고 지도 선택과 관계없이 공유 Worktree를 준비한다", { timeout: 60_000 }, async t => {
