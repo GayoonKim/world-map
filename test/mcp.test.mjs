@@ -124,6 +124,34 @@ const draft = base => ({
     ] }],
 });
 
+test("연결된 탭에서 서버가 꺼지면 오른쪽 아래에 다시 여는 방법을 안내한다", { timeout: 30_000 }, async t => {
+  const f = await fixture(t);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const client = new Client({ name: "world-map-connection-message", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath,
+    args: [command, "mcp", "--project", f.project, "--approval", "codex"] }));
+  t.after(() => client.close());
+  const page = await browser.newPage();
+  const request = { requestId: uuid() };
+  const open = async () => (await client.callTool({ name: "open_world_map", arguments: request })).structuredContent;
+  const launch = await open();
+  assert.equal(launch.status, "awaiting_tab");
+  await page.goto(launch.url);
+  const connected = await until(open, result => result?.status === "connected", "Codex 연결 확인");
+  await page.waitForURL("**/#wmView=" + connected.viewId);
+
+  const panel = page.getByRole("region", { name: "World Map MCP 실행" });
+  assert.equal(await panel.isVisible(), false);
+  await f.stop();
+  const alert = panel.getByRole("alert");
+  await alert.waitFor({ timeout: 10_000 });
+  assert.equal(await alert.textContent(), "World Map 서버에 연결할 수 없습니다. Codex에서 World Map을 다시 열어 주세요.");
+
+  assert.equal(await f.start(), f.url);
+  await panel.waitFor({ state: "hidden", timeout: 10_000 });
+});
+
 test("명시한 후속 단계는 선행 병합 SHA를 원격에서 확인하고 승인한 Worktree 기준을 고정한다", { timeout: 65_000 }, async t => {
   const f = await fixture(t, true);
   const browser = await chromium.launch({ channel: "chrome" });
