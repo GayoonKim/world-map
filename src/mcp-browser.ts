@@ -41,6 +41,11 @@ export function connectMcpView(graphFetch: (path: string, init?: RequestInit) =>
     const response = await graphFetch("/api/mcp/view", {
       method: "POST", headers: { "Content-Type": "application/json" }, keepalive,
       body: JSON.stringify({ documentId, ...credentials, ...fields, action }),
+    }).catch(error => {
+      if (error instanceof TypeError) {
+        throw new Error("World Map 서버에 연결할 수 없습니다. Codex에서 World Map을 다시 열어 주세요.", { cause: error });
+      }
+      throw error;
     });
     const result = await response.json() as MapViewSnapshot & { token?: string; error?: string };
     if (!response.ok) throw new BrowserRequestError(response.status, result.error ?? "World Map 연결을 확인해 주세요.");
