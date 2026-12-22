@@ -165,6 +165,9 @@ button:disabled { opacity: .65; cursor: default; }
 .map-view-controls button { background: transparent; border: 0; border-radius: 6px; }
 .map-view-controls button + button { border-inline-start: 1px solid var(--map-border); border-start-start-radius: 0; border-end-start-radius: 0; }
 .map-view-controls button[aria-label] { min-inline-size: 36px; font-size: 17px; line-height: 1; }
+.map-history-controls, .map-zoom-controls { display: flex; }
+.map-history-controls { border-inline-end: 1px solid var(--map-border); }
+.map-history-controls button:disabled { opacity: .42; }
 @container base-map (max-width: 260px) {
   .map-toolbar button, .map-search-fields :is(input, button) { padding-inline: 6px; }
 }

@@ -537,7 +537,6 @@ function leaveFlow(): void {
   events.dispatchEvent(new Event("map-flow-dismissed"));
   closeNodeSource(false);
   worldMap.update(view, repositoryNames());
-  worldMap.clear();
 }
 
 function showView(): void {

@@ -27,6 +27,27 @@ interface Camera extends Point {
   scale: number;
 }
 
+interface FocusReturn {
+  selection?: Selection;
+  camera?: Camera;
+  automatic: Camera;
+  repositories: string;
+  left: number;
+  top: number;
+}
+
+interface Visit {
+  folder?: FolderSelection;
+  selection?: Selection;
+  camera?: Camera;
+  beforeFocus?: FocusReturn;
+}
+
+function sameLocation(a: Visit, b: Visit): boolean {
+  return a.folder?.repository === b.folder?.repository && a.folder?.path === b.folder?.path &&
+    a.selection?.repository === b.selection?.repository && a.selection?.node.id === b.selection?.node.id;
+}
+
 interface MapLink {
   from: HTMLElement;
   to: HTMLElement;
@@ -86,6 +107,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   const canvas = get<HTMLCanvasElement>("map-edges");
   const zoomIn = get<HTMLButtonElement>("zoom-map-in");
   const zoomOut = get<HTMLButtonElement>("zoom-map-out");
+  const back = get<HTMLButtonElement>("map-back");
+  const forward = get<HTMLButtonElement>("map-forward");
   const relationList = get("map-relations");
   const folderPath = get("map-folder-path");
   const flowCaption = get("map-flow-caption");
@@ -100,7 +123,9 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   let selection: Selection | undefined;
   let folder: FolderSelection | undefined;
   let beforeFlow: { selection?: Selection; camera?: Camera } | undefined;
-  let beforeFocus: { selection?: Selection; camera?: Camera; automatic: Camera; repositories: string; left: number; top: number } | undefined;
+  let beforeFocus: FocusReturn | undefined;
+  const visits: Visit[] = [{}];
+  let visitIndex = 0;
   let points = new Map<string, HTMLButtonElement>();
   let links: MapLink[] = [];
   let pulseStart: number | undefined;
@@ -117,7 +142,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   let folderColumns = 1;
   let frame = 0;
   let camera: Camera | undefined;
-  let movement: { from: Camera; to: Camera; start: number } | undefined;
+  let movement: { from: Camera; to?: Camera; start: number } | undefined;
   let drag: { pointer: number; x: number; y: number; camera: Camera } | undefined;
 
   function entry(repository: string | undefined) {
@@ -177,8 +202,12 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     return { x: -(left + right) * scale / 2, y: -(top + bottom) * scale / 2, scale };
   }
 
+  function automaticCamera(): Camera {
+    return fit(flow ? visiblePoints : visibleFolder() ? folderPoints : automaticPoints);
+  }
+
   function currentCamera(): Camera {
-    return camera ?? fit(flow ? visiblePoints : visibleFolder() ? folderPoints : automaticPoints);
+    return camera ?? automaticCamera();
   }
 
   function visibleFolder(): FolderSelection | undefined {
@@ -201,17 +230,20 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     paint();
   }
 
-  function moveToFocus(): void {
-    const from = currentCamera();
-    const to = fit(focusPoints, 2);
-    if (reducedMotion.matches || (from.x === to.x && from.y === to.y && from.scale === to.scale)) {
+  function animateCamera(from: Camera, to?: Camera): void {
+    const target = to ?? automaticCamera();
+    if (reducedMotion.matches || (from.x === target.x && from.y === target.y && from.scale === target.scale)) {
       movement = undefined;
       camera = to;
-      applyCamera();
     } else {
       movement = { from, to, start: performance.now() };
-      paint();
+      camera = from;
     }
+    applyCamera();
+  }
+
+  function moveToFocus(from: Camera): void {
+    animateCamera(from, fit(focusPoints, 2));
     if (!get("base-map").hidden) stage.scrollIntoView({ block: "nearest", behavior: "instant" });
   }
 
@@ -232,10 +264,11 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   function draw(now: number): void {
     if (movement) {
       const { from, to, start } = movement;
+      const target = to ?? automaticCamera();
       const progress = reducedMotion.matches ? 1 : Math.min(1, Math.max(0, (now - start) / 320));
       const eased = progress ** 2 * (3 - 2 * progress);
-      camera = progress === 1 ? to : { x: from.x + (to.x - from.x) * eased,
-        y: from.y + (to.y - from.y) * eased, scale: from.scale + (to.scale - from.scale) * eased };
+      camera = progress === 1 ? to : { x: from.x + (target.x - from.x) * eased,
+        y: from.y + (target.y - from.y) * eased, scale: from.scale + (target.scale - from.scale) * eased };
       if (progress === 1) movement = undefined;
       positionCamera();
     }
@@ -413,12 +446,101 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     applyCamera();
   });
 
-  function openFolder(next?: FolderSelection, focusKey?: string): void {
+  function validFolder(folder: FolderSelection | undefined): FolderSelection | undefined {
+    if (!folder) return;
+    const graph = entry(folder.repository)?.graph;
+    if (!graph) return;
+    const folders = fileTree(graph);
+    let path = folder.path;
+    while (path && !folders.has(path)) path = parentPath(path);
+    return path === folder.path ? folder : { repository: folder.repository, path };
+  }
+
+  function locationFor(visit: Visit): Visit {
+    const saved = visit.selection;
+    const nodes = entry(saved?.repository)?.graph?.nodes;
+    const node = nodes?.find(node => node.id === saved?.node.id) ??
+      nodes?.find(node => node.kind === "file" && node.path === saved?.node.path);
+    const parent = saved && !node ? validFolder({ repository: saved.repository, path: parentPath(saved.node.path) }) : undefined;
+    const folder = parent ?? validFolder(visit.folder);
+    const selection = saved && node ? (node === saved.node ? saved : { repository: saved.repository, node }) : undefined;
+    return { folder, selection };
+  }
+
+  function saveVisit(): void {
+    if (!flow) visits[visitIndex] = { folder, selection, beforeFocus, camera: movement ? movement.to : camera };
+  }
+
+  function adjacentVisit(direction: -1 | 1): number | undefined {
+    if (flow) return;
+    for (let index = visitIndex + direction; index >= 0 && index < visits.length; index += direction) {
+      if (!sameLocation(locationFor(visits[index]), { folder, selection })) return index;
+    }
+  }
+
+  function updateHistoryControls(): void {
+    back.disabled = adjacentVisit(-1) === undefined;
+    forward.disabled = adjacentVisit(1) === undefined;
+    if ((document.activeElement === back && back.disabled) || (document.activeElement === forward && forward.disabled)) {
+      stage.focus({ preventScroll: true });
+    }
+  }
+
+  function recordVisit(): void {
+    if (!flow && !sameLocation(visits[visitIndex], { folder, selection })) {
+      visits.splice(++visitIndex);
+      saveVisit();
+    }
+    updateHistoryControls();
+  }
+
+  function keepSelectionInFrame(destination?: Camera): Camera | undefined {
+    if (!selection) return destination;
+    const marker = points.get(pointKey(selection.repository, selection.node.id));
+    if (!marker) return destination;
+    const target = destination ?? automaticCamera();
+    const point = { x: Number.parseFloat(marker.style.left), y: Number.parseFloat(marker.style.top) };
+    if (Math.abs(point.x * target.scale + target.x) <= stage.clientWidth / 2 - 18 &&
+        Math.abs(point.y * target.scale + target.y) <= stage.clientHeight / 2 - 18) return destination;
+    return fit([point], target.scale);
+  }
+
+  function goToVisit(direction: -1 | 1): void {
+    const index = adjacentVisit(direction);
+    if (index === undefined) return;
+    const from = currentCamera();
+    saveVisit();
+    visitIndex = index;
+    const visit = visits[index];
+    const location = locationFor(visit);
+    folder = location.folder;
+    selection = location.selection;
+    const unchanged = sameLocation(visit, location);
+    beforeFocus = unchanged ? visit.beforeFocus : undefined;
+    movement = pulseStart = undefined;
+    camera = from;
+    render();
+    animateCamera(from, keepSelectionInFrame(unchanged ? visit.camera : undefined));
+    onSelect(selection);
+    updateHistoryControls();
+  }
+
+  back.addEventListener("click", () => goToVisit(-1));
+  forward.addEventListener("click", () => goToVisit(1));
+
+  function openFolder(next?: FolderSelection, focusKey?: string, marker?: Point): void {
+    const from = currentCamera();
+    saveVisit();
     folder = next;
     selection = beforeFocus = undefined;
-    camera = movement = pulseStart = undefined;
+    movement = pulseStart = undefined;
+    const center = next && marker ? layoutFor(next.repository).center : undefined;
+    camera = center && marker ? { x: from.x + (marker.x - center.x) * from.scale,
+      y: from.y + (marker.y - center.y) * from.scale, scale: from.scale } : from;
     if (!next) overviewColumns = 0;
     render();
+    animateCamera(camera);
+    recordVisit();
     onSelect();
     const target = focusKey ? points.get(focusKey) : undefined;
     (target ?? stage).focus({ preventScroll: true });
@@ -595,7 +717,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
           dot.setAttribute("aria-hidden", "true");
           button.append(dot, mapLabel(child.name));
           position(button, point);
-          button.addEventListener("click", () => openFolder({ repository: repository.id, path: child.path }));
+          button.addEventListener("click", () => openFolder({ repository: repository.id, path: child.path }, undefined, point));
           points.set(button.dataset.point, button);
           folderDots.set(child.path, dot);
           const from = folderDots.get(parentPath(child.path)) ?? anchor;
@@ -764,17 +886,22 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   }
 
   function rememberFocus(): void {
-    if (!beforeFocus) beforeFocus = { selection, camera, automatic: currentCamera(), repositories: overviewRepositories,
+    if (!beforeFocus) beforeFocus = { selection, camera: movement ? movement.to : camera, automatic: automaticCamera(),
+      repositories: overviewRepositories,
       left: scroll.scrollLeft, top: scroll.scrollTop };
   }
 
   function select(repository: string, id: string): void {
     const node = entry(repository)?.graph?.nodes.find(item => item.id === id);
     if (!node) return;
-    movement = undefined;
+    saveVisit();
+    const interruptFocus = Boolean(movement?.to);
+    if (interruptFocus) movement = undefined;
     pulseStart = node.kind === "function" && !reducedMotion.matches ? performance.now() : undefined;
     selection = { repository, node };
     render();
+    if (interruptFocus) animateCamera(currentCamera(), keepSelectionInFrame(camera));
+    recordVisit();
     onSelect(selection, points.get(pointKey(repository, id)));
   }
 
@@ -790,16 +917,24 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     reveal(repository: string, id: string): boolean {
       const node = entry(repository)?.graph?.nodes.find(item => item.id === id);
       if (!node) return false;
-      if (!flow) rememberFocus();
+      const from = currentCamera();
+      saveVisit();
+      if (!flow) {
+        rememberFocus();
+        movement = undefined;
+        camera = from;
+      }
       pulseStart = undefined;
       selection = { repository, node };
       render();
       onSelect(selection);
-      if (!flow) moveToFocus();
+      if (!flow) moveToFocus(from);
+      recordVisit();
       return true;
     },
     clear(): void {
       if (!selection && !beforeFocus) return;
+      saveVisit();
       pulseStart = undefined;
       movement = undefined;
       const prior = beforeFocus;
@@ -819,6 +954,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       }
       onSelect(selection);
       if (prior) scroll.scrollTo({ left: prior.left, top: prior.top, behavior: "instant" });
+      recordVisit();
     },
     update(next: GroupView, nextNames: Map<string, string>, nextFlow?: ResolvedFlowGraph): void {
       const flowChanged = (flow?.overviewRequestId ?? flow?.requestId) !== (nextFlow?.overviewRequestId ?? nextFlow?.requestId);
@@ -829,7 +965,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       names = nextNames;
       const previousSelection = selection;
       if (flowChanged) {
-        if (nextFlow && !flow) beforeFlow = { selection, camera };
+        if (nextFlow && !flow) beforeFlow = { selection, camera: movement ? movement.to : camera };
         selection = nextFlow ? undefined : beforeFlow?.selection;
         camera = nextFlow ? undefined : beforeFlow?.camera;
         if (!nextFlow) beforeFlow = undefined;
@@ -839,26 +975,29 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       flow = nextFlow;
       for (const id of overviewFiles.keys()) if (!entry(id)) overviewFiles.delete(id);
       for (const id of layouts.keys()) if (!entry(id)) layouts.delete(id);
-      if (folder) {
-        const tree = entry(folder.repository)?.graph;
-        let path = folder.path;
-        if (tree) {
-          const folders = fileTree(tree);
-          while (path && !folders.has(path)) path = parentPath(path);
-        }
-        if (!tree || path !== folder.path) {
-          folder = tree ? { repository: folder.repository, path } : undefined;
-          if (!flow && !beforeFocus) camera = movement = undefined;
-        }
-      }
-      if (selection) {
-        const node = entry(selection.repository)?.graph?.nodes.find(item => item.id === selection?.node.id);
-        const shown = !flow || (flow.presentation ?? flow).nodes.some(item =>
+      let recovered = false;
+      if (flow) {
+        folder = validFolder(folder);
+        const node = entry(selection?.repository)?.graph?.nodes.find(item => item.id === selection?.node.id);
+        const shown = (flow.presentation ?? flow).nodes.some(item =>
           item.repository === selection?.repository && item.node.id === node?.id);
-        if (node && shown) selection.node = node;
+        if (selection && node && shown) selection.node = node;
         else selection = undefined;
+      } else {
+        const location = locationFor({ folder, selection });
+        recovered = !sameLocation({ folder, selection }, location);
+        ({ folder, selection } = location);
+        if (recovered) {
+          beforeFocus = undefined;
+          camera = movement = undefined;
+        }
       }
       if (changed) render();
+      if (recovered && selection) {
+        camera = keepSelectionInFrame();
+        applyCamera();
+      }
+      updateHistoryControls();
       if (flowChanged || selection !== previousSelection) onSelect(selection);
     },
   };

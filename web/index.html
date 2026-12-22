@@ -60,10 +60,16 @@
           </div>
           <nav id="map-folder-path" aria-label="지도 폴더 경로" hidden></nav>
           <div class="map-toolbar">
-            <div id="map-view-controls" class="map-view-controls" role="group" aria-label="그래프 확대와 축소">
-              <button id="zoom-map-out" type="button" aria-label="축소">−</button>
-              <button id="zoom-map-in" type="button" aria-label="확대">+</button>
-              <button id="reset-map-view" type="button">초기화</button>
+            <div id="map-view-controls" class="map-view-controls">
+              <div class="map-history-controls" role="group" aria-label="지도 방문 이력">
+                <button id="map-back" type="button" aria-label="뒤로 가기" title="뒤로 가기" disabled>←</button>
+                <button id="map-forward" type="button" aria-label="앞으로 가기" title="앞으로 가기" disabled>→</button>
+              </div>
+              <div class="map-zoom-controls" role="group" aria-label="그래프 확대와 축소">
+                <button id="zoom-map-out" type="button" aria-label="축소">−</button>
+                <button id="zoom-map-in" type="button" aria-label="확대">+</button>
+                <button id="reset-map-view" type="button">초기화</button>
+              </div>
             </div>
             <button id="clear-map-focus" type="button" hidden>선택 해제</button>
           </div>

@@ -666,6 +666,20 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
     await caption.waitFor({ state: "hidden" });
     assert.deepEqual(await labels(), ["Other.swift", "photo.ts", "routes.ts", "src", "src"]);
+    for (const name of ["photo.ts", "Other.swift"]) {
+      await page.locator("#map-nodes").getByRole("button", { name, exact: true }).click();
+      await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
+    }
+    await page.getByRole("button", { name: "뒤로 가기" }).click();
+    assert.equal(await selected.innerText(), "photo.ts");
+    assert.equal((await showFlow()).isError, false);
+    await title(flowName).waitFor();
+    assert.equal(await page.getByRole("button", { name: "앞으로 가기" }).isDisabled(), true);
+    await page.getByRole("button", { name: "전체 지도 보기" }).click();
+    await caption.waitFor({ state: "hidden" });
+    assert.equal(await selected.innerText(), "photo.ts");
+    await page.getByRole("button", { name: "앞으로 가기" }).click();
+    assert.equal(await selected.innerText(), "Other.swift");
     assert.equal((await showFlow()).isError, false);
     await title(flowName).waitFor();
     await expectSource("receivePhoto", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
@@ -1956,6 +1970,136 @@ test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원�
   await page.waitForFunction(() => document.querySelector('#map-folder-path [aria-current="location"]')?.textContent === "App");
   assert.equal(await map.locator("#map-stage").evaluate(element => element === document.activeElement), true);
   await marker("App/Features").waitFor();
+});
+
+test("지도 방문 이력이 폴더와 코드 선택, 카메라를 복원한다", { timeout: 40_000 }, async (t) => {
+  const { project, repository, after } = await makeFixture(t, "Example");
+  const chat = "App/Chat";
+  const domain = `${chat}/Domain`;
+  const useCases = `${domain}/UseCases`;
+  const upload = `${useCases}/Upload.swift`;
+  const files = [upload, `${domain}/Models/Media.swift`, `${domain}/Policy.swift`,
+    ...Array.from({ length: 11 }, (_, index) => `${chat}/Controllers/Part${index}.swift`),
+    ...Array.from({ length: 9 }, (_, index) => `${chat}/Entry${index}.swift`),
+    ...Array.from({ length: 14 }, (_, index) => `${useCases}/Test${index}.swift`)];
+  for (const file of files) {
+    await mkdir(dirname(join(repository, file)), { recursive: true });
+    await writeFile(join(repository, file), `struct ${basename(file, ".swift")} {}\n`);
+  }
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"),
+    JSON.stringify({ id: "example", path: repository, mapExpandedPaths: ["App"] }));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "no-preference" });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  const map = page.getByRole("region", { name: "코드 그래프" });
+  const stage = map.locator("#map-stage");
+  const marks = map.locator("#map-nodes");
+  const pathBar = map.getByRole("navigation", { name: "지도 폴더 경로" });
+  const current = pathBar.locator('[aria-current="location"]');
+  const marker = (path, kind = "folder") => marks.locator(`[data-kind="${kind}"][data-path="${path}"]`);
+  const back = map.getByRole("button", { name: "뒤로 가기", exact: true });
+  const forward = map.getByRole("button", { name: "앞으로 가기", exact: true });
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  await marker(chat).waitFor();
+  assert.equal(await back.isDisabled(), true);
+  assert.equal(await forward.isDisabled(), true);
+  const camera = () => marks.evaluate(node => node.style.transform);
+  await marks.evaluate(node => {
+    window.cameraFrames = [];
+    new MutationObserver(() => {
+      const transform = node.style.transform;
+      if (transform !== window.cameraFrames.at(-1)?.transform) window.cameraFrames.push({ transform, time: performance.now() });
+    }).observe(node, { attributes: true, attributeFilter: ["style"] });
+  });
+  async function settle() {
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    await page.waitForFunction(() => performance.now() - window.cameraFrames.at(-1).time > 100);
+  }
+  const overview = await camera();
+  await marker(chat).click();
+  await page.waitForFunction(() => window.cameraFrames.length > 3);
+  await settle();
+  const chatCamera = await camera();
+  assert.notEqual(chatCamera, overview);
+  assert.equal(await current.textContent(), "Chat");
+  const directPaths = await marks.locator("[data-path]").evaluateAll(nodes => nodes.map(node => node.dataset.path));
+  await marker(domain).click();
+  await settle();
+  assert.equal(await current.textContent(), "Domain");
+  await map.getByRole("button", { name: "확대", exact: true }).click();
+  const domainCamera = await camera();
+  await marker(useCases).press("Enter");
+  await settle();
+  const useCasesCamera = await camera();
+  assert.equal(await current.textContent(), "UseCases");
+  await back.press("Enter");
+  await settle();
+  assert.equal(await camera(), domainCamera);
+  assert.equal(await current.textContent(), "Domain");
+  await back.click();
+  await settle();
+  assert.equal(await current.textContent(), "Chat");
+  assert.equal(await camera(), chatCamera);
+  assert.deepEqual(await marks.locator("[data-path]").evaluateAll(nodes => nodes.map(node => node.dataset.path)), directPaths);
+  await forward.click();
+  await forward.click();
+  await settle();
+  assert.equal(await camera(), useCasesCamera);
+  assert.equal(await current.textContent(), "UseCases");
+  assert.equal(await forward.isDisabled(), true);
+  await back.click();
+  await back.click();
+  await back.click();
+  await settle();
+  assert.equal(await pathBar.isVisible(), false);
+  assert.equal(await camera(), overview);
+  assert.equal(await back.isDisabled(), true);
+  assert.equal(await stage.evaluate(node => node === document.activeElement), true);
+
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await forward.click();
+  assert.equal(await camera(), chatCamera);
+  await forward.click();
+  assert.equal(await camera(), domainCamera);
+  await forward.click();
+  assert.equal(await camera(), useCasesCamera);
+  await marker(upload, "file").press("Enter");
+  await dialog.locator(".token.keyword").first().waitFor();
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  assert.equal(await current.textContent(), "UseCases");
+  assert.equal(await marker(upload, "file").evaluate(node => node === document.activeElement), true);
+  await back.click();
+  assert.equal(await marker(upload, "file").getAttribute("aria-pressed"), "false");
+  await page.setViewportSize({ width: 360, height: 620 });
+  await forward.click();
+  assert.equal(await marker(upload, "file").getAttribute("aria-pressed"), "true");
+  assert.equal(await marker(upload, "file").evaluate(node => {
+    const bounds = node.getBoundingClientRect();
+    const stage = node.closest("#map-stage").getBoundingClientRect();
+    return bounds.top >= stage.top && bounds.bottom <= stage.bottom && bounds.left >= stage.left && bounds.right <= stage.right;
+  }), true);
+  assert.equal(await dialog.isVisible(), false);
+  await page.setViewportSize({ width: 1440, height: 900 });
+  await back.click();
+  await back.click();
+  await marker(`${domain}/Models`).press("Enter");
+  assert.equal(await current.textContent(), "Models");
+  assert.equal(await forward.isDisabled(), true);
+  await pathBar.getByRole("button", { name: "Chat", exact: true }).click();
+  assert.equal(await current.textContent(), "Chat");
+  await back.click();
+  assert.equal(await current.textContent(), "Models");
+  await rm(join(repository, domain, "Models", "Media.swift"));
+  await page.waitForFunction(() => document.querySelector('#map-folder-path [aria-current="location"]')?.textContent === "Domain");
+  await forward.click();
+  assert.equal(await current.textContent(), "Chat");
+  await back.click();
+  assert.equal(await current.textContent(), "Domain");
 });
 
 test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에서도 닫을 수 있다", { timeout: 35_000 }, async (t) => {
