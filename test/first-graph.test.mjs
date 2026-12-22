@@ -568,6 +568,14 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
     "    }",
     "}", "",
   ].join("\n"));
+  sources.set("Controllers/Overlap.swift", [
+    "class Transfer {",
+    "    func prepare() { self.bundle() }",
+    "    func bundle() { self.stage() }",
+    "    func stage() { self.store() }",
+    "    func store() {}",
+    "}", "",
+  ].join("\n"));
   for (const [path, text] of sources) {
     await mkdir(dirname(join(repository, path)), { recursive: true });
     await writeFile(join(repository, path), text);
@@ -591,21 +599,21 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
     if (await dialog.isVisible()) await close.click();
     await node(name).press("Enter");
   };
-  const clickEdge = async name => {
+  const clickEdge = async (name, fractions = [.5, .4, .6, .3, .7, .2, .8]) => {
     if (await dialog.isVisible()) await close.click();
     const line = edge(name);
     await line.waitFor({ state: "visible" });
-    const hit = await line.evaluate(path => {
+    const hit = await line.evaluate((path, fractions) => {
       const matrix = path.getScreenCTM();
       const checked = [];
-      for (const fraction of [.5, .4, .6, .3, .7, .2, .8]) {
+      for (const fraction of fractions) {
         const point = path.getPointAtLength(path.getTotalLength() * fraction).matrixTransform(matrix);
         const target = document.elementFromPoint(point.x, point.y);
         if (target === path) return { point: { x: point.x, y: point.y } };
         checked.push([Math.round(point.x), Math.round(point.y), target?.closest("[aria-label], button")?.getAttribute("aria-label") ?? target?.textContent?.trim().slice(0, 60)]);
       }
       return { checked, path: path.getAttribute("d") };
-    });
+    }, fractions);
     assert.ok(hit.point, name + " " + JSON.stringify(hit));
     await page.mouse.click(hit.point.x, hit.point.y);
   };
@@ -683,6 +691,31 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   await clickEdge("begin() → ping() 호출 근거 3행");
   await mark.getByText("3", { exact: true }).waitFor();
   await close.click();
+  await select("Overlap.swift");
+  await close.click();
+  const graphNodes = map.locator("#map-nodes");
+  // Reproduce a short, crowded chain while leaving edge drawing and pointer dispatch to the real map.
+  const placement = await graphNodes.evaluate(layer => {
+    const transform = new DOMMatrix(getComputedStyle(layer).transform);
+    return [["prepare", 240, 410], ["bundle", 270, 362], ["stage", 254, 410], ["store", 243, 355]]
+      .map(([name, x, y]) => {
+        const left = (x - transform.e) / transform.a;
+        const top = (y - transform.f) / transform.d;
+        return '#map-nodes [title^="' + name + '() / Controllers/Overlap.swift:"] { left: ' + left +
+          'px !important; top: ' + top + 'px !important; }';
+      }).join("\n");
+  });
+  const fixtureStyle = new URL("/fixture-call-positions.css", server.url).href;
+  await page.route(fixtureStyle, route => route.fulfill({ contentType: "text/css", body: placement }));
+  await page.addStyleTag({ url: fixtureStyle });
+  await map.getByRole("button", { name: "축소", exact: true }).click();
+  for (const [from, to, line] of [["prepare", "bundle", 2], ["bundle", "stage", 3], ["stage", "store", 4]]) {
+    await clickEdge(from + "() → " + to + "() 호출 근거 " + line + "행", [.5]);
+    await mark.getByText(String(line), { exact: true }).waitFor();
+  }
+  await close.click();
+  const selectedLabel = graphNodes.locator('[aria-pressed=true] .map-label');
+  assert.equal(await selectedLabel.evaluate(label => getComputedStyle(label).boxShadow), "none");
   assert.equal(await page.getByRole("searchbox", { name: "기능 검색" }).inputValue(), "");
 });
 
