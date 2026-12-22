@@ -29,7 +29,7 @@ export type CurrentPull = Omit<ReviewBasis, keyof PullRequestReference> & {
   open: boolean; draft: boolean; title?: string; merge?: string;
   reviewDecision?: "APPROVED" | "CHANGES_REQUESTED" | "REVIEW_REQUIRED";
   checks?: "success" | "pending" | "failed";
-
+  noChecks?: true;
 };
 export type IssueDecisionSource = { phaseId: string; file: string; changeId: string; criteria: string };
 export type IssueEvidenceView = Evidence & { head?: string };
@@ -218,12 +218,13 @@ export async function currentPull(folder: string, ref: PullRequestReference, inc
   }`;
   const result = await github(folder, ["api", "--hostname", "github.com", "graphql", "-f", "query=" + query,
     "-f", "owner=" + owner, "-f", "name=" + name, "-F", "number=" + ref.number]) as {
+    errors?: unknown[];
     data?: { repository?: { pullRequest?: {
       number?: number; url?: string; state?: string; isDraft?: boolean; title?: string; headRefOid?: string;
       baseRefOid?: string; baseRefName?: string; baseRef?: { name?: string; target?: { oid?: string } };
       mergeCommit?: { oid?: string };
       reviewDecision?: string | null;
-      commits?: { nodes?: { commit?: { oid?: string; statusCheckRollup?: { state?: string } } }[] };
+      commits?: { nodes?: { commit?: { oid?: string; statusCheckRollup?: { state?: string } | null } }[] };
 
     } | null } | null };
   };
@@ -244,7 +245,9 @@ export async function currentPull(folder: string, ref: PullRequestReference, inc
   const reviewDecision = decision === "APPROVED" || decision === "CHANGES_REQUESTED" || decision === "REVIEW_REQUIRED" ? decision : undefined;
   return { head: data.headRefOid, base, baseRef: data.baseRefName, open, draft: data.isDraft,
     merge: data.state === "MERGED" && commit(data.mergeCommit?.oid) ? data.mergeCommit.oid : undefined,
-    title: typeof data.title === "string" ? data.title.trim() || undefined : undefined, reviewDecision, checks };
+    title: typeof data.title === "string" ? data.title.trim() || undefined : undefined, reviewDecision, checks,
+    ...(includeStatus && !result.errors?.length && checked?.oid === data.headRefOid &&
+      checked.statusCheckRollup === null ? { noChecks: true as const } : {}) };
 }
 
 export function matchesPull(review: ReviewBasis, remote: CurrentPull): boolean {

@@ -42,7 +42,7 @@ async function until(read, match, description, timeout = 15_000) {
   assert.fail(description + " " + JSON.stringify(result));
 }
 
-async function fixture(t, tracePreparation = false) {
+async function fixture(t, tracePreparation = false, repository = repositoryName) {
   const root = await realpath(await mkdtemp(join(tmpdir(), "worldmap-mcp-")));
   const project = join(root, "map");
   const config = join(project, ".worldmap");
@@ -61,13 +61,13 @@ async function fixture(t, tracePreparation = false) {
   git(repo, "-c", "commit.gpgsign=false", "commit", "-qm", "Initial");
   const base = git(repo, "rev-parse", "HEAD");
   git(root, "clone", "--bare", "--quiet", repo, remote);
-  const remoteUrl = "https://github.com/" + repositoryName + ".git";
+  const remoteUrl = "https://github.com/" + repository + ".git";
   git(repo, "remote", "add", "origin", remoteUrl);
   git(repo, "config", "url." + remote + ".insteadOf", remoteUrl);
-  await json(join(config, "repository.json"), { id: "photos", path: repo, remote: { repository: repositoryName, branch: "main" } });
+  await json(join(config, "repository.json"), { id: "photos", path: repo, remote: { repository, branch: "main" } });
   await writeFile(join(bin, "gh"), '#!/bin/sh\nexec "$TEST_NODE" "$TEST_DRIVER" "$@"\n', { mode: 0o700 });
   const env = { ...process.env, PATH: bin + delimiter + process.env.PATH, TEST_NODE: process.execPath,
-    TEST_DRIVER: driver, TEST_PULLS: pulls, TEST_CALLS: calls, TEST_REMOTE: remote };
+    TEST_DRIVER: driver, TEST_PULLS: pulls, TEST_CALLS: calls, TEST_REMOTE: remote, TEST_REPOSITORY: repository };
   const preparationTrace = join(root, "preparation-fetches");
   if (tracePreparation) {
     const realGit = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
@@ -109,7 +109,7 @@ async function fixture(t, tracePreparation = false) {
   return { config, project, repo, remote, base, pulls, calls, preparationTrace, url, start, stop, env };
 }
 
-const draft = base => ({
+const draft = (base, repository = repositoryName) => ({
   task: { schemaVersion: 2, id: "mcp-photo", title: "MCP 사진 계획", delivery: "separate",
     workspaces: [{ id: "photos", repositoryId: "photos", path: "photos" }],
     implementation: [{ workspace: "photos", baseCommit: base }],
@@ -119,8 +119,8 @@ const draft = base => ({
       examples: ["2단계 사진 응답"], acceptance: ["승인한 단계 worktree만 준비"] } },
   phases: [{ id: "phase-1", summary: "별도 검토", changes: [] },
     { id: "phase-2", summary: "사진 응답 준비", changes: [
-      { id: "photo", reason: "사진 응답 확인", pullRequests: [{ repository: repositoryName, number: 43 }] },
-      { id: "caption", reason: "사진 설명 확인", pullRequests: [{ repository: repositoryName, number: 43 }] },
+      { id: "photo", reason: "사진 응답 확인", pullRequests: [{ repository, number: 43 }] },
+      { id: "caption", reason: "사진 설명 확인", pullRequests: [{ repository, number: 43 }] },
     ] }],
 });
 
@@ -808,8 +808,15 @@ test("단계 병합 근거는 승인 head, 실제 병합 SHA와 등록 브랜치
   assert.equal(phaseIntegration(plan, record, () => "main").status, "waiting");
 });
 
-test("Codex가 오른쪽 선택 없이 승인한 단계의 필수 PR 병합 근거를 확인한다", { timeout: 90_000 }, async t => {
-  const f = await fixture(t);
+test("Codex가 오른쪽 선택 없이 승인한 단계의 필수 PR 병합 근거를 확인한다", { timeout: 90_000 },
+  t => namedPullFinish(t, false));
+test("World Map은 최신 로컬 Mac 기록으로 원격 CI 없는 단계 PR을 병합한다", {
+  timeout: 120_000, skip: process.platform !== "darwin",
+}, t => namedPullFinish(t, true));
+
+async function namedPullFinish(t, localMac) {
+  const repository = localMac ? "gayoonkim/world-map" : repositoryName;
+  const f = await fixture(t, false, repository);
   const browser = await chromium.launch({ channel: "chrome" });
   t.after(() => browser.close());
   const page = await browser.newPage();
@@ -829,8 +836,8 @@ test("Codex가 오른쪽 선택 없이 승인한 단계의 필수 PR 병합 근�
     assert.notEqual(response.isError, true, JSON.stringify(response));
     return response.structuredContent;
   };
-  const plan = draft(f.base);
-  const ref = number => ({ repository: repositoryName, number });
+  const plan = draft(f.base, repository);
+  const ref = number => ({ repository, number });
   plan.phases[0].changes = [{ id: "docs", reason: "다른 단계의 PR", pullRequests: [ref(41)] }];
   plan.phases[1].changes[1].pullRequests = [ref(44)];
   const created = await ok("create_task_plan", { ...plan, selectionRevision: 0 });
@@ -876,14 +883,32 @@ test("Codex가 오른쪽 선택 없이 승인한 단계의 필수 PR 병합 근�
     git(worktree, "push", "-q", f.remote, "HEAD:refs/heads/" + branch);
     return git(worktree, "rev-parse", "HEAD");
   }
+  const runVerification = () => execFileSync(process.execPath, [
+    command, "verify-pr", "--pr", "43", "--project", f.project, "--worktree", worktree,
+  ], { env: f.env, encoding: "utf8", timeout: 30_000 });
+  if (localMac) {
+    const pkg = { name: "world-map-test-fixture", version: "1.0.0" };
+    await json(join(worktree, "package.json"), { ...pkg, scripts: { test: "node --test check.mjs" } });
+    await json(join(worktree, "package-lock.json"), { ...pkg, lockfileVersion: 3, packages: { "": pkg } });
+    await writeFile(join(worktree, "check.mjs"), 'import test from "node:test";\ntest("committed test", () => {});\n');
+  } else if (process.platform === "darwin") {
+    assert.throws(runVerification, /World Map 저장소와 main 브랜치/);
+  }
   const first = await commit("first", "fixture-43");
+  const firstPull = { head: first, postMergeViewFailures: 1, ...(localMac ? { ci: null, noRequiredChecks: true } : {}) };
+  if (localMac) {
+    await json(f.pulls, { 43: firstPull });
+    await writeFile(join(worktree, "check.mjs"), 'throw Error("uncommitted change");\n');
+    assert.match(runVerification(), new RegExp(first + " macOS 테스트 1개 통과"));
+    git(worktree, "restore", "check.mjs");
+  }
   const second = await commit("second", "fixture-44");
-  let remote = { 43: { head: first, postMergeViewFailures: 1 }, 44: { head: second, checksFail: true } };
+  let remote = { 43: firstPull, 44: { head: second, checksFail: true } };
   await json(f.pulls, remote);
   const observed = await ok("read_task", { taskId: plan.task.id });
-  const review = status => json(join(created.taskFolder, "worldmap-pr-review.json"), {
+  const review = (status, head = first) => json(join(created.taskFolder, "worldmap-pr-review.json"), {
     schemaVersion: 3, planVersion: observed.planVersion, issues: [], reviews: [
-      { ...ref(43), head: first, base: f.base, baseRef: "main", status, ...(status === "review" ?
+      { ...ref(43), head, base: f.base, baseRef: "main", status, ...(status === "review" ?
         { reason: "담당자 검토 대기", nextAction: "담당자 승인 확인" } : {}) },
       { ...ref(44), head: second, base: git(f.remote, "rev-parse", "main"), baseRef: "main", status: "pass" },
     ],
@@ -902,12 +927,43 @@ test("Codex가 오른쪽 선택 없이 승인한 단계의 필수 PR 병합 근�
   assert.equal(readCi.pulls[0].finishTarget, null);
   assert.equal(git(f.remote, "rev-parse", "main"), f.base);
   await review("pass");
-  const ready = (await read(43)).pulls[0].finishTarget;
+  const current = (await read(43)).pulls[0];
+  const ready = current.finishTarget;
+  if (localMac) {
+    assert.equal(current.verification, "local_mac");
+    assert.equal(current.checks, undefined);
+    assert.match(ready.localVerification, /^[a-f0-9]{64}$/);
+    assert.equal((await call("finish_pr", { ...link, requestId: uuid(), ...ready,
+      localVerification: "0".repeat(64), mergeMethod: "merge" })).isError, true);
+    await json(f.pulls, { ...remote, 43: { ...firstPull, checksFail: true } });
+    const blocked = await wait(await ok("finish_pr", { requestId: uuid(), ...ready, mergeMethod: "merge" }));
+    assert.equal(blocked.status, "failed", JSON.stringify(blocked));
+    assert.match(JSON.stringify(blocked), /PR 필수 검사/);
+    await json(f.pulls, { ...remote, 43: { ...firstPull, reviewDecision: "CHANGES_REQUESTED" } });
+    assert.equal((await call("finish_pr", { ...link, requestId: uuid(), ...ready, mergeMethod: "merge" })).isError, true);
+    await json(f.pulls, { ...remote, 43: { ...firstPull, ci: "PENDING" } });
+    assert.equal((await call("finish_pr", { ...link, requestId: uuid(), ...ready, mergeMethod: "merge" })).isError, true);
+    await json(f.pulls, { ...remote, 43: { ...firstPull, next: second } });
+    const changedDuringChecks = await wait(await ok("finish_pr", { requestId: uuid(), ...ready, mergeMethod: "merge" }));
+    assert.equal(changedDuringChecks.status, "failed", JSON.stringify(changedDuringChecks));
+    assert.match(JSON.stringify(changedDuringChecks), /승인한 커밋 또는 대상 브랜치가 바뀌었습니다/);
+  } else {
+    await json(f.pulls, { ...remote, 43: { ...firstPull, head: second } });
+  }
   assert.equal(ready.pr.head, first);
   assert.equal(ready.target, "phase");
   const stale = async () => call("finish_pr", { ...link, requestId: uuid(), ...ready, mergeMethod: "merge" });
-  await json(f.pulls, { ...remote, 43: { head: second } });
   assert.equal((await stale()).isError, true);
+  if (localMac) {
+    await review("pass", second);
+    const changed = await until(() => read(43), view => view.pulls[0].pr.head === second, "새 head 동기화");
+    assert.equal(changed.pulls[0].status, "ci_unverified");
+    assert.equal(changed.pulls[0].finishTarget, null);
+    const forged = await call("finish_pr", { ...link, requestId: uuid(), ...ready, pr: { ...ready.pr, head: second }, mergeMethod: "merge" });
+    assert.equal(forged.isError, true);
+    assert.match(JSON.stringify(forged), /유효한 로컬 Mac 검사 기록/);
+    await review("pass");
+  }
   assert.equal(git(f.remote, "rev-parse", "main"), f.base);
   await json(f.pulls, remote);
   const operation = await ok("finish_pr", { requestId: uuid(), ...ready, mergeMethod: "merge" });
@@ -919,6 +975,7 @@ test("Codex가 오른쪽 선택 없이 승인한 단계의 필수 PR 병합 근�
   assert.equal(result.status, "succeeded", JSON.stringify(result));
   const calls = (await readFile(f.calls, "utf8")).trim().split("\n").map(line => JSON.parse(line));
   assert.equal(calls.filter(([type, action, id]) => type === "pr" && action === "merge" && id === "43").length, 1);
+  if (localMac) assert.ok(calls.some(([type, action, id]) => type === "pr" && action === "checks" && id === "43"));
   assert.equal(calls.filter(([type, action]) => type === "api" && action === "merged-batch").length, 1);
   assert.equal(result.result.integration.status, "waiting");
   assert.equal(result.result.integration.confirmed[0].merge, first);
@@ -946,7 +1003,7 @@ test("Codex가 오른쪽 선택 없이 승인한 단계의 필수 PR 병합 근�
   await peerPhase.getByText("작업 공간 준비됨", { exact: true }).waitFor({ state: "hidden" });
   assert.equal(await peerPhase.getByText("완료", { exact: true }).count(), 0);
   assert.equal(await page.locator(".mcp-operation-panel").isVisible(), false);
-});
+}
 
 test("Codex가 이름으로 최신 전체 작업을 읽고 지도 선택과 관계없이 공유 Worktree를 준비한다", { timeout: 60_000 }, async t => {
   const f = await fixture(t);
