@@ -665,7 +665,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
 
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
     await caption.waitFor({ state: "hidden" });
-    assert.deepEqual(await labels(), ["Other.swift", "photo.ts", "routes.ts"]);
+    assert.deepEqual(await labels(), ["Other.swift", "photo.ts", "routes.ts", "src", "src"]);
     assert.equal((await showFlow()).isError, false);
     await title(flowName).waitFor();
     await expectSource("receivePhoto", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
@@ -1835,6 +1835,127 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   await reopened.locator("#map-relations li").getByText("사진 웹 → POST /photos → 미디어 서버", { exact: true })
     .waitFor({ state: "attached" });
   t.diagnostic("저장소 일부 실패, HTTP 최초 표시, 라우트 변경과 복원 시 한 응답으로 반영, 재실행 후 그룹 등록 복원");
+});
+
+test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원문 창으로 연다", { timeout: 35_000 }, async (t) => {
+  const { root, project, after } = await makeWorkspace(t);
+  const source = "struct UploadPolicy {\n  static let maximum = 42\n}\n";
+  const upload = "App/Features/Chat/Domain/UseCases/UploadPolicy.swift";
+  const files = [upload, "App/Features/Chat/Domain/Model.swift", "App/Features/Chat/Controllers/Composer.swift",
+    "App/Features/Chat/ChatRoot.swift", "App/Archive/Chat/Archived.swift",
+    ...["A", "B", "C", "D", "E"].map(name => `${name}.swift`)];
+  for (const [name, paths] of [["Example", files], ["Other", ["Chat/Other.swift", "Root.swift"]]]) {
+    const repository = join(root, name);
+    await mkdir(repository);
+    execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+    for (const path of paths) {
+      await mkdir(dirname(join(repository, path)), { recursive: true });
+      await writeFile(join(repository, path), path === upload ? source : `struct ${basename(path, ".swift")} {}\n`);
+    }
+  }
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ repositories: [
+    { id: "example", path: join(root, "Example"), mapExpandedPaths: ["Missing", "../Other", "App/Features"] },
+    { id: "other", path: join(root, "Other") },
+  ] }));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1480, height: 920 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  const map = page.getByRole("region", { name: "코드 그래프" });
+  const repo = map.getByRole("region", { name: "Example", exact: true });
+  const other = map.getByRole("region", { name: "Other", exact: true });
+  const marker = (path, kind = "folder") => repo.locator(`[data-kind="${kind}"][data-path="${path}"]`);
+  const pathBar = map.getByRole("navigation", { name: "지도 폴더 경로" });
+  const currentPath = pathBar.locator('[aria-current="location"]');
+  const search = page.getByRole("searchbox", { name: "기능 검색" });
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const close = dialog.getByRole("button", { name: "코드 창 닫기" });
+  const code = dialog.locator("#node-source-code");
+
+  await marker("App/Features/Chat").waitFor();
+  await other.locator('[data-kind="folder"][data-path="Chat"]').waitFor();
+  await marker("E.swift", "file").waitFor();
+  assert.equal(await marker("Missing").count(), 0);
+  assert.equal(await marker("App/Archive/Chat").count(), 0);
+  assert.equal(await search.inputValue(), "");
+  await marker("E.swift", "file").press("Enter");
+  await code.getByText("E", { exact: true }).waitFor();
+  await close.click();
+  assert.equal(await marker("E.swift", "file").evaluate(element => element === document.activeElement), true);
+  await other.locator('[data-kind="folder"][data-path="Chat"]').press("Enter");
+  await other.locator('[data-kind="file"][data-path="Chat/Other.swift"]').press("Enter");
+  await code.getByText("Other", { exact: true }).waitFor();
+  await close.click();
+  await pathBar.getByRole("button", { name: "전체 지도", exact: true }).click();
+  for (const [path, expected] of [
+    ["App/Features/Chat", ["Controllers", "Domain", "ChatRoot.swift"]],
+    ["App/Features/Chat/Domain", ["UseCases", "Model.swift"]],
+    ["App/Features/Chat/Domain/UseCases", ["UploadPolicy.swift"]],
+  ]) {
+    const folder = marker(path);
+    await folder.focus();
+    await folder.press("Enter");
+    assert.equal(await currentPath.textContent(), basename(path));
+    assert.deepEqual((await repo.locator('[data-kind="folder"], [data-kind="file"]').allTextContents()).sort(), expected.sort());
+  }
+  const file = marker(upload, "file");
+  await file.press("Enter");
+  await code.locator(".token.keyword").first().waitFor();
+  assert.equal(await code.textContent(), source);
+  assert.match(await dialog.locator("#node-source-location").textContent(), /Example \/ App\/Features\/Chat\/Domain\/UseCases\/UploadPolicy\.swift:1/);
+  assert.equal(await dialog.locator("#node-source-lines").innerText(), "1\n2\n3");
+  await close.click();
+  assert.equal(await currentPath.textContent(), "UseCases");
+  assert.equal(await file.evaluate(element => element === document.activeElement), true);
+  assert.equal(await search.inputValue(), "");
+  for (const width of [360, 520]) {
+    await page.setViewportSize({ width, height: 600 });
+    await pathBar.getByRole("button", { name: "전체 지도", exact: true }).click({ trial: true });
+    await pathBar.getByRole("button", { name: "Domain", exact: true }).click({ trial: true });
+  }
+  await page.setViewportSize({ width: 1480, height: 920 });
+
+  const explorer = page.getByRole("tabpanel", { name: "파일 탐색기" });
+  for (const path of [join(root, "Example"), "App", "App/Features", "App/Features/Chat", "App/Features/Chat/Domain",
+    "App/Features/Chat/Domain/UseCases"]) {
+    await explorer.locator("summary").and(explorer.getByTitle(path, { exact: true })).click();
+  }
+  await explorer.getByRole("button", { name: "UploadPolicy.swift", exact: true }).click();
+  await code.locator(".token.keyword").first().waitFor();
+  assert.equal(await code.textContent(), source);
+  await close.click();
+  await search.fill("UploadPolicy");
+  await search.press("Enter");
+  await page.locator("#map-search-results button").filter({ hasText: /^UploadPolicy\.swift/ }).click();
+  await code.locator(".token.keyword").first().waitFor();
+  assert.equal(await code.textContent(), source);
+  await close.click();
+  await search.fill("Archived");
+  await search.press("Enter");
+  await page.locator("#map-search-results button").filter({ hasText: /^Archived\.swift/ }).click();
+  await code.getByText("Archived", { exact: true }).waitFor();
+  assert.equal(await pathBar.isVisible(), false);
+  await close.click();
+  await map.getByRole("button", { name: "전체 지도 보기", exact: true }).click();
+  assert.equal(await currentPath.textContent(), "UseCases");
+  await search.fill("");
+  await search.press("Escape");
+  assert.equal(await page.locator("#map-search-results").isVisible(), false);
+
+  await pathBar.getByRole("button", { name: "전체 지도", exact: true }).click();
+  await marker("App/Archive").click();
+  await marker("App/Archive/Chat").click();
+  await marker("App/Archive/Chat/Archived.swift", "file").click();
+  await code.getByText("Archived", { exact: true }).waitFor();
+  await rm(join(root, "Example", "App/Archive/Chat/Archived.swift"));
+  await dialog.waitFor({ state: "hidden" });
+  await page.waitForFunction(() => document.querySelector('#map-folder-path [aria-current="location"]')?.textContent === "App");
+  assert.equal(await map.locator("#map-stage").evaluate(element => element === document.activeElement), true);
+  await marker("App/Features").waitFor();
 });
 
 test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에서도 닫을 수 있다", { timeout: 35_000 }, async (t) => {

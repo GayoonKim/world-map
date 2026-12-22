@@ -141,6 +141,17 @@ button:disabled { opacity: .65; cursor: default; }
 }
 .map-flow-caption h2 { margin: 0; color: #eef5fc; font-size: 14px; }
 .map-flow-caption p { margin: 4px 0 0; color: #f8cd91; font-size: 12px; }
+#map-folder-path {
+  position: absolute; z-index: 2; inset: 84px var(--map-gutter) auto;
+  display: flex; align-items: center; gap: 8px; width: max-content; max-width: calc(100% - 2 * var(--map-gutter));
+  overflow: auto; padding: 4px 8px; border: 1px solid var(--map-border); border-radius: 6px;
+  background: var(--map-panel); color: var(--map-text); font-size: 12px; white-space: nowrap;
+}
+#map-folder-path > button { padding: 4px 2px; background: transparent; color: var(--map-text); text-decoration: underline; }
+#map-folder-path > * + *::before { content: "/" / ""; padding-inline-end: 8px; color: var(--map-muted); }
+@container base-map (max-width: 680px) {
+  #map-folder-path { inset-block: auto 62px; }
+}
 .map-toolbar {
   position: absolute; z-index: 6; inset-inline: var(--map-gutter); inset-block-end: 14px;
   display: flex; flex-wrap: wrap; gap: 8px; pointer-events: none;
@@ -200,6 +211,15 @@ button:disabled { opacity: .65; cursor: default; }
 .map-dot.map-anchor { flex-basis: 13px; height: 13px; outline: 1px solid var(--node-color); outline-offset: 3px; }
 .map-point[data-kind="function"] .map-dot { flex-basis: 7px; height: 7px; }
 .map-point[data-kind="file"] .map-dot { flex-basis: 10px; height: 10px; border: 2px solid var(--node-color); border-radius: 2px; background: var(--map-canvas); }
+.map-point[data-kind="folder"] .map-dot {
+  position: relative; flex-basis: 14px; height: 10px; border: 1px solid var(--node-color); border-radius: 2px;
+  background: color-mix(in srgb, var(--node-color) 24%, var(--map-canvas));
+}
+.map-point[data-kind="folder"] .map-dot::before {
+  content: ""; position: absolute; left: 0; top: -4px; width: 6px; height: 4px;
+  background: var(--node-color); border-radius: 2px 2px 0 0;
+}
+.map-point[data-kind="folder"][aria-expanded="true"] .map-dot { background: var(--node-color); }
 .map-point[data-kind="type"] .map-dot { border-radius: 2px; transform: rotate(45deg) scale(.85); }
 .map-position {
   position: absolute; display: flex; align-items: center; width: 28px; height: 28px; padding: 0; justify-content: center;

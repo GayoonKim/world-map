@@ -63,6 +63,7 @@ export interface PublishedSource extends SourceExcerpt {
 export interface RepositoryState {
   id: string;
   path: string;
+  mapExpandedPaths?: string[];
   status: "pending" | "analyzing" | "ready" | "failed";
   error?: string;
   watch?: { status: "interrupted" | "failed"; reason: string } | { status: "recovering" };

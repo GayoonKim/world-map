@@ -1,4 +1,5 @@
-import type { CodeNode, GroupView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
+import type { CodeNode, Graph, GroupView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
+import { fileTree } from "./file-tree-browser.js";
 import { parseFlowResult, type FlowDelivery } from "./flow-input.js";
 import { focusFlowOverview, resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
@@ -160,13 +161,13 @@ type SourceSelection = {
   repository: string; node: string; trigger?: HTMLButtonElement; requestedPublication?: string; location?: SourceLocation;
 };
 let sourceSelection: SourceSelection | undefined;
-const worldMap = showWorldMap((selection, manual) => {
+const worldMap = showWorldMap((selection, trigger) => {
   const focused = get("world-map").dataset.hasMapFocus === "true";
   clearMap.hidden = !selection && !focused && !activeFlow;
   clearMap.textContent = focused || activeFlow ? "전체 지도 보기" : "선택 해제";
-  if (manual && selection) openNodeSource(selection.repository, selection.node);
+  if (trigger && selection) openNodeSource(selection.repository, selection.node, trigger);
   else if (sourceSelection && (!selection || sourceSelection.repository !== selection.repository ||
-      sourceSelection.node !== selection.node.id)) closeNodeSource(false);
+      sourceSelection.node !== selection.node.id)) closeNodeSource(nodeSource.contains(document.activeElement));
 });
 
 async function graphFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -447,60 +448,41 @@ function showAnalysis(repository: RepositoryState | null, hasGraph: boolean): vo
   notice.hidden = message === "";
 }
 
-type Folder = { folders: Map<string, Folder>; files: Array<{ name: string; path: string }> };
-
-function fileTree(paths: string[], addFolder: (name: string, path: string) => HTMLDetailsElement,
-  openFile: (path: string, trigger: HTMLButtonElement) => void): DocumentFragment {
-  paths.sort((a, b) => a.localeCompare(b));
-  const root: Folder = { folders: new Map(), files: [] };
-  for (const path of paths) {
-    const segments = path.split("/");
-    const name = segments.pop()!;
-    let current = root;
-    for (const segment of segments) {
-      let next = current.folders.get(segment);
-      if (!next) {
-        next = { folders: new Map(), files: [] };
-        current.folders.set(segment, next);
-      }
-      current = next;
-    }
-    current.files.push({ name, path });
-  }
-
-  function render(folder: Folder, parent: string): DocumentFragment {
+function renderFileTree(graph: Graph, addFolder: (name: string, path: string) => HTMLDetailsElement,
+  openFile: (file: CodeNode, trigger: HTMLButtonElement) => void): DocumentFragment {
+  const root = fileTree(graph).get("")!;
+  function render(folder: typeof root): DocumentFragment {
     const entries = document.createDocumentFragment();
-    for (const [name, child] of folder.folders) {
-      const path = parent ? `${parent}/${name}` : name;
+    for (const child of folder.folders.values()) {
       const entry = document.createElement("li");
-      const details = addFolder(name, path);
+      const details = addFolder(child.name, child.path);
       const children = document.createElement("ul");
-      children.append(render(child, path));
+      children.append(render(child));
       details.append(children);
       entry.append(details);
       entries.append(entry);
     }
-    for (const { name, path } of folder.files) {
+    for (const file of folder.files) {
       const entry = document.createElement("li");
       const label = document.createElement("button");
       label.type = "button";
       label.className = "sidebar-tree-item";
-      label.textContent = name;
-      label.title = path;
+      label.textContent = file.path.split("/").at(-1)!;
+      label.title = file.path;
       label.setAttribute("aria-haspopup", "dialog");
-      label.addEventListener("click", () => openFile(path, label));
+      label.addEventListener("click", () => openFile(file, label));
       entry.append(label);
       entries.append(entry);
     }
     return entries;
   }
 
-  return render(root, "");
+  return render(root);
 }
 
 function drawExplorers(names: Map<string, string>): void {
   const list = get("directory-list");
-  const repos = view.repositories.map(({ repository, graph }) => ({ repository,
+  const repos = view.repositories.map(({ repository, graph }) => ({ repository, graph,
     paths: graph?.nodes.filter(node => node.kind === "file").map(node => node.path) ?? [] }));
   const fingerprint = JSON.stringify(repos.map(({ repository, paths }) => [repository.id, names.get(repository.id), paths]));
   if (fingerprint === renderedFiles) return;
@@ -508,7 +490,7 @@ function drawExplorers(names: Map<string, string>): void {
   const focused = list.contains(document.activeElement)
     ? document.activeElement?.closest<HTMLDetailsElement>("details")?.dataset.path : undefined;
   renderedFiles = fingerprint;
-  list.replaceChildren(...repos.map(({ repository, paths }) => {
+  list.replaceChildren(...repos.map(({ repository, graph, paths }) => {
     const addFolder = (name: string, path: string) => {
       const folder = document.createElement("details");
       folder.dataset.path = JSON.stringify([repository.id, path]);
@@ -527,12 +509,10 @@ function drawExplorers(names: Map<string, string>): void {
       setSearchRepository(repository.id);
       if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
     });
-    if (paths.length) {
+    if (graph && paths.length) {
       const files = document.createElement("ul");
-      files.append(fileTree(paths, addFolder, (path, trigger) => {
-        const graph = view.repositories.find(item => item.repository.id === repository.id)?.graph;
-        const file = graph?.nodes.find(node => node.kind === "file" && node.path === path);
-        if (file && revealMapNode(repository.id, file.id)) openNodeSource(repository.id, file, trigger);
+      files.append(renderFileTree(graph, addFolder, (file, trigger) => {
+        if (revealMapNode(repository.id, file.id)) openNodeSource(repository.id, file, trigger);
       }));
       folder.append(files);
     }
