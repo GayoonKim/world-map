@@ -417,6 +417,59 @@ class AliasedQueue: DeliveryAlias {
   assert.deepEqual(unresolvedFrom(sendAliased), [{ caller: sendAliased.id, path: "Queue.swift", line: 15, label: "finish" }]);
 });
 
+test("Swift 상속 호출은 프로토콜과 타입 별칭 확장, 파일 범위의 오버로드가 있어도 근거 줄을 보존한다", async t => {
+  const { project } = await makeWorkspace(t);
+  const variants = [
+    [
+      "protocol Delivering {}",
+      "extension Delivering { func deliver(_ number: Int) {} }",
+      "class Parent { func deliver(_ text: String) {} }",
+      "class Child: Parent, Delivering {}",
+    ],
+    [
+      "protocol Delivering {}",
+      "extension Delivering { func deliver(_ number: Int) {} }",
+      "class Child: Delivering { func deliver(_ text: String) {} }",
+    ],
+    [
+      "class Parent { func deliver(_ text: String) {} }",
+      "class Child: Parent {}",
+      "typealias Renamed = Child",
+      "extension Renamed { func deliver(_ number: Int) {} }",
+    ],
+    [
+      "class Parent {}",
+      "private extension Parent { func deliver(_ number: Int) {} }",
+      "class Child: Parent { func deliver(_ text: String) {} }",
+    ],
+    [
+      "protocol Delivering {}",
+      "protocol Derived: Delivering {}",
+      "extension Delivering { func deliver(_ number: Int) {} }",
+      "class Parent { func deliver(_ text: String) {} }",
+      "extension Parent: Derived {}",
+      "class Child: Parent {}",
+    ],
+  ];
+  for (const [index, declarations] of variants.entries()) {
+    const directory = join(project, String(index));
+    await mkdir(directory);
+    await writeFile(join(directory, "Declarations.swift"), [
+      ...declarations,
+      "extension Child {",
+      "    func run() {",
+      "        self.deliver(1)",
+      "    }",
+      "}", "",
+    ].join("\n"));
+    const graph = await analyzeSwift(directory);
+    const caller = graph.nodes.find(node => node.label === "run()");
+    assert.deepEqual(graph.relations.filter(edge => edge.from === caller.id && edge.kind === "calls"), [], declarations.join("\n"));
+    assert.deepEqual(graph.unresolvedSites.filter(site => site.caller === caller.id),
+      [{ caller: caller.id, path: "Declarations.swift", line: declarations.length + 3, label: "self.deliver" }]);
+  }
+});
+
 test("Swift 확장과 클로저는 소유 타입이 확인된 호출만 연결하고 이전 게시본에 원문 근거를 추가한다", { timeout: 20_000 }, async t => {
   const { project } = await makeWorkspace(t);
   const sources = callEvidenceSources();

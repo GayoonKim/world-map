@@ -118,13 +118,14 @@ export interface SwiftFileFacts extends Graph {
   analysisVersion?: number;
   localTypes?: string[];
   classInheritance?: { type: string; superclass?: string | null }[];
-  typeAliases?: { name: string; fileOnly: boolean }[];
+  typeAliases?: { name: string; fileOnly: boolean; targets?: string[] }[];
+  typeConformances?: { owner: string; inherited: string[] }[];
   ownerMemberNames?: { owner: string; name: string }[];
   unparsedSites?: UnresolvedCallSite[];
   unresolvedSites?: UnresolvedCallSite[];
 }
 
-const swiftAnalysisVersion = 4;
+const swiftAnalysisVersion = 5;
 
 export interface SwiftSnapshot {
   files: SwiftFileFacts[];
@@ -419,6 +420,14 @@ function supportedOwner(type: SyntaxNode): { name: string; extension: boolean } 
   }
 }
 
+function typeReferenceNames(reference: SyntaxNode): string[] {
+  if (reference.type === "user_type") {
+    const name = children(reference, "type_identifier").at(-1)?.text;
+    return name ? [name] : [];
+  }
+  return reference.type === "protocol_composition_type" ? children(reference).flatMap(typeReferenceNames) : [];
+}
+
 function extractFile(parser: SwiftParser, path: string, text: string, digest: string): SwiftFileFacts {
   const ambiguousMembers: AmbiguousMember[] = [];
   const http: SwiftHttpFact[] = [];
@@ -426,11 +435,12 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
   const localTypes: string[] = [];
   const classInheritance: NonNullable<SwiftFileFacts["classInheritance"]> = [];
   const typeAliases: NonNullable<SwiftFileFacts["typeAliases"]> = [];
+  const typeConformances: NonNullable<SwiftFileFacts["typeConformances"]> = [];
   const ownerMemberNames: NonNullable<SwiftFileFacts["ownerMemberNames"]> = [];
   const unparsedSites: UnresolvedCallSite[] = [];
   const graph: SwiftFileFacts = { ...emptyGraph(), path, digest, analysisVersion: swiftAnalysisVersion,
     calls: [], declarations: [], ambiguousMembers, http, foundationShadows: shadows,
-    localTypes, classInheritance, typeAliases, ownerMemberNames, unparsedSites };
+    localTypes, classInheritance, typeAliases, typeConformances, ownerMemberNames, unparsedSites };
   const nodeIds = new Map<string, number>();
 
   function addNode(node: CodeNode, parent?: CodeNode): void {
@@ -449,9 +459,18 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
     const fileMembers = children(tree.rootNode);
     const hasFoundation = fileMembers.some(member => member.type === "import_declaration" && /^import\s+Foundation$/.test(member.text));
     shadows.push(...declarationShadows(fileMembers));
-    for (const alias of children(tree.rootNode, "typealias_declaration")) {
-      const name = alias.childForFieldName("name");
-      if (name) typeAliases.push({ name: name.text, fileOnly: fileOnlyDeclaration(alias) });
+    for (const member of fileMembers) {
+      const name = member.childForFieldName("name");
+      if (!name) continue;
+      if (member.type === "typealias_declaration") {
+        const targets = children(member).flatMap(typeReferenceNames);
+        typeAliases.push({ name: name.text, fileOnly: fileOnlyDeclaration(member), targets });
+      } else if (member.type === "class_declaration" || member.type === "protocol_declaration") {
+        const inherited = children(member, "inheritance_specifier")
+          .flatMap(specifier => children(specifier).flatMap(typeReferenceNames));
+        const owner = name.type === "type_identifier" ? name.text : typeReferenceNames(name)[0];
+        if (owner && inherited.length) typeConformances.push({ owner, inherited });
+      }
     }
     const httpEnabled = hasFoundation && !tree.rootNode.hasError;
     for (const type of children(tree.rootNode, "class_declaration")) {
@@ -515,7 +534,7 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
         const declaration: Declaration = {
           node, type: typeNode, staticMember,
           filePrivate: /\b(?:private|fileprivate)\b/.test(modifiers + " " + typeModifiers),
-          privateMember: /\bprivate\b/.test(modifiers + " " + typeModifiers),
+          privateMember: /\bprivate\b/.test(modifiers),
           extensionMember: identity.extension,
         };
         if (!method.hasError) graph.declarations.push(declaration);
@@ -737,13 +756,26 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolved
   const superclasses = new Map(snapshot.files.flatMap(file => (file.classInheritance ?? [])
     .map(({ type, superclass }) => [type, superclass] as const)));
   const typeAliases = new Map<string, Set<string>>();
+  const relatedTypeNames = new Map<string, Set<string>>();
   const memberNames = new Map<string, Set<string>>();
   const ambiguousMembers = new Map<string, Set<string>>();
+  function addRelatedType(owner: string, related: string): void {
+    const names = relatedTypeNames.get(owner) ?? new Set<string>();
+    names.add(related);
+    relatedTypeNames.set(owner, names);
+  }
   for (const file of snapshot.files) {
     for (const alias of file.typeAliases ?? []) {
       const paths = typeAliases.get(alias.name) ?? new Set<string>();
       paths.add(alias.fileOnly ? file.path : "");
       typeAliases.set(alias.name, paths);
+      for (const target of alias.targets ?? []) {
+        addRelatedType(target, alias.name);
+        addRelatedType(alias.name, target);
+      }
+    }
+    for (const type of file.typeConformances ?? []) {
+      for (const inherited of type.inherited) addRelatedType(type.owner, inherited);
     }
     for (const member of file.ownerMemberNames ?? []) {
       const names = memberNames.get(member.owner) ?? new Set<string>();
@@ -799,6 +831,15 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolved
     }
   }
 
+  function possibleOwnerNames(types: CodeNode[]): Set<string> {
+    const names = new Set(types.map(type => type.label));
+    // 별칭이나 프로토콜 확장이 제공하는 후보는 정적 분석에서 대상 확정을 보류하는 데만 사용한다.
+    for (const name of names) {
+      for (const related of relatedTypeNames.get(name) ?? []) names.add(related);
+    }
+    return names;
+  }
+
   function unresolved(call: Call): void {
     graph.unresolvedCalls++;
     graph.unresolvedSites.push({ caller: call.caller.node.id, path: call.caller.node.path, line: call.line,
@@ -812,9 +853,15 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolved
     const targetOwner = call.qualifier ? types?.length === 1 ? types[0] : undefined : callerOwner;
     const callerTypes = callerOwner ? inheritance(callerOwner) : [call.caller.type];
     const targetTypes = targetOwner === callerOwner ? callerTypes : targetOwner && inheritance(targetOwner);
-    if (!callerTypes || !targetTypes || !targetOwner || (localTypes.has(targetOwner.id) && targetOwner.path !== call.caller.node.path) ||
-        callerTypes.some(type => memberNames.get(type.label)?.has(unescapeIdentifier(call.qualifier ?? name))) ||
-        targetTypes.some(type => ambiguousMembers.get(type.label)?.has(name)) ||
+    if (!callerTypes || !targetTypes || !targetOwner || (localTypes.has(targetOwner.id) && targetOwner.path !== call.caller.node.path)) {
+      unresolved(call);
+      continue;
+    }
+    const targetNames = possibleOwnerNames(targetTypes);
+    const callerNames = callerTypes === targetTypes ? targetNames : possibleOwnerNames(callerTypes);
+    const receiver = unescapeIdentifier(call.qualifier ?? name);
+    if ([...callerNames].some(type => memberNames.get(type)?.has(receiver)) ||
+        [...targetNames].some(type => ambiguousMembers.get(type)?.has(name)) ||
         (call.callback?.enumName && call.callback.caseName && ambiguousMembers.get(call.callback.enumName)?.has(call.callback.caseName))) {
       unresolved(call);
       continue;
@@ -822,12 +869,16 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolved
     const methodCandidates = (declarations.get(call.signature) ?? []).filter(candidate =>
       !candidate.filePrivate || candidate.node.path === call.caller.node.path);
     // 모듈이나 파일 범위를 확정할 수 없는 확장이 같은 서명에 영향을 주면 대상 선택을 보류한다.
-    const uncertain = methodCandidates.some(candidate => candidate.extensionMember && !owner(candidate) &&
-      targetTypes.some(type => type.label === candidate.type.label));
+    const targetIds = new Set(targetTypes.map(type => type.id));
+    const uncertain = methodCandidates.some(candidate => {
+      if (!candidate.extensionMember || !targetNames.has(candidate.type.label)) return false;
+      const candidateOwner = owner(candidate);
+      return !candidateOwner || !targetIds.has(candidateOwner.id);
+    });
     const candidates = uncertain ? [] : methodCandidates.filter(candidate => {
       const candidateOwner = owner(candidate);
       if (!candidateOwner || (candidate.privateMember && callerOwner?.id !== candidateOwner.id)) return false;
-      return targetTypes.some(type => type.id === candidateOwner.id) &&
+      return targetIds.has(candidateOwner.id) &&
         (!(call.qualifier || call.caller.staticMember) || candidate.staticMember);
     });
     if (candidates.length === 1) {
