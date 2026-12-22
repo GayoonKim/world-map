@@ -549,12 +549,25 @@ test("Swift 확장과 클로저는 소유 타입이 확인된 호출만 연결�
   assert.ok((await readPublishedSource(db, replay.id)).unresolvedSites.some(site => site.label === "gateway.send" && site.line === 6));
 });
 
-test("파일 함수 목록과 호출 근거가 원문 창, 방문 이력 및 새 게시본에 맞게 열린다", { timeout: 40_000 }, async t => {
+test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시본을 대조한다", { timeout: 40_000 }, async t => {
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "Example");
   await mkdir(repository);
   execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
   const sources = callEvidenceSources();
+  sources.set("Controllers/Recursive.swift", [
+    "class Recursive {",
+    "    func begin() {",
+    "        ping(); ping()",
+    "    }",
+    "    func ping() {}",
+    "    func walk() {",
+    "        walk()",
+    "        walk()",
+    "        walk()",
+    "    }",
+    "}", "",
+  ].join("\n"));
   for (const [path, text] of sources) {
     await mkdir(dirname(join(repository, path)), { recursive: true });
     await writeFile(join(repository, path), text);
@@ -568,46 +581,66 @@ test("파일 함수 목록과 호출 근거가 원문 창, 방문 이력 및 새
   page.setDefaultTimeout(9_000);
   await page.goto(server.url);
   const map = page.getByRole("region", { name: "코드 그래프" });
-  await map.getByRole("button", { name: "Controllers", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "코드 원문" });
-  const navigation = dialog.locator("#node-source-navigation");
   const mark = dialog.locator(".node-source-review-line");
   const location = dialog.locator("#node-source-location");
   const close = dialog.getByRole("button", { name: "코드 창 닫기" });
-  await map.getByRole("button", { name: "Inheritance.swift", exact: true }).click();
-  await navigation.getByText(/^함수 \d+개$/).click();
-  await navigation.getByRole("button", { name: /^run\(\) \/ / }).click();
-  await navigation.getByText("대상 미확정", { exact: true }).waitFor();
-  await navigation.getByRole("button", { name: "self.deliver 호출 근거 15행", exact: true }).click();
-  await mark.getByText("15", { exact: true }).waitFor();
-  assert.match(await dialog.locator("#node-source-code").textContent(), /self\.deliver\(1\)/);
-  assert.match(await location.textContent(), /Inheritance\.swift:14/);
-  assert.equal(await navigation.getByRole("button", { name: "deliver(_:)", exact: true }).count(), 0);
-  await close.click();
-  await map.getByRole("button", { name: "Sender.swift", exact: true }).click();
-  assert.equal(await map.getByRole("button", { name: "confirm()", exact: true }).count(), 0);
-  await navigation.getByText(/^함수 \d+개$/).click();
-  await navigation.getByRole("button", { name: /^confirm\(\) \/ / }).click();
-  await navigation.getByRole("button", { name: "콜백 retry() 호출 근거 20행", exact: true }).click();
+  const node = name => map.getByRole("button", { name, exact: true });
+  const edge = name => map.locator("#map-call-targets").getByRole("button", { name, exact: true });
+  const select = async name => {
+    if (await dialog.isVisible()) await close.click();
+    await node(name).press("Enter");
+  };
+  const clickEdge = async name => {
+    if (await dialog.isVisible()) await close.click();
+    const line = edge(name);
+    await line.waitFor({ state: "visible" });
+    const hit = await line.evaluate(path => {
+      const matrix = path.getScreenCTM();
+      const checked = [];
+      for (const fraction of [.5, .4, .6, .3, .7, .2, .8]) {
+        const point = path.getPointAtLength(path.getTotalLength() * fraction).matrixTransform(matrix);
+        const target = document.elementFromPoint(point.x, point.y);
+        if (target === path) return { point: { x: point.x, y: point.y } };
+        checked.push([Math.round(point.x), Math.round(point.y), target?.closest("[aria-label], button")?.getAttribute("aria-label") ?? target?.textContent?.trim().slice(0, 60)]);
+      }
+      return { checked, path: path.getAttribute("d") };
+    });
+    assert.ok(hit.point, name + " " + JSON.stringify(hit));
+    await page.mouse.click(hit.point.x, hit.point.y);
+  };
+
+  await node("Controllers").click();
+  await select("Inheritance.swift");
+  await dialog.getByRole("heading", { name: "Inheritance.swift" }).waitFor();
+  assert.equal(await dialog.locator("#node-source-navigation").count(), 0);
+  await select("run()");
+  await location.getByText(/Inheritance\.swift:14/).waitFor();
+  assert.equal(await edge(/deliver/).count(), 0);
+
+  await select("Sender.swift");
+  await node("confirm()").waitFor();
+  await select("confirm()");
+  await clickEdge("콜백 confirm() → retry() 호출 근거 20행");
   await mark.getByText("20", { exact: true }).waitFor();
-  await navigation.getByRole("button", { name: "콜백 retry()", exact: true }).click();
+  assert.match(await dialog.locator("#node-source-code").textContent(), /self\?\.retry\(\)/);
+  await select("retry()");
   await location.getByText(/Sender\.swift:21/).waitFor();
-  await map.getByRole("button", { name: "뒤로 가기", exact: true }).click();
+  await node("뒤로 가기").click();
   await mark.getByText("20", { exact: true }).waitFor();
-  await map.getByRole("button", { name: "앞으로 가기", exact: true }).click();
-  await navigation.getByRole("button", { name: "콜백 replay()", exact: true }).click();
-  await navigation.getByRole("button", { name: "gateway.send 호출 근거 6행", exact: true }).click();
-  await mark.getByText("6", { exact: true }).waitFor();
+  await node("앞으로 가기").click();
+  assert.equal(await node("retry()").getAttribute("aria-pressed"), "true");
+  await dialog.waitFor({ state: "hidden" });
+  await select("replay()");
+  await close.click();
+  await edge("replay() → probe() 호출 근거 4행").press("Enter");
+  await mark.getByText("4", { exact: true }).waitFor();
   assert.match(await location.textContent(), /Sender\+Media\.swift:2/);
   assert.equal(await mark.evaluate(node => {
     const marked = node.getBoundingClientRect();
     const body = node.closest("#node-source-body").getBoundingClientRect();
     return marked.top >= body.top && marked.bottom <= body.bottom;
   }), true);
-  await navigation.getByRole("button", { name: "probe()", exact: true }).click();
-  await navigation.getByRole("button", { name: "replay() 호출 근거 4행", exact: true }).click();
-  await mark.getByText("4", { exact: true }).waitFor();
-  assert.match(await location.textContent(), /Sender\+Media\.swift:2/);
 
   const changed = "\n" + sources.get("Controllers/Sender+Media.swift");
   let requestCaptured;
@@ -624,7 +657,7 @@ test("파일 함수 목록과 호출 근거가 원문 창, 방문 이력 및 새
     await route.fulfill({ response });
   });
   try {
-    await navigation.getByRole("button", { name: "gateway.send 호출 근거 6행", exact: true }).click();
+    await clickEdge("replay() → probe() 호출 근거 4행");
     await captured;
     await atomicSave(join(repository, "Controllers/Sender+Media.swift"), changed);
     await dialog.waitFor({ state: "hidden" });
@@ -633,20 +666,22 @@ test("파일 함수 목록과 호출 근거가 원문 창, 방문 이력 및 새
     await page.unrouteAll({ behavior: "wait" });
   }
   assert.equal(await dialog.isVisible(), false);
-  const fileDot = map.getByRole("button", { name: "Sender+Media.swift", exact: true }).locator(".map-dot");
-  const dot = await fileDot.boundingBox();
-  assert.ok(dot);
-  await page.mouse.click(dot.x + dot.width / 2, dot.y + dot.height / 2);
-  await navigation.getByText(/^함수 \d+개$/).click();
-  await navigation.getByRole("button", { name: /^replay\(\) \/ 3행$/ }).click();
-  await navigation.getByRole("button", { name: "gateway.send 호출 근거 7행", exact: true }).click();
-  await mark.getByText("7", { exact: true }).waitFor();
-  await map.getByRole("button", { name: "뒤로 가기", exact: true }).click();
-  await navigation.getByRole("button", { name: "gateway.send 호출 근거 7행", exact: true }).waitFor();
-  await atomicSave(join(repository, "Controllers/Sender+Media.swift"), changed.replace("        gateway", "\n        gateway"));
-  await navigation.getByRole("button", { name: "gateway.send 호출 근거 8행", exact: true }).waitFor();
-  assert.equal(await navigation.locator("details").count(), 2);
-  assert.equal(await navigation.getByRole("button", { name: "gateway.send 호출 근거 7행", exact: true }).count(), 0);
+  await edge("replay() → probe() 호출 근거 5행").waitFor();
+  assert.equal(await edge("replay() → probe() 호출 근거 4행").count(), 0);
+  await clickEdge("replay() → probe() 호출 근거 5행");
+  await mark.getByText("5", { exact: true }).waitFor();
+  await close.click();
+  await select("Recursive.swift");
+  await select("walk()");
+  for (const line of [7, 8, 9]) {
+    await clickEdge("walk() → walk() 호출 근거 " + line + "행");
+    await mark.getByText(String(line), { exact: true }).waitFor();
+  }
+  await select("Recursive.swift");
+  await select("begin()");
+  assert.equal(await edge("begin() → ping() 호출 근거 3행").count(), 1);
+  await clickEdge("begin() → ping() 호출 근거 3행");
+  await mark.getByText("3", { exact: true }).waitFor();
   await close.click();
   assert.equal(await page.getByRole("searchbox", { name: "기능 검색" }).inputValue(), "");
 });

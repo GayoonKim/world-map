@@ -1,4 +1,4 @@
-import type { CodeNode, GroupView } from "./graph.js";
+import type { CodeNode, CodeRelation, GroupView } from "./graph.js";
 import type { FlowConnection, ResolvedFlowGraph } from "./flow-graph.js";
 import { fileTree } from "./file-tree-browser.js";
 
@@ -13,6 +13,8 @@ export interface MapCallEvidence {
   publication: string;
   line: number;
 }
+
+type MapTrigger = HTMLButtonElement | SVGPathElement;
 
 interface Selection {
   repository: string;
@@ -68,6 +70,8 @@ interface MapLink {
   callback?: boolean;
   kind?: FlowConnection["kind"];
   label?: string;
+  target?: SVGPathElement;
+  bend?: number;
 }
 
 interface RepositoryLayout {
@@ -112,11 +116,12 @@ function mapLabel(text: string): HTMLSpanElement {
   return label;
 }
 
-export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLButtonElement, restored?: boolean) => void) {
+export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrigger, restored?: boolean) => void) {
   const map = get("world-map");
   const stage = get("map-stage");
   const layer = get("map-nodes");
   const canvas = get<HTMLCanvasElement>("map-edges");
+  const callTargets = document.querySelector<SVGSVGElement>("#map-call-targets")!;
   const zoomIn = get<HTMLButtonElement>("zoom-map-in");
   const zoomOut = get<HTMLButtonElement>("zoom-map-out");
   const back = get<HTMLButtonElement>("map-back");
@@ -312,7 +317,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     const progress = pulseStart === undefined || reducedMotion.matches ? 1 : Math.max(0, (now - pulseStart) / 740);
     let pulsing = false;
     const labels: { text: string; x: number; y: number }[] = [];
-    for (const { from, to, emphasis, arrow, folder, callback, kind, label } of links) {
+    for (const { from, to, emphasis, arrow, folder, callback, kind, label, target, bend = 0 } of links) {
       const a = from.getBoundingClientRect();
       const b = to.getBoundingClientRect();
       const x = a.left + a.width / 2 - bounds.left;
@@ -321,14 +326,20 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       const v = b.top + b.height / 2 - bounds.top;
       const dx = u - x, dy = v - y;
       const loop = from === to;
-      if (!loop && Math.hypot(dx, dy) < 1) continue;
+      const length = Math.hypot(dx, dy);
+      if (!loop && length < 1) {
+        target?.removeAttribute("d");
+        continue;
+      }
       const bendsBack = flow?.presentation?.summarized && label && Math.abs(dx) < 1 && dy < 0;
-      const cx = (x + u) / 2 + (bendsBack ? Math.max(88, -dy * .14) : -dy * .14);
-      const cy = (y + v) / 2 + dx * .14;
-      const angle = loop ? Math.atan2(25, -18) : Math.atan2(v - cy, u - cx);
+      const cx = (x + u) / 2 + (bendsBack ? Math.max(88, -dy * .14) : -dy * .14) - dy / (length || 1) * bend;
+      const cy = (y + v) / 2 + dx * .14 + dx / (length || 1) * bend;
+      const loopLeft = x - 40 - bend * 1.5, loopRight = x + 38 + bend * 1.5, loopTop = y - 36 - bend;
+      const angle = loop ? Math.atan2(y - 4 - loopTop, x + 4 - loopRight) : Math.atan2(v - cy, u - cx);
       const endX = loop ? x + 4 : u - Math.cos(angle) * 6;
       const endY = loop ? y - 4 : v - Math.sin(angle) * 6;
-      const loopLeft = x - 24, loopRight = x + 22, loopTop = y - 29;
+      target?.setAttribute("d", loop ? `M ${x} ${y} C ${loopLeft} ${loopTop} ${loopRight} ${loopTop} ${endX} ${endY}` :
+        `M ${x} ${y} Q ${cx} ${cy} ${endX} ${endY}`);
       ctx.strokeStyle = folder ? "#64848d" : kind === "response" ? "#89d8c8" :
         emphasis ? "#b6d5ff" : arrow ? "#7898c7" : "#4e6388";
       ctx.lineWidth = emphasis ? 1.65 : 1.15;
@@ -428,7 +439,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   });
   stage.addEventListener("pointerdown", (event) => {
     if (drag || event.button !== 0 ||
-        (event.target instanceof Element && event.target.closest("button"))) return;
+        (event.target instanceof Element && event.target.closest("button, .map-call-target"))) return;
     movement = undefined;
     drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, camera: currentCamera() };
     stage.setPointerCapture(event.pointerId);
@@ -445,7 +456,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     delete stage.dataset.dragging;
   });
   stage.addEventListener("focusin", (event) => {
-    if (movement || !(event.target instanceof HTMLButtonElement) || !event.target.matches(":focus-visible")) return;
+    if (movement || !(event.target instanceof Element) ||
+        !event.target.matches("button:focus-visible, .map-call-target:focus-visible")) return;
     const bounds = stage.getBoundingClientRect();
     const button = event.target.getBoundingClientRect();
     const offsetX = button.left < bounds.left ? bounds.left - button.left + 12 :
@@ -596,6 +608,9 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     folderColumns = availableFolderColumns();
     const active = document.activeElement;
     const activeKey = active instanceof HTMLElement && layer.contains(active) ? active.dataset.point : undefined;
+    const activeCall = active instanceof SVGPathElement && callTargets.contains(active) ? active.dataset.call : undefined;
+    const targets = new Map<string, SVGPathElement>();
+    const parallel = new Map<string, MapLink[]>();
     map.dataset.hasMapFocus = String(Boolean(beforeFocus && !flow));
     map.toggleAttribute("data-flow", Boolean(flow));
     flowCaption.hidden = !flow;
@@ -621,6 +636,43 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       focusedSteps.add(pointKey(from.repository, from.node));
       focusedSteps.add(pointKey(to.repository, to.node));
     }
+    function addCallLink(repository: GroupView["repositories"][number], relation: CodeRelation,
+      caller: CodeNode, callee: CodeNode, link: MapLink): boolean {
+      const id = repository.repository.id;
+      const key = JSON.stringify([id, relation.from, relation.to, relation.kind, relation.path, relation.line]);
+      if (targets.has(key)) return false;
+      const { publication } = repository;
+      const source = caller.path === relation.path ? caller : repository.graph?.nodes.find(node => node.kind === "file" && node.path === relation.path);
+      if (source && publication) {
+        const target = document.createElementNS("http://www.w3.org/2000/svg", "path");
+        const label = `${relation.kind === "callback" ? "콜백 " : ""}${caller.label} → ${callee.label}`;
+        target.classList.add("map-call-target");
+        target.dataset.call = key;
+        target.setAttribute("role", "button");
+        target.setAttribute("tabindex", "0");
+        target.setAttribute("aria-haspopup", "dialog");
+        target.setAttribute("aria-label", `${label} 호출 근거 ${relation.line}행`);
+        const title = document.createElementNS(target.namespaceURI, "title");
+        title.textContent = `${label} / ${relation.path}:${relation.line}`;
+        target.append(title);
+        const activate = () => showCallEvidence(id, { node: source, publication, line: relation.line }, caller, target);
+        target.addEventListener("click", activate);
+        target.addEventListener("keydown", event => {
+          if (event.key !== "Enter" && event.key !== " ") return;
+          event.preventDefault();
+          if (!event.repeat) activate();
+        });
+        targets.set(key, target);
+        link.target = target;
+        const pair = JSON.stringify([id, relation.from, relation.to]);
+        const group = parallel.get(pair) ?? [];
+        group.push(link);
+        parallel.set(pair, group);
+      }
+      links.push(link);
+      return true;
+    }
+
     for (const { repository, node, label } of presentation?.nodes ?? []) {
       const nodes = flowNodes.get(repository) ?? [];
       nodes.push(node);
@@ -630,7 +682,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     renderFolderPath(activeFolder);
     const visibleRepositories = view.repositories.filter(({ repository }) => flow ? flowNodes.has(repository.id) :
       !activeFolder || repository.id === activeFolder.repository || repository.id === selected?.repository);
-    const regions = visibleRepositories.map(({ repository, graph }, index) => {
+    const regions = visibleRepositories.map((viewEntry, index) => {
+      const { repository, graph } = viewEntry;
       const name = names.get(repository.id) ?? repository.path;
       const cluster = document.createElement("section");
       cluster.className = "map-cluster";
@@ -748,7 +801,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
               ? new Set(graph.relations.filter(relation => relation.kind === "contains" && relation.from === focus.id).map(relation => relation.to))
               : undefined;
             for (const node of graph.nodes.filter(node => node.kind === "function" &&
-              (childIds ? childIds.has(node.id) : node.path === focus.path)).slice(0, 12)) add(node);
+              (childIds ? childIds.has(node.id) : node.path === focus.path))) add(node);
           }
         }
         for (const { from, to } of mapCalls) {
@@ -854,8 +907,11 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
         const to = dotFor(relation.to);
         if (!from || !to) continue;
         const callback = relation.kind === "callback";
-        accessible.push(`${callback ? "콜백 " : ""}${nodes.get(relation.from)?.label} → ${nodes.get(relation.to)?.label} (${relation.path}:${relation.line})`);
-        links.push({ from, to, emphasis: relation.from === focus?.id || relation.to === focus?.id, arrow: true, callback });
+        const caller = nodes.get(relation.from), callee = nodes.get(relation.to);
+        if (caller && callee && addCallLink(viewEntry, relation, caller, callee,
+          { from, to, emphasis: relation.from === focus?.id || relation.to === focus?.id, arrow: true, callback })) {
+          accessible.push(`${callback ? "콜백 " : ""}${caller.label} → ${callee.label} (${relation.path}:${relation.line})`);
+        }
       }
       return cluster;
     });
@@ -873,7 +929,18 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
         [names.get(repository), point.textContent].filter(Boolean).join(" / ");
       accessible.push(`${description(origin, from.repository)} → ${description(target, to.repository)}${detail ? ` (${detail})` : ""}`);
       relationFocus.push(Boolean(focus));
-      links.push({ from: originDot, to: targetDot, emphasis: !focusedLinks.length || Boolean(focus), arrow: true, kind, label });
+      const link = { from: originDot, to: targetDot, emphasis: !focusedLinks.length || Boolean(focus), arrow: true, kind, label };
+      const repository = from.repository === to.repository ? entry(from.repository) : undefined;
+      const relationKind = kind === "call" ? "calls" : kind === "callback" ? "callback" : undefined;
+      const graph = repository?.graph;
+      const matches = relationKind ? graph?.relations.filter(relation => relation.kind === relationKind &&
+        relation.from === from.node && relation.to === to.node) : undefined;
+      const caller = graph?.nodes.find(node => node.id === from.node);
+      const callee = graph?.nodes.find(node => node.id === to.node);
+      if (repository && matches?.length && caller && callee) {
+        matches.forEach((relation, index) => addCallLink(repository, relation, caller, callee,
+          { ...link, label: index === 0 ? label : undefined }));
+      } else links.push(link);
     }
     for (const connection of flow ? [] : view.connections) {
       if (connection.ambiguous) continue;
@@ -888,6 +955,12 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       if (relationFocus[index]) row.dataset.flowFocus = "true";
       return row;
     }));
+    for (const group of parallel.values()) {
+      group.forEach((link, index) => {
+        link.bend = link.from === link.to ? index * 30 : (index - (group.length - 1) / 2) * 32;
+      });
+    }
+    callTargets.replaceChildren(...targets.values());
     layer.replaceChildren(...regions);
     {
       const latestRepositories = repositoryLayoutKey();
@@ -899,6 +972,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     }
     applyCamera();
     if (activeKey) (points.get(activeKey) ?? stage).focus({ preventScroll: true });
+    else if (activeCall) (targets.get(activeCall) ?? stage).focus({ preventScroll: true });
   }
 
   function rememberFocus(): void {
@@ -919,6 +993,17 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     if (interruptFocus) animateCamera(currentCamera(), keepSelectionInFrame(camera));
     recordVisit();
     onSelect(selection, points.get(pointKey(repository, id)));
+  }
+
+  function showCallEvidence(repository: string, evidence: MapCallEvidence, caller: CodeNode, trigger: SVGPathElement): void {
+    if (!trigger.isConnected || entry(repository)?.publication !== evidence.publication) return;
+    if (selection) selection = { ...selection, restoreSource: true };
+    saveVisit();
+    const current = selection?.repository === repository ? selection : undefined;
+    selection = { repository, node: current?.node ?? caller, evidence, restoreSource: true };
+    if (!current) render();
+    recordVisit();
+    onSelect(selection, trigger);
   }
 
   return {
@@ -947,22 +1032,6 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       if (!flow) moveToFocus(from);
       recordVisit();
       return true;
-    },
-    showCallEvidence(repository: string, id: string, evidence: MapCallEvidence, trigger: HTMLButtonElement): void {
-      if (flow || selection?.repository !== repository || selection.node.id !== id ||
-          entry(repository)?.publication !== evidence.publication) return;
-      selection = { ...selection, restoreSource: true };
-      saveVisit();
-      selection = { ...selection, node: evidence.node, evidence };
-      if (id !== evidence.node.id) {
-        const from = currentCamera();
-        movement = undefined;
-        camera = from;
-        render();
-        animateCamera(from, keepSelectionInFrame(fit(focusPoints, 2)));
-      }
-      recordVisit();
-      onSelect(selection, trigger);
     },
     clear(): void {
       if (!selection && !beforeFocus) return;
