@@ -1,6 +1,6 @@
 import { stat } from "node:fs/promises";
 import { createRequire } from "node:module";
-import type { CodeNode, CodeRelation, Graph } from "./graph.js";
+import type { CodeNode, CodeRelation, Graph, UnresolvedCallSite } from "./graph.js";
 import type { HttpFileFacts } from "./http.js";
 import { indexCode, rankCode, type SearchPosting } from "./search.js";
 import type { SwiftFileFacts, SwiftSnapshot } from "./swift.js";
@@ -193,7 +193,7 @@ export async function writeGraph(
   }
   await assertCopyBasis(path);
 
-  async function updateFiles<T extends { path: string; digest: string; standardPromiseAll?: number[] }>(
+  async function updateFiles<T extends { path: string; digest: string }>(
     table: "SwiftFile" | "HttpFile", files: T[], previous?: T[],
   ) {
     const oldFiles = new Map(previous?.map(file => [file.path, file]));
@@ -203,8 +203,10 @@ export async function writeGraph(
     }
     for (const file of files) {
       const old = oldFiles.get(file.path);
-      if (old?.digest === file.digest && JSON.stringify(old.standardPromiseAll) === JSON.stringify(file.standardPromiseAll)) continue;
-      await execute(`MERGE (f:${table} {path: $path}) SET f.facts = $facts`, { path: file.path, facts: JSON.stringify(file) });
+      if (old === file) continue;
+      const facts = JSON.stringify(file);
+      if (old && facts === JSON.stringify(old)) continue;
+      await execute(`MERGE (f:${table} {path: $path}) SET f.facts = $facts`, { path: file.path, facts });
     }
   }
 }
@@ -212,7 +214,7 @@ export async function writeGraph(
 const codeById = "MATCH (n:Code {id: $id}) RETURN n.id AS id, n.kind AS kind, n.label AS label, n.path AS path, n.line AS line";
 
 export async function readPublishedSource(path: string, id: string): Promise<{
-  node: CodeNode; digest: string; previousRulePaths: string[];
+  node: CodeNode; digest: string; previousRulePaths: string[]; unresolvedSites?: UnresolvedCallSite[];
 } | undefined> {
   const db = new Database(path, undefined, undefined, true);
   const connection = new DatabaseConnection(db);
@@ -225,8 +227,9 @@ export async function readPublishedSource(path: string, id: string): Promise<{
     const query = await connection.prepare(`MATCH (f:${table} {path: $path}) RETURN f.facts AS facts`);
     const [file] = await consume(await connection.execute(query, { path: node.path }), rows => rows.getAll());
     if (!file) return;
-    const { digest } = JSON.parse(String(file.facts)) as { digest: string };
-    return { node, digest, previousRulePaths: await analysisRulePaths(connection) };
+    const { digest, unresolvedSites } = JSON.parse(String(file.facts)) as Pick<SwiftFileFacts, "digest" | "unresolvedSites">;
+    return { node, digest, previousRulePaths: await analysisRulePaths(connection),
+      unresolvedSites: node.kind === "function" ? unresolvedSites?.filter(site => site.caller === id) : undefined };
   } finally {
     await db.close();
   }

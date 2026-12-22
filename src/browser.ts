@@ -7,7 +7,7 @@ import { showTaskPreviews, type ReviewSourceTarget } from "./task-browser.js";
 import { connectTaskTools } from "./task-mcp-browser.js";
 import { connectMcpView } from "./mcp-browser.js";
 import type { TaskItem } from "./plan.js";
-import { showWorldMap } from "./world-map-browser.js";
+import { showWorldMap, type MapCallEvidence } from "./world-map-browser.js";
 
 const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -150,6 +150,7 @@ const sourceWindow = showSourceWindow(nodeSource);
 const sourceBody = get("node-source-body");
 const sourceSpinner = get("node-source-spinner");
 const sourceMessage = get("node-source-message");
+const sourceNavigation = get("node-source-navigation");
 const closeSourceButton = get<HTMLButtonElement>("close-node-source");
 let searchRepository: string | undefined;
 let searchQuery = "";
@@ -158,16 +159,22 @@ let searchNumber = 0;
 let sourceNumber = 0;
 type SourceLocation = { head: string; line: number };
 type SourceSelection = {
-  repository: string; node: string; trigger?: HTMLButtonElement; requestedPublication?: string; location?: SourceLocation;
+  repository: string; node: string; context: CodeNode; trigger?: HTMLButtonElement; requestedPublication?: string;
+  review?: SourceLocation; evidence?: MapCallEvidence;
 };
 let sourceSelection: SourceSelection | undefined;
-const worldMap = showWorldMap((selection, trigger) => {
+const worldMap = showWorldMap((selection, trigger, restored) => {
   const focused = get("world-map").dataset.hasMapFocus === "true";
   clearMap.hidden = !selection && !focused && !activeFlow;
   clearMap.textContent = focused || activeFlow ? "전체 지도 보기" : "선택 해제";
-  if (trigger && selection) openNodeSource(selection.repository, selection.node, trigger);
+  if (selection && (trigger || restored && selection.restoreSource)) {
+    openNodeSource(selection.repository, selection.evidence?.node ?? selection.node, trigger, undefined,
+      selection.evidence, selection.node);
+  }
   else if (sourceSelection && (!selection || sourceSelection.repository !== selection.repository ||
-      sourceSelection.node !== selection.node.id)) closeNodeSource(nodeSource.contains(document.activeElement));
+      sourceSelection.context.id !== selection.node.id || sourceSelection.evidence !== selection.evidence)) {
+    closeNodeSource(nodeSource.contains(document.activeElement));
+  }
 });
 
 async function graphFetch(path: string, init?: RequestInit): Promise<Response> {
@@ -220,15 +227,17 @@ function closeNodeSource(restoreFocus: boolean): void {
   sourceWindow.cancelDrag();
   nodeSource.hidden = sourceSpinner.hidden = true;
   sourceMessage.textContent = "";
+  sourceNavigation.replaceChildren();
   clearNodeSourceText();
   if (restoreFocus) {
     if (previous.trigger?.isConnected) previous.trigger.focus({ preventScroll: true });
-    else worldMap.focusNode(previous.repository, previous.node);
+    else worldMap.focusNode(previous.repository, previous.context.id);
   }
 }
 
-function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement, reviewLocation?: SourceLocation): void {
-  const target: SourceSelection = { repository, node: node.id, trigger, location: reviewLocation };
+function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement, review?: SourceLocation,
+  evidence?: MapCallEvidence, context = node): void {
+  const target: SourceSelection = { repository, node: node.id, context, trigger, review, evidence };
   const { label, path, line } = node;
   sourceNumber++;
   sourceSelection = target;
@@ -240,11 +249,99 @@ function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButton
   const location = get("node-source-location");
   location.title = location.textContent = `${repositoryNames().get(target.repository) ?? target.repository} / ${path}:${line}`;
   sourceMessage.textContent = "";
+  sourceNavigation.replaceChildren();
   clearNodeSourceText();
   void refreshNodeSource();
   queueMicrotask(() => {
     if (sourceSelection === target) closeSourceButton.focus({ preventScroll: true });
   });
+}
+
+function renderSourceNavigation(target: SourceSelection, source: PublishedSource, graph: Graph): void {
+  if (activeFlow || target.review) return;
+  const { context, repository } = target;
+  const currentPublication = () => repositoryPublication(repository) === source.publication;
+  const functions = graph.nodes.filter(node => node.kind === "function" && node.path === context.path)
+    .sort((a, b) => a.label.localeCompare(b.label) || a.line - b.line);
+  function list(summary: string): HTMLDetailsElement {
+    const details = document.createElement("details");
+    const title = document.createElement("summary");
+    title.textContent = summary;
+    details.append(title);
+    sourceNavigation.append(details);
+    return details;
+  }
+  function action(label: string, click: (button: HTMLButtonElement) => void): HTMLButtonElement {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.textContent = label;
+    button.addEventListener("click", () => {
+      if (sourceSelection === target && currentPublication()) click(button);
+    });
+    return button;
+  }
+  if (functions.length) {
+    const items = document.createElement("ul");
+    for (const fn of functions) {
+      const row = document.createElement("li");
+      const button = action(`${fn.label} / ${fn.line}행`, trigger => { worldMap.reveal(repository, fn.id, trigger); });
+      if (context.id === fn.id) button.setAttribute("aria-current", "true");
+      row.append(button);
+      items.append(row);
+    }
+    list(`함수 ${functions.length}개`).append(items);
+  }
+  if (context.kind !== "function") return;
+
+  const known = new Map(graph.nodes.map(node => [node.id, node]));
+  const files = new Map(graph.nodes.filter(node => node.kind === "file").map(node => [node.path, node]));
+  const related = graph.relations.filter(relation => relation.kind !== "contains" &&
+    (relation.from === context.id || relation.to === context.id));
+  const unresolved = (source.unresolvedSites ?? []).filter(site => site.caller === context.id).sort((a, b) => a.line - b.line);
+  if (!related.length && !unresolved.length) return;
+  const details = list("호출 관계");
+  const groups = document.createElement("div");
+  details.open = true;
+  details.append(groups);
+  function appendGroup(title: string, items: HTMLLIElement[]): void {
+    if (!items.length) return;
+    const heading = document.createElement("h3");
+    heading.textContent = title;
+    const rows = document.createElement("ul");
+    rows.append(...items);
+    groups.append(heading, rows);
+  }
+  function callRow(label: string, path: string, line: number, caller: CodeNode, other?: CodeNode): HTMLLIElement {
+    const row = document.createElement("li");
+    const evidence = action(`${path.split("/").at(-1)}:${line}`, trigger => {
+      worldMap.showCallEvidence(repository, context.id, { node: caller, publication: source.publication, line }, trigger);
+    });
+    evidence.setAttribute("aria-label", `${label} 호출 근거 ${line}행`);
+    evidence.title = `${path}:${line}`;
+    if (target.evidence?.line === line && target.evidence.node.id === caller.id) evidence.setAttribute("aria-current", "true");
+    if (other) {
+      const link = action(label, trigger => { worldMap.reveal(repository, other.id, trigger); });
+      link.title = `${other.path}:${other.line}`;
+      row.append(link);
+    } else {
+      const name = document.createElement("span");
+      name.textContent = label;
+      row.append(name);
+    }
+    row.append(evidence);
+    return row;
+  }
+  for (const direction of ["from", "to"] as const) {
+    const rows = related.filter(relation => relation[direction] === context.id).flatMap(relation => {
+      const from = known.get(relation.from);
+      const other = direction === "from" ? known.get(relation.to) : from;
+      const caller = from?.path === relation.path ? from : files.get(relation.path);
+      const label = other && (relation.kind === "callback" ? `콜백 ${other.label}` : other.label);
+      return caller && other && label ? [callRow(label, relation.path, relation.line, caller, other)] : [];
+    });
+    appendGroup(direction === "from" ? "나가는 호출" : "들어오는 호출", rows);
+  }
+  appendGroup("대상 미확정", unresolved.map(site => callRow(site.label, site.path, site.line, context)));
 }
 
 async function refreshNodeSource(): Promise<void> {
@@ -253,15 +350,20 @@ async function refreshNodeSource(): Promise<void> {
   const entry = view.repositories.find(({ repository }) => repository.id === target.repository);
   const publication = entry?.publication;
   const path = entry?.graph?.nodes.find(node => node.id === target.node)?.path;
-  if (!path || !publication) { closeNodeSource(false); return; }
+  if (!entry?.graph || !path || !publication || (target.evidence && target.evidence.publication !== publication)) {
+    closeNodeSource(nodeSource.contains(document.activeElement));
+    return;
+  }
   if (target.requestedPublication === publication) return;
   target.requestedPublication = publication;
   const number = ++sourceNumber;
+  if (sourceNavigation.contains(document.activeElement)) closeSourceButton.focus({ preventScroll: true });
+  sourceNavigation.replaceChildren();
   sourceSpinner.hidden = false;
   sourceMessage.textContent = "";
   try {
     const params = new URLSearchParams({ repository: target.repository, node: target.node, publication });
-    if (target.location) params.set("commit", target.location.head);
+    if (target.review) params.set("commit", target.review.head);
     const source = await request<PublishedSource>(`/api/node-source?${params}`);
     if (number !== sourceNumber) return;
     if (source.publication !== publication || source.node !== target.node || source.path !== path) {
@@ -276,7 +378,10 @@ async function refreshNodeSource(): Promise<void> {
     const lineNumbers = get("node-source-lines");
     lineNumbers.textContent = Array.from({ length: count }, (_, index) => source.line + index).join("\n");
     let highlight: HTMLElement | undefined;
-    const reviewLine = target.location?.line;
+    const reviewLine = target.review?.line ?? target.evidence?.line;
+    if (target.evidence && (target.evidence.line < source.line || target.evidence.line > last)) {
+      throw new Error("원문에서 호출 근거 줄을 찾을 수 없습니다. 지도에서 호출을 다시 선택해 주세요.");
+    }
     if (reviewLine !== undefined && reviewLine >= source.line && reviewLine <= last) {
       highlight = document.createElement("mark");
       highlight.className = "node-source-review-line";
@@ -288,12 +393,15 @@ async function refreshNodeSource(): Promise<void> {
     }
     renderSourceCode(get("node-source-code"), source.path, source.text);
     sourceBody.hidden = !source.text;
+    sourceSpinner.hidden = true;
+    renderSourceNavigation(target, source, entry.graph);
     sourceBody.scrollTo({ top: 0, left: 0, behavior: "instant" });
     highlight?.scrollIntoView({ block: "center", inline: "nearest", behavior: "instant" });
     if (!source.text) sourceMessage.textContent = "빈 파일입니다.";
   } catch (error) {
     if (number !== sourceNumber) return;
     clearNodeSourceText();
+    sourceNavigation.replaceChildren();
     sourceMessage.textContent = (error as Error).message || "코드를 열 수 없습니다. 지도에서 노드를 다시 선택해 주세요.";
   } finally {
     if (number === sourceNumber) sourceSpinner.hidden = true;

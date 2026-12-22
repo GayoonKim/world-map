@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync, spawn } from "node:child_process";
+import { execFileSync, fork, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
 import { once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, statfs, symlink, unlink, writeFile } from "node:fs/promises";
@@ -16,7 +16,8 @@ import { matchHttp } from "../dist/group.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
 import { issueCriteria } from "../dist/pr-review.js";
-import { analyzeSwift, collectSwiftFacts, resolveSwiftGraph } from "../dist/swift.js";
+import { analyzeSwift, collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph } from "../dist/swift.js";
+import { readGraph, readPublishedSource, writeGraph } from "../dist/database.js";
 import { startEventStreamProxy } from "./support/event-stream-proxy.mjs";
 
 const photoRegion = "PhotoSample";
@@ -300,6 +301,192 @@ test("원본 Swift 호출과 별도의 동일 이름 함수를 구별한다", { 
   const graph = await analyzeSwift(repository);
   assert.equal(graph.syntaxIssues, 0);
   inspectCall(graph);
+});
+
+function callEvidenceSources() {
+  return new Map([
+    ["Controllers/Sender.swift", [
+      "protocol Uploading { func send() }",
+      "enum gateway { static func send() {} }",
+      "class Sender {",
+      "    let gateway: any Uploading",
+      ...Array.from({ length: 15 }, (_, index) => `    func helper${index}() {}`),
+      "    func confirm() { schedule { [weak self] in self?.retry() } }",
+      "    func retry() {",
+      "        Task {",
+      "            self.replay()",
+      "            guard await self.probe() else { return }",
+      "        }",
+      "    }",
+      "}", "",
+    ].join("\n")],
+    ["Controllers/Sender+Media.swift", [
+      "extension Sender {",
+      "    func replay() {",
+      "        self",
+      "            .probe()",
+      "        gateway",
+      "            .send()",
+      "        hidden()",
+      "        let unused = { self.probe() }",
+      "        overloaded(value: 1)",
+      "        let nestedUnused = { schedule { self.probe() } }",
+      "        schedule { [value = self.cached()] in print(value) }",
+      "    }",
+      "    func probe() async -> Bool {",
+      "        if let source = try? await loadSource() { return source.isReady }",
+      "        return false",
+      "    }",
+      "    func overloaded(value: Int) {}",
+      "    func overloaded(value: String) {}",
+      "    func cached() -> Int { 0 }",
+      "}", "",
+    ].join("\n")],
+    ["Controllers/Sender+Private.swift", "extension Sender { private func hidden() {} }\n"],
+  ]);
+}
+
+test("Swift 확장과 클로저는 소유 타입이 확인된 호출만 연결하고 이전 게시본에 원문 근거를 추가한다", { timeout: 20_000 }, async t => {
+  const { project } = await makeWorkspace(t);
+  const sources = callEvidenceSources();
+  const files = new Map();
+  for (const [path, text] of sources) {
+    const filename = join(project, path);
+    await mkdir(dirname(filename), { recursive: true });
+    await writeFile(filename, text);
+    files.set(path, filename);
+  }
+  const { snapshot } = await collectSwiftFacts(project, { files, rulePaths: [] });
+  const graph = resolveSwiftGraph(snapshot);
+  const replay = graph.nodes.find(node => node.kind === "function" && node.label === "replay()");
+  const probe = graph.nodes.find(node => node.kind === "function" && node.label === "probe()");
+  const retry = graph.nodes.find(node => node.kind === "function" && node.label === "retry()");
+  assert.ok(replay && probe && retry);
+  assert.deepEqual(graph.relations.filter(edge => edge.from === replay.id && edge.kind !== "contains"),
+    [{ from: replay.id, to: probe.id, kind: "calls", path: replay.path, line: 4 },
+      { from: replay.id, to: graph.nodes.find(node => node.label === "cached()").id, kind: "calls", path: replay.path, line: 11 }]);
+  assert.deepEqual(graph.unresolvedSites.filter(site => site.caller === replay.id)
+    .sort((a, b) => a.line - b.line || a.label.localeCompare(b.label)).map(({ label, line }) => [label, line]),
+    [["gateway.send", 6], ["hidden", 7], ["self.probe", 8], ["overloaded", 9], ["schedule", 10],
+      ["self.probe", 10], ["print", 11], ["schedule", 11]]);
+  assert.ok(graph.relations.some(edge => edge.from === retry.id && edge.to === probe.id && edge.kind === "callback"));
+  const original = sources.get(probe.path);
+  const exact = await readSwiftDeclaration(original, probe);
+  assert.ok(original.includes(exact.text));
+  assert.match(exact.text, /try\? await loadSource/);
+  assert.ok(sources.get(retry.path).includes((await readSwiftDeclaration(sources.get(retry.path), retry)).text));
+
+  const legacy = { ...snapshot, httpFiles: [], files: snapshot.files.map(file => ({
+    ...file, analysisVersion: undefined, nodes: file.nodes.filter(node => node.kind !== "function"),
+    declarations: [], calls: [], relations: [], unparsedSites: undefined,
+  })) };
+  const base = join(project, "before.lbug");
+  const db = join(project, "after.lbug");
+  await writeGraph(base, resolveSwiftGraph(legacy), legacy);
+  const worker = fork(new URL("../dist/analyze.js", import.meta.url), [], { stdio: ["ignore", "ignore", "inherit", "ipc"] });
+  const exited = once(worker, "exit");
+  t.after(() => worker.kill());
+  const result = once(worker, "message", { signal: AbortSignal.timeout(12_000) });
+  worker.send({ mode: "update", analysisId: "swift-evidence-upgrade", sourcePath: project,
+    databasePath: db, baseDatabasePath: base, changedPaths: [] });
+  const [analysis] = await result;
+  assert.equal(analysis.ok, true, analysis.error);
+  assert.equal(analysis.parsedFiles, files.size);
+  assert.deepEqual(await exited, [0, null]);
+  assert.ok((await readGraph(db)).relations.some(edge => edge.from === replay.id && edge.to === probe.id));
+  assert.ok((await readPublishedSource(db, replay.id)).unresolvedSites.some(site => site.label === "gateway.send" && site.line === 6));
+});
+
+test("파일 함수 목록과 호출 근거가 원문 창, 방문 이력 및 새 게시본에 맞게 열린다", { timeout: 40_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "Example");
+  await mkdir(repository);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  const sources = callEvidenceSources();
+  for (const [path, text] of sources) {
+    await mkdir(dirname(join(repository, path)), { recursive: true });
+    await writeFile(join(repository, path), text);
+  }
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(9_000);
+  await page.goto(server.url);
+  const map = page.getByRole("region", { name: "코드 그래프" });
+  await map.getByRole("button", { name: "Controllers", exact: true }).click();
+  await map.getByRole("button", { name: "Sender.swift", exact: true }).click();
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const navigation = dialog.locator("#node-source-navigation");
+  const mark = dialog.locator(".node-source-review-line");
+  const location = dialog.locator("#node-source-location");
+  const close = dialog.getByRole("button", { name: "코드 창 닫기" });
+  assert.equal(await map.getByRole("button", { name: "confirm()", exact: true }).count(), 0);
+  await navigation.getByText(/^함수 \d+개$/).click();
+  await navigation.getByRole("button", { name: /^confirm\(\) \/ / }).click();
+  await navigation.getByRole("button", { name: "콜백 retry() 호출 근거 20행", exact: true }).click();
+  await mark.getByText("20", { exact: true }).waitFor();
+  await navigation.getByRole("button", { name: "콜백 retry()", exact: true }).click();
+  await location.getByText(/Sender\.swift:21/).waitFor();
+  await map.getByRole("button", { name: "뒤로 가기", exact: true }).click();
+  await mark.getByText("20", { exact: true }).waitFor();
+  await map.getByRole("button", { name: "앞으로 가기", exact: true }).click();
+  await navigation.getByRole("button", { name: "콜백 replay()", exact: true }).click();
+  await navigation.getByRole("button", { name: "gateway.send 호출 근거 6행", exact: true }).click();
+  await mark.getByText("6", { exact: true }).waitFor();
+  assert.match(await location.textContent(), /Sender\+Media\.swift:2/);
+  assert.equal(await mark.evaluate(node => {
+    const marked = node.getBoundingClientRect();
+    const body = node.closest("#node-source-body").getBoundingClientRect();
+    return marked.top >= body.top && marked.bottom <= body.bottom;
+  }), true);
+  await navigation.getByRole("button", { name: "probe()", exact: true }).click();
+  await navigation.getByRole("button", { name: "replay() 호출 근거 4행", exact: true }).click();
+  await mark.getByText("4", { exact: true }).waitFor();
+  assert.match(await location.textContent(), /Sender\+Media\.swift:2/);
+
+  const changed = "\n" + sources.get("Controllers/Sender+Media.swift");
+  let requestCaptured;
+  let releaseResponse;
+  const captured = new Promise(resolve => { requestCaptured = resolve; });
+  const release = new Promise(resolve => { releaseResponse = resolve; });
+  let held = false;
+  await page.route("**/api/node-source?*", async route => {
+    if (held) return route.continue();
+    held = true;
+    const response = await route.fetch();
+    requestCaptured();
+    await release;
+    await route.fulfill({ response });
+  });
+  try {
+    await navigation.getByRole("button", { name: "gateway.send 호출 근거 6행", exact: true }).click();
+    await captured;
+    await atomicSave(join(repository, "Controllers/Sender+Media.swift"), changed);
+    await dialog.waitFor({ state: "hidden" });
+  } finally {
+    releaseResponse();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+  assert.equal(await dialog.isVisible(), false);
+  const fileDot = map.getByRole("button", { name: "Sender+Media.swift", exact: true }).locator(".map-dot");
+  const dot = await fileDot.boundingBox();
+  assert.ok(dot);
+  await page.mouse.click(dot.x + dot.width / 2, dot.y + dot.height / 2);
+  await navigation.getByText(/^함수 \d+개$/).click();
+  await navigation.getByRole("button", { name: /^replay\(\) \/ 3행$/ }).click();
+  await navigation.getByRole("button", { name: "gateway.send 호출 근거 7행", exact: true }).click();
+  await mark.getByText("7", { exact: true }).waitFor();
+  await map.getByRole("button", { name: "뒤로 가기", exact: true }).click();
+  await navigation.getByRole("button", { name: "gateway.send 호출 근거 7행", exact: true }).waitFor();
+  await atomicSave(join(repository, "Controllers/Sender+Media.swift"), changed.replace("        gateway", "\n        gateway"));
+  await navigation.getByRole("button", { name: "gateway.send 호출 근거 8행", exact: true }).waitFor();
+  assert.equal(await navigation.locator("details").count(), 2);
+  assert.equal(await navigation.getByRole("button", { name: "gateway.send 호출 근거 7행", exact: true }).count(), 0);
+  await close.click();
+  assert.equal(await page.getByRole("searchbox", { name: "기능 검색" }).inputValue(), "");
 });
 
 test("Swift URLSession은 확인한 메서드와 경로를 소속 함수에 연결하고 구형 지도 근거를 보완한다", async () => {

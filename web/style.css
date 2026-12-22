@@ -294,6 +294,16 @@ button:disabled { opacity: .65; cursor: default; }
 .floating-window :is(.floating-window-resize, .floating-window-move):is(:hover, :focus-visible) { color: #dce5fb; }
 .node-source > .message { margin: 0; padding: 0 12px 10px; color: #f8cd91; }
 .node-source > .task-spinner { margin: 0 0 10px 12px; }
+.node-source-navigation { max-height: 33%; overflow: auto; overscroll-behavior: contain; }
+.node-source-navigation summary { padding: 6px 12px; color: var(--map-text); cursor: pointer; }
+.node-source-navigation ul { margin: 0; padding: 0 8px 4px; list-style: none; }
+.node-source-navigation li { display: flex; align-items: baseline; gap: 6px; padding-block: 2px; }
+.node-source-navigation li > :first-child { flex: 1; min-width: 0; text-align: start; overflow-wrap: anywhere; }
+.node-source-navigation h3 { margin: 5px 12px; color: var(--map-muted); font: 650 12px/1.35 var(--map-mono); }
+.node-source-navigation button, .node-source-navigation li > span {
+  padding: 4px 6px; background: transparent; color: var(--map-text); font: 500 12px/1.35 var(--map-mono);
+}
+.node-source-navigation button:is(:hover, :focus-visible, [aria-current]) { background: var(--map-raised); color: var(--accent); }
 .node-source-body {
   flex: 1; min-height: 0; display: grid; grid-template-columns: max-content minmax(max-content, 1fr);
   overflow: auto; overscroll-behavior: contain; background: var(--map-canvas); border-top: 1px solid var(--map-border);

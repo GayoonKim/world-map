@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { basename } from "node:path";
-import type { CodeNode, Graph, HttpFact } from "./graph.js";
+import type { CodeNode, Graph, HttpFact, UnresolvedCallSite } from "./graph.js";
 import { httpMethods, isStaticHttpPath } from "./group.js";
 import { discoverSources, isSwiftSource, readSource } from "./sources.js";
 import { swiftGrammar } from "./swift-wasm.js";
@@ -11,6 +11,8 @@ interface SyntaxNode {
   readonly text: string;
   readonly startPosition: Point;
   readonly endPosition: Point;
+  readonly startIndex: number;
+  readonly endIndex: number;
   readonly hasError: boolean;
   readonly children: readonly (SyntaxNode | null)[];
   readonly namedChildren: readonly (SyntaxNode | null)[];
@@ -49,6 +51,41 @@ async function swiftParser(): Promise<SwiftParser> {
   };
 }
 
+function parseSwiftSource(parser: SwiftParser, original: string) {
+  const tree = parser.parse(original);
+  if (!tree.rootNode.hasError) return { tree, input: original };
+  // 이 문법 버전은 if/guard 조건의 await 뒤 블록을 후행 클로저로 읽을 수 있다.
+  const sites = new Set<number>();
+  for (const match of original.matchAll(/\b(?:if|guard)[ \t]+(?:let[ \t]+\w+[ \t]*=[ \t]*(?:try[?!]?[ \t]+)?)?await\b/g)) {
+    sites.add(match.index + match[0].length - "await".length);
+  }
+  if (!sites.size) return { tree, input: original };
+  const edits = new Set<number>();
+  const bytes = Buffer.from(original);
+  function visit(node: SyntaxNode): void {
+    if (node.type === "comment" || node.type === "multiline_comment" || node.type.includes("string_literal") ||
+        node.type.includes("regex_literal")) return;
+    if (node.type === "await" && node.text === "await") {
+      const index = original.slice(node.startIndex, node.endIndex) === "await" ? node.startIndex :
+        bytes.subarray(0, node.startIndex).toString("utf8").length;
+      if (sites.has(index)) edits.add(index);
+      return;
+    }
+    for (const child of node.children) if (child) visit(child);
+  }
+  visit(tree.rootNode);
+  if (!edits.size) return { tree, input: original };
+  let input = original;
+  for (const index of edits) input = input.slice(0, index) + "     " + input.slice(index + 5);
+  const repaired = parser.parse(input);
+  if (repaired.rootNode.hasError) {
+    repaired.release?.();
+    return { tree, input: original };
+  }
+  tree.release?.();
+  return { tree: repaired, input };
+}
+
 function children(node: SyntaxNode, type?: string): SyntaxNode[] {
   return node.namedChildren.filter((child): child is SyntaxNode => child !== null && (!type || child.type === type));
 }
@@ -59,8 +96,9 @@ function location(node: SyntaxNode): number {
 
 const swiftTypeKinds = new Set(["class", "struct", "enum", "actor"]);
 
-type Declaration = { node: CodeNode; type: CodeNode; staticMember: boolean; filePrivate: boolean };
-type Call = { caller: Declaration; qualifier?: string; signature: string; line: number;
+type Declaration = { node: CodeNode; type: CodeNode; staticMember: boolean; filePrivate: boolean;
+  privateMember?: boolean; extensionMember?: boolean };
+type Call = { caller: Declaration; qualifier?: string; signature: string; line: number; label?: string;
   callback?: { enumName?: string; caseName?: string } };
 type AmbiguousMember = { owner: string; name: string };
 type FoundationShadow = { name: string; fileOnly: boolean };
@@ -77,7 +115,14 @@ export interface SwiftFileFacts extends Graph {
   ambiguousMembers?: AmbiguousMember[];
   http?: SwiftHttpFact[];
   foundationShadows?: FoundationShadow[];
+  analysisVersion?: number;
+  localTypes?: string[];
+  ownerMemberNames?: { owner: string; name: string }[];
+  unparsedSites?: UnresolvedCallSite[];
+  unresolvedSites?: UnresolvedCallSite[];
 }
+
+const swiftAnalysisVersion = 3;
 
 export interface SwiftSnapshot {
   files: SwiftFileFacts[];
@@ -101,7 +146,27 @@ function callSyntax(node: SyntaxNode): { callee: SyntaxNode; args: SyntaxNode[] 
   return { callee, args: children(argumentsNode, "value_argument") };
 }
 
-function callShape(node: SyntaxNode): { name: string; qualifier?: string; key: string } | undefined {
+function isSelfReceiver(callee: SyntaxNode): boolean {
+  return callee.type === "navigation_expression" && callee.childForFieldName("target")?.type === "self_expression";
+}
+
+function callLabel(expression: SyntaxNode): string | undefined {
+  const callee = children(expression)[0];
+  if (callee?.type === "simple_identifier") return callee.text;
+  if (callee?.type !== "navigation_expression") return;
+  const member = callee.childForFieldName("suffix")?.childForFieldName("suffix");
+  if (member?.type !== "simple_identifier") return;
+  const spelling = callee.text.replace(/\s/g, "");
+  return spelling.length <= 160 && /^[\p{L}\p{N}_`?.!]+$/u.test(spelling) ? spelling : member.text;
+}
+
+function callLine(expression: SyntaxNode): number {
+  const callee = children(expression)[0];
+  const member = callee?.childForFieldName("suffix")?.childForFieldName("suffix");
+  return location(member ?? callee ?? expression);
+}
+
+function callShape(node: SyntaxNode): { name: string; qualifier?: string; key: string; self: boolean } | undefined {
   const call = callSyntax(node);
   if (!call) return;
   const { callee, args } = call;
@@ -112,12 +177,13 @@ function callShape(node: SyntaxNode): { name: string; qualifier?: string; key: s
   } else if (callee.type === "navigation_expression") {
     const target = callee.childForFieldName("target");
     const member = callee.childForFieldName("suffix")?.childForFieldName("suffix");
-    if (target?.type !== "simple_identifier" || member?.type !== "simple_identifier") return;
-    qualifier = target.text;
+    if ((target?.type !== "simple_identifier" && target?.type !== "self_expression") ||
+        member?.type !== "simple_identifier") return;
+    if (target.type === "simple_identifier") qualifier = target.text;
     name = member.text;
   } else return;
   const labels = args.map((arg) => arg.childForFieldName("name")?.text ?? "_");
-  return { name, qualifier, key: signature(name, labels) };
+  return { name, qualifier, key: signature(name, labels), self: isSelfReceiver(callee) };
 }
 
 function expressionValue(node: SyntaxNode | null): SyntaxNode | null {
@@ -266,10 +332,10 @@ function swiftHttpFacts(body: SyntaxNode, declaration: Declaration): SwiftHttpFa
   return facts;
 }
 
-function parseCall(node: SyntaxNode, caller: Declaration, shadowed: Set<string>): Call | undefined {
+function parseCall(node: SyntaxNode, caller: Declaration, shadowed: Set<string>, closure: boolean): Call | undefined {
   const call = callShape(node);
-  if (!call || shadowed.has(call.qualifier ?? call.name)) return;
-  return { caller, qualifier: call.qualifier, signature: call.key, line: location(node) };
+  if (!call || (closure && !call.self) || (!call.self && shadowed.has(call.qualifier ?? call.name))) return;
+  return { caller, qualifier: call.qualifier, signature: call.key, line: callLine(node), label: callLabel(node) };
 }
 
 function declarationSignature(methodName: SyntaxNode, parameters: SyntaxNode[]): string {
@@ -341,12 +407,25 @@ function declarationShadows(members: SyntaxNode[], fileOnly = false): Foundation
   });
 }
 
+function supportedOwner(type: SyntaxNode): { name: string; extension: boolean } | undefined {
+  const name = type.childForFieldName("name")?.text;
+  const kind = type.childForFieldName("declaration_kind")?.type;
+  if (!name || !kind) return;
+  if (swiftTypeKinds.has(kind)) return { name, extension: false };
+  if (kind === "extension" && /^[\p{L}_][\p{L}\p{N}_]*$/u.test(name) && !children(type, "type_constraints").length) {
+    return { name, extension: true };
+  }
+}
+
 function extractFile(parser: SwiftParser, path: string, text: string, digest: string): SwiftFileFacts {
   const ambiguousMembers: AmbiguousMember[] = [];
   const http: SwiftHttpFact[] = [];
   const shadows: FoundationShadow[] = [];
-  const graph: SwiftFileFacts = { ...emptyGraph(), path, digest, calls: [], declarations: [], ambiguousMembers, http,
-    foundationShadows: shadows };
+  const localTypes: string[] = [];
+  const ownerMemberNames: NonNullable<SwiftFileFacts["ownerMemberNames"]> = [];
+  const unparsedSites: UnresolvedCallSite[] = [];
+  const graph: SwiftFileFacts = { ...emptyGraph(), path, digest, analysisVersion: swiftAnalysisVersion,
+    calls: [], declarations: [], ambiguousMembers, http, foundationShadows: shadows, localTypes, ownerMemberNames, unparsedSites };
   const nodeIds = new Map<string, number>();
 
   function addNode(node: CodeNode, parent?: CodeNode): void {
@@ -359,7 +438,7 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
 
   const file: CodeNode = { id: JSON.stringify(["file", path]), kind: "file", label: basename(path), path, line: 1 };
   addNode(file);
-  const tree = parser.parse(text);
+  const { tree } = parseSwiftSource(parser, text);
   try {
     if (tree.rootNode.hasError) graph.syntaxIssues++;
     const fileMembers = children(tree.rootNode);
@@ -371,7 +450,17 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
       const body = type.childForFieldName("body");
       const kind = type.childForFieldName("declaration_kind")?.type;
       if (!name || !body || !kind) continue;
-      if (kind === "extension") {
+      const identity = supportedOwner(type);
+      const owner = identity?.name ?? (kind === "extension" ? children(name, "type_identifier").at(-1)?.text : undefined);
+      if (owner) {
+        for (const member of children(body)) {
+          const names = member.type === "property_declaration" ? children(member, "pattern").flatMap(boundNames) :
+            ["class_declaration", "typealias_declaration"].includes(member.type)
+              ? [member.childForFieldName("name")?.text] : [];
+          for (const name of names) if (name) ownerMemberNames.push({ owner, name: unescapeIdentifier(name) });
+        }
+      }
+      if (!identity && kind === "extension") {
         const owner = children(name, "type_identifier").at(-1)?.text;
         if (owner) {
           for (const method of children(body, "function_declaration")) {
@@ -381,32 +470,37 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
         }
         continue;
       }
-      if (!swiftTypeKinds.has(kind)) continue;
+      if (!identity) continue;
       const typeNode: CodeNode = {
-        id: JSON.stringify(["type", path, name.text]),
+        id: JSON.stringify([identity.extension ? "extension" : "type", path, identity.name]),
         kind: "type", label: name.text, path, line: location(type),
       };
-      addNode(typeNode, file);
+      if (!identity.extension) {
+        addNode(typeNode, file);
+        if (fileOnlyDeclaration(type)) localTypes.push(typeNode.id);
+      }
       for (const method of children(body, "function_declaration")) {
         const methodBody = method.childForFieldName("body");
-        const identity = swiftMethod(path, name.text, method);
-        if (!identity || !methodBody) continue;
+        const declared = swiftMethod(path, identity.name, method);
+        if (!declared || !methodBody) continue;
         const parameters = children(method, "parameter");
         const methodName = method.childForFieldName("name");
-        if (methodName && (method.childForFieldName("default_value") ||
+        if (methodName && (method.hasError || method.childForFieldName("default_value") ||
             parameters.some(parameter => parameter.text.trimEnd().endsWith("...")))) {
           ambiguousMembers.push({ owner: name.text, name: methodName.text });
         }
-        const { modifiers, staticMember, key, id } = identity;
+        const { modifiers, staticMember, key, id } = declared;
         const typeModifiers = children(type, "modifiers")[0]?.text ?? "";
         const node: CodeNode = {
           id,
           kind: "function", label: key, path, line: location(method),
         };
-        addNode(node, typeNode);
+        addNode(node, identity.extension ? file : typeNode);
         const declaration: Declaration = {
           node, type: typeNode, staticMember,
           filePrivate: /\b(?:private|fileprivate)\b/.test(modifiers + " " + typeModifiers),
+          privateMember: /\bprivate\b/.test(modifiers + " " + typeModifiers),
+          extensionMember: identity.extension,
         };
         if (!method.hasError) graph.declarations.push(declaration);
         if (methodBody.hasError) continue;
@@ -416,11 +510,15 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
           http.push(...swiftHttpFacts(methodBody, declaration).filter(fact =>
             !fact.requiredNames.some(name => shadowedFoundationNames.has(name))));
         }
-        for (const { expression, callback } of expressions) {
-          if (callback?.enumName && shadowed.has(callback.enumName)) continue;
-          const call = parseCall(expression, declaration, shadowed);
-          if (call) graph.calls.push(callback ? { ...call, callback } : call);
-          else graph.unresolvedCalls++;
+        for (const { expression, callback, closure, passed } of expressions) {
+          const available = (!closure || callback || passed) && (!callback?.enumName || !shadowed.has(callback.enumName));
+          const call = available ? parseCall(expression, declaration, shadowed, closure && !callback) : undefined;
+          if (call) graph.calls.push(callback || closure ? { ...call, callback: callback ?? {} } : call);
+          else {
+            graph.unresolvedCalls++;
+            const label = callLabel(expression);
+            if (label) unparsedSites.push({ caller: node.id, path, line: callLine(expression), label });
+          }
         }
       }
     }
@@ -478,50 +576,65 @@ function callSiteEvidence(method: SyntaxNode, body: SyntaxNode, owner: SyntaxNod
     if (name) shadowed.add(name);
   }
   for (const parameter of children(method, "parameter")) remember(parameter.childForFieldName("name")?.text);
-  const expressions: { expression: SyntaxNode; callback?: Call["callback"] }[] = [];
+  const expressions: { expression: SyntaxNode; closure: boolean; passed: boolean; callback?: Call["callback"] }[] = [];
   const callbacks = new Map<string, NonNullable<Call["callback"]>>();
+  const argumentsWithClosures = new Set<string>();
   const position = (node: SyntaxNode) => `${node.startPosition.row}:${node.startPosition.column}`;
-  function visit(node: SyntaxNode, nested: boolean, callback?: Call["callback"]): void {
-    if (node.type === "call_expression") {
-      if (!nested) expressions.push({ expression: node, callback });
+  function visit(node: SyntaxNode, lexical: boolean, closure = false, passed = false, callback?: Call["callback"]): void {
+    if (lexical && node.type === "call_expression") {
+      expressions.push({ expression: node, closure, passed, callback });
+      const suffix = children(node, "call_suffix")[0];
+      if (suffix) {
+        for (const lambda of children(suffix, "lambda_literal")) argumentsWithClosures.add(position(lambda));
+        for (const args of children(suffix, "value_arguments")) {
+          for (const arg of children(args, "value_argument")) {
+            const value = arg.childForFieldName("value");
+            if (value?.type === "lambda_literal") argumentsWithClosures.add(position(value));
+          }
+        }
+      }
     }
     if (["function_declaration", "class_declaration", "typealias_declaration", "type_parameter"].includes(node.type)) {
       remember(node.childForFieldName("name")?.text ?? children(node)[0]?.text);
     }
     const binding = node.childForFieldName("bound_identifier");
     if (binding) shadowed.add(binding.text);
-    if (!nested && !callback && node.type === "control_transfer_statement") {
+    if (lexical && !closure && !callback && node.type === "control_transfer_statement") {
       for (const candidate of returnedCallbacks(method, node, fileMembers)) {
         if (!candidate.node.childForFieldName("captures") && !candidate.node.childForFieldName("type")) {
           callbacks.set(position(candidate.node), candidate.callback);
         }
       }
     }
-    const deferred = !nested && node.type === "lambda_literal" ? callbacks.get(position(node)) : undefined;
-    const childNested = nested || node.type === "function_declaration" || (node.type === "lambda_literal" && !deferred);
-    for (const child of children(node)) visit(child, childNested, deferred ?? callback);
+    const lambda = node.type === "lambda_literal";
+    const childLexical = lexical && node.type !== "function_declaration" && node.type !== "class_declaration";
+    const reachableClosure = !closure || passed || Boolean(callback);
+    const deferred = lambda && reachableClosure ? callbacks.get(position(node)) : undefined;
+    for (const child of children(node)) {
+      if (!lambda || child.type === "capture_list") visit(child, childLexical, closure, passed, callback);
+      else visit(child, childLexical, true, reachableClosure && argumentsWithClosures.has(position(node)), deferred);
+    }
   }
-  for (const parameters of [...children(method, "type_parameters"), ...children(owner, "type_parameters")]) visit(parameters, true);
+  for (const parameters of [...children(method, "type_parameters"), ...children(owner, "type_parameters")]) visit(parameters, false);
   for (const member of children(ownerBody)) {
     if (member.type === "property_declaration") {
-      for (const pattern of children(member, "pattern")) visit(pattern, true);
+      for (const pattern of children(member, "pattern")) visit(pattern, false);
     } else if (member.type === "class_declaration" || member.type === "typealias_declaration") {
       remember(member.childForFieldName("name")?.text);
     }
   }
-  visit(body, false);
+  visit(body, true);
   return { shadowed, expressions };
 }
 
 function findSwiftMethod(root: SyntaxNode, node: CodeNode): SyntaxNode | undefined {
   const occurrences = new Map<string, number>();
   const matches = children(root, "class_declaration").flatMap((type) => {
-    const owner = type.childForFieldName("name");
-    const kind = type.childForFieldName("declaration_kind")?.type;
+    const owner = supportedOwner(type);
     const body = type.childForFieldName("body");
-    if (!owner || !body || !swiftTypeKinds.has(kind ?? "")) return [];
+    if (!owner || !body) return [];
     return children(body, "function_declaration").flatMap(method => {
-      const identity = swiftMethod(node.path, owner.text, method);
+      const identity = swiftMethod(node.path, owner.name, method);
       if (!identity) return [];
       const count = occurrences.get(identity.id) ?? 0;
       occurrences.set(identity.id, count + 1);
@@ -533,7 +646,7 @@ function findSwiftMethod(root: SyntaxNode, node: CodeNode): SyntaxNode | undefin
 }
 
 export async function readSwiftDeclaration(source: string, node: CodeNode): Promise<{ line: number; text: string } | undefined> {
-  const tree = (await swiftParser()).parse(source);
+  const { tree, input } = parseSwiftSource(await swiftParser(), source);
   try {
     let declaration: SyntaxNode | undefined;
     if (node.kind === "function") declaration = findSwiftMethod(tree.rootNode, node);
@@ -545,7 +658,12 @@ export async function readSwiftDeclaration(source: string, node: CodeNode): Prom
         .find((type, index) => (index ? `${id}#${index}` : id) === node.id && location(type) === node.line);
     }
     if (!declaration) return;
-    return { line: location(declaration), text: declaration.text };
+    const { startIndex, endIndex, text } = declaration;
+    if (input === source) return { line: location(declaration), text };
+    if (input.slice(startIndex, endIndex) === text) return { line: location(declaration), text: source.slice(startIndex, endIndex) };
+    if (Buffer.from(input).subarray(startIndex, endIndex).toString("utf8") === text) {
+      return { line: location(declaration), text: Buffer.from(source).subarray(startIndex, endIndex).toString("utf8") };
+    }
   } finally {
     tree.release?.();
   }
@@ -564,7 +682,7 @@ export async function collectSwiftFacts(
   for (const [path, filename] of files) {
     if (!isSwiftSource(path)) continue;
     const cached = previous.get(path);
-    const current = cached?.foundationShadows && cached.http ? cached : undefined;
+    const current = cached?.analysisVersion === swiftAnalysisVersion && cached.foundationShadows && cached.http ? cached : undefined;
     if (current && !changedPaths.has(path)) {
       facts.push(current);
       continue;
@@ -582,8 +700,8 @@ export async function collectSwiftFacts(
   return { snapshot: { files: facts, rulePaths }, parsedFiles };
 }
 
-export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph {
-  const graph = emptyGraph();
+export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolvedSites: UnresolvedCallSite[] } {
+  const graph = { ...emptyGraph(), unresolvedSites: snapshot.files.flatMap(file => file.unparsedSites ?? []) };
   const shadows = new Map<string, (FoundationShadow & { file: string })[]>();
   for (const file of snapshot.files) {
     for (const shadow of file.foundationShadows ?? []) {
@@ -599,8 +717,15 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph {
     .map(({ requiredNames, ...fact }) => fact));
   const declarations = new Map<string, Declaration[]>();
   const topLevelTypes = new Map<string, CodeNode[]>();
+  const localTypes = new Set(snapshot.files.flatMap(file => file.localTypes ?? []));
+  const memberNames = new Map<string, Set<string>>();
   const ambiguousMembers = new Map<string, Set<string>>();
   for (const file of snapshot.files) {
+    for (const member of file.ownerMemberNames ?? []) {
+      const names = memberNames.get(member.owner) ?? new Set<string>();
+      names.add(member.name);
+      memberNames.set(member.owner, names);
+    }
     for (const member of file.ambiguousMembers ?? []) {
       const names = ambiguousMembers.get(member.owner) ?? new Set<string>();
       names.add(member.name);
@@ -624,27 +749,44 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph {
     }
   }
 
+  function owner(declaration: Declaration): CodeNode | undefined {
+    if (!declaration.extensionMember) return declaration.type;
+    const types = topLevelTypes.get(declaration.type.label);
+    if (types?.length === 1 && (!localTypes.has(types[0].id) || types[0].path === declaration.node.path)) return types[0];
+  }
+
+  function unresolved(call: Call): void {
+    graph.unresolvedCalls++;
+    graph.unresolvedSites.push({ caller: call.caller.node.id, path: call.caller.node.path, line: call.line,
+      label: call.label ?? call.signature });
+  }
+
   for (const call of snapshot.files.flatMap((file) => file.calls)) {
     const name = call.signature.slice(0, call.signature.indexOf("("));
-    if (ambiguousMembers.get(call.qualifier ?? call.caller.type.label)?.has(name) ||
+    const callerOwner = owner(call.caller);
+    if (memberNames.get(call.caller.type.label)?.has(unescapeIdentifier(call.qualifier ?? name)) ||
+        ambiguousMembers.get(call.qualifier ?? call.caller.type.label)?.has(name) ||
         (call.callback?.enumName && call.callback.caseName && ambiguousMembers.get(call.callback.enumName)?.has(call.callback.caseName))) {
-      graph.unresolvedCalls++;
+      unresolved(call);
       continue;
     }
-    const candidates = (declarations.get(call.signature) ?? []).filter((candidate) => {
+    const types = call.qualifier ? topLevelTypes.get(call.qualifier) : undefined;
+    const targetOwner = call.qualifier ? types?.length === 1 ? types[0] : undefined : callerOwner;
+    const methodCandidates = declarations.get(call.signature) ?? [];
+    // 모듈이나 파일 범위를 확정할 수 없는 확장이 같은 서명에 영향을 주면 대상 선택을 보류한다.
+    const uncertain = methodCandidates.some(candidate => candidate.extensionMember && !owner(candidate) &&
+      candidate.type.label === targetOwner?.label && (!candidate.filePrivate || candidate.node.path === call.caller.node.path));
+    const candidates = uncertain || !targetOwner || (localTypes.has(targetOwner.id) && targetOwner.path !== call.caller.node.path)
+      ? [] : methodCandidates.filter((candidate) => {
       if (candidate.filePrivate && candidate.node.path !== call.caller.node.path) return false;
-      if (!call.qualifier) {
-        return candidate.type.id === call.caller.type.id &&
-          (!call.caller.staticMember || candidate.staticMember);
-      }
-      const types = topLevelTypes.get(call.qualifier);
-      return types?.length === 1 && candidate.type.id === types[0].id && candidate.staticMember;
+      if (candidate.privateMember && callerOwner?.id !== targetOwner.id) return false;
+      return owner(candidate)?.id === targetOwner.id && (!(call.qualifier || call.caller.staticMember) || candidate.staticMember);
     });
     if (candidates.length === 1) {
       graph.relations.push({ from: call.caller.node.id, to: candidates[0].node.id,
         kind: call.callback ? "callback" : "calls", path: call.caller.node.path, line: call.line });
     } else {
-      graph.unresolvedCalls++;
+      unresolved(call);
     }
   }
   return graph;
