@@ -343,8 +343,79 @@ function callEvidenceSources() {
       "}", "",
     ].join("\n")],
     ["Controllers/Sender+Private.swift", "extension Sender { private func hidden() {} }\n"],
+    ["Controllers/Inheritance.swift", [
+      "class Parent {",
+      "    func deliver(_ count: Int) {",
+      '        print("Parent.deliver(Int)")',
+      "    }",
+      "}",
+      "",
+      "class Child: Parent {",
+      "    func deliver(_ text: String) {",
+      '        print("Child.deliver(String)")',
+      "    }",
+      "}",
+      "",
+      "extension Child {",
+      "    func run() {",
+      "        self.deliver(1)",
+      "    }",
+      "}",
+      "",
+      "Child().run()", "",
+    ].join("\n")],
   ]);
 }
+
+test("Swift 호출은 상위 타입의 오버로드를 함께 보고 미확정 호출의 원문 줄을 남긴다", async t => {
+  const { project } = await makeWorkspace(t);
+  const original = callEvidenceSources().get("Controllers/Inheritance.swift");
+  await writeFile(join(project, "Inheritance.swift"), original);
+  await writeFile(join(project, "Delivery.swift"), `
+class DeliveryBase {
+    func prepare(id: Int) {}
+    private func submit(_ id: Int) {}
+    func finish(_ id: Int) {}
+}
+class DeliveryMiddle: DeliveryBase {}
+`);
+  await writeFile(join(project, "Queue.swift"), `class Queue: DeliveryMiddle {
+    func prepare(label: String) {}
+    func submit(_ title: String) {}
+    func finish(_ title: String) {}
+    func send() {
+        prepare(id: 1)
+        submit("photo")
+        finish(1)
+    }
+}
+typealias DeliveryAlias = DeliveryBase
+class AliasedQueue: DeliveryAlias {
+    func finish(_ title: String) {}
+    func sendAliased() {
+        finish(1)
+    }
+}
+`);
+
+  const graph = await analyzeSwift(project);
+  const callsFrom = caller => graph.relations.filter(edge => edge.from === caller.id && edge.kind === "calls");
+  const unresolvedFrom = caller => graph.unresolvedSites.filter(site => site.caller === caller.id);
+  const run = graph.nodes.find(node => node.label === "run()");
+  assert.deepEqual(callsFrom(run), []);
+  assert.deepEqual(unresolvedFrom(run), [{ caller: run.id, path: "Inheritance.swift", line: 15, label: "self.deliver" }]);
+  const send = graph.nodes.find(node => node.label === "send()");
+  const inherited = graph.nodes.find(node => node.label === "prepare(id:)" && node.path === "Delivery.swift");
+  const own = graph.nodes.find(node => node.label === "submit(_:)" && node.path === "Queue.swift");
+  assert.deepEqual(callsFrom(send), [
+    { from: send.id, to: inherited.id, kind: "calls", path: "Queue.swift", line: 6 },
+    { from: send.id, to: own.id, kind: "calls", path: "Queue.swift", line: 7 },
+  ]);
+  assert.deepEqual(unresolvedFrom(send), [{ caller: send.id, path: "Queue.swift", line: 8, label: "finish" }]);
+  const sendAliased = graph.nodes.find(node => node.label === "sendAliased()");
+  assert.deepEqual(callsFrom(sendAliased), []);
+  assert.deepEqual(unresolvedFrom(sendAliased), [{ caller: sendAliased.id, path: "Queue.swift", line: 15, label: "finish" }]);
+});
 
 test("Swift 확장과 클로저는 소유 타입이 확인된 호출만 연결하고 이전 게시본에 원문 근거를 추가한다", { timeout: 20_000 }, async t => {
   const { project } = await makeWorkspace(t);
@@ -417,12 +488,22 @@ test("파일 함수 목록과 호출 근거가 원문 창, 방문 이력 및 새
   await page.goto(server.url);
   const map = page.getByRole("region", { name: "코드 그래프" });
   await map.getByRole("button", { name: "Controllers", exact: true }).click();
-  await map.getByRole("button", { name: "Sender.swift", exact: true }).click();
   const dialog = page.getByRole("dialog", { name: "코드 원문" });
   const navigation = dialog.locator("#node-source-navigation");
   const mark = dialog.locator(".node-source-review-line");
   const location = dialog.locator("#node-source-location");
   const close = dialog.getByRole("button", { name: "코드 창 닫기" });
+  await map.getByRole("button", { name: "Inheritance.swift", exact: true }).click();
+  await navigation.getByText(/^함수 \d+개$/).click();
+  await navigation.getByRole("button", { name: /^run\(\) \/ / }).click();
+  await navigation.getByText("대상 미확정", { exact: true }).waitFor();
+  await navigation.getByRole("button", { name: "self.deliver 호출 근거 15행", exact: true }).click();
+  await mark.getByText("15", { exact: true }).waitFor();
+  assert.match(await dialog.locator("#node-source-code").textContent(), /self\.deliver\(1\)/);
+  assert.match(await location.textContent(), /Inheritance\.swift:14/);
+  assert.equal(await navigation.getByRole("button", { name: "deliver(_:)", exact: true }).count(), 0);
+  await close.click();
+  await map.getByRole("button", { name: "Sender.swift", exact: true }).click();
   assert.equal(await map.getByRole("button", { name: "confirm()", exact: true }).count(), 0);
   await navigation.getByText(/^함수 \d+개$/).click();
   await navigation.getByRole("button", { name: /^confirm\(\) \/ / }).click();

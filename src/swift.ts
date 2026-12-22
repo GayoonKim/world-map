@@ -117,12 +117,14 @@ export interface SwiftFileFacts extends Graph {
   foundationShadows?: FoundationShadow[];
   analysisVersion?: number;
   localTypes?: string[];
+  classInheritance?: { type: string; superclass?: string | null }[];
+  typeAliases?: { name: string; fileOnly: boolean }[];
   ownerMemberNames?: { owner: string; name: string }[];
   unparsedSites?: UnresolvedCallSite[];
   unresolvedSites?: UnresolvedCallSite[];
 }
 
-const swiftAnalysisVersion = 3;
+const swiftAnalysisVersion = 4;
 
 export interface SwiftSnapshot {
   files: SwiftFileFacts[];
@@ -422,10 +424,13 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
   const http: SwiftHttpFact[] = [];
   const shadows: FoundationShadow[] = [];
   const localTypes: string[] = [];
+  const classInheritance: NonNullable<SwiftFileFacts["classInheritance"]> = [];
+  const typeAliases: NonNullable<SwiftFileFacts["typeAliases"]> = [];
   const ownerMemberNames: NonNullable<SwiftFileFacts["ownerMemberNames"]> = [];
   const unparsedSites: UnresolvedCallSite[] = [];
   const graph: SwiftFileFacts = { ...emptyGraph(), path, digest, analysisVersion: swiftAnalysisVersion,
-    calls: [], declarations: [], ambiguousMembers, http, foundationShadows: shadows, localTypes, ownerMemberNames, unparsedSites };
+    calls: [], declarations: [], ambiguousMembers, http, foundationShadows: shadows,
+    localTypes, classInheritance, typeAliases, ownerMemberNames, unparsedSites };
   const nodeIds = new Map<string, number>();
 
   function addNode(node: CodeNode, parent?: CodeNode): void {
@@ -444,6 +449,10 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
     const fileMembers = children(tree.rootNode);
     const hasFoundation = fileMembers.some(member => member.type === "import_declaration" && /^import\s+Foundation$/.test(member.text));
     shadows.push(...declarationShadows(fileMembers));
+    for (const alias of children(tree.rootNode, "typealias_declaration")) {
+      const name = alias.childForFieldName("name");
+      if (name) typeAliases.push({ name: name.text, fileOnly: fileOnlyDeclaration(alias) });
+    }
     const httpEnabled = hasFoundation && !tree.rootNode.hasError;
     for (const type of children(tree.rootNode, "class_declaration")) {
       const name = type.childForFieldName("name");
@@ -478,6 +487,13 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
       if (!identity.extension) {
         addNode(typeNode, file);
         if (fileOnlyDeclaration(type)) localTypes.push(typeNode.id);
+        if (kind === "class") {
+          const inherited = children(type, "inheritance_specifier")[0];
+          const reference = inherited?.childForFieldName("inherits_from");
+          const identifiers = reference?.type === "user_type" ? children(reference, "type_identifier") : [];
+          const superclass = identifiers.length === 1 && !inherited?.hasError ? identifiers[0].text : null;
+          classInheritance.push(inherited ? { type: typeNode.id, superclass } : { type: typeNode.id });
+        }
       }
       for (const method of children(body, "function_declaration")) {
         const methodBody = method.childForFieldName("body");
@@ -718,9 +734,17 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolved
   const declarations = new Map<string, Declaration[]>();
   const topLevelTypes = new Map<string, CodeNode[]>();
   const localTypes = new Set(snapshot.files.flatMap(file => file.localTypes ?? []));
+  const superclasses = new Map(snapshot.files.flatMap(file => (file.classInheritance ?? [])
+    .map(({ type, superclass }) => [type, superclass] as const)));
+  const typeAliases = new Map<string, Set<string>>();
   const memberNames = new Map<string, Set<string>>();
   const ambiguousMembers = new Map<string, Set<string>>();
   for (const file of snapshot.files) {
+    for (const alias of file.typeAliases ?? []) {
+      const paths = typeAliases.get(alias.name) ?? new Set<string>();
+      paths.add(alias.fileOnly ? file.path : "");
+      typeAliases.set(alias.name, paths);
+    }
     for (const member of file.ownerMemberNames ?? []) {
       const names = memberNames.get(member.owner) ?? new Set<string>();
       names.add(member.name);
@@ -755,6 +779,26 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolved
     if (types?.length === 1 && (!localTypes.has(types[0].id) || types[0].path === declaration.node.path)) return types[0];
   }
 
+  function inheritance(type: CodeNode): CodeNode[] | undefined {
+    const types: CodeNode[] = [];
+    const visited = new Set<string>();
+    let current = type;
+    while (true) {
+      if (visited.has(current.id)) return;
+      visited.add(current.id);
+      types.push(current);
+      const name = superclasses.get(current.id);
+      if (name === undefined) return types;
+      if (name === null) return;
+      const aliases = typeAliases.get(name);
+      if (aliases?.has("") || aliases?.has(current.path)) return;
+      const visible = (topLevelTypes.get(name) ?? []).filter(parent => !localTypes.has(parent.id) || parent.path === current.path);
+      if (!visible.some(parent => superclasses.has(parent.id))) return types;
+      if (visible.length !== 1) return;
+      current = visible[0];
+    }
+  }
+
   function unresolved(call: Call): void {
     graph.unresolvedCalls++;
     graph.unresolvedSites.push({ caller: call.caller.node.id, path: call.caller.node.path, line: call.line,
@@ -764,23 +808,27 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolved
   for (const call of snapshot.files.flatMap((file) => file.calls)) {
     const name = call.signature.slice(0, call.signature.indexOf("("));
     const callerOwner = owner(call.caller);
-    if (memberNames.get(call.caller.type.label)?.has(unescapeIdentifier(call.qualifier ?? name)) ||
-        ambiguousMembers.get(call.qualifier ?? call.caller.type.label)?.has(name) ||
+    const types = call.qualifier ? topLevelTypes.get(call.qualifier) : undefined;
+    const targetOwner = call.qualifier ? types?.length === 1 ? types[0] : undefined : callerOwner;
+    const callerTypes = callerOwner ? inheritance(callerOwner) : [call.caller.type];
+    const targetTypes = targetOwner === callerOwner ? callerTypes : targetOwner && inheritance(targetOwner);
+    if (!callerTypes || !targetTypes || !targetOwner || (localTypes.has(targetOwner.id) && targetOwner.path !== call.caller.node.path) ||
+        callerTypes.some(type => memberNames.get(type.label)?.has(unescapeIdentifier(call.qualifier ?? name))) ||
+        targetTypes.some(type => ambiguousMembers.get(type.label)?.has(name)) ||
         (call.callback?.enumName && call.callback.caseName && ambiguousMembers.get(call.callback.enumName)?.has(call.callback.caseName))) {
       unresolved(call);
       continue;
     }
-    const types = call.qualifier ? topLevelTypes.get(call.qualifier) : undefined;
-    const targetOwner = call.qualifier ? types?.length === 1 ? types[0] : undefined : callerOwner;
-    const methodCandidates = declarations.get(call.signature) ?? [];
+    const methodCandidates = (declarations.get(call.signature) ?? []).filter(candidate =>
+      !candidate.filePrivate || candidate.node.path === call.caller.node.path);
     // 모듈이나 파일 범위를 확정할 수 없는 확장이 같은 서명에 영향을 주면 대상 선택을 보류한다.
     const uncertain = methodCandidates.some(candidate => candidate.extensionMember && !owner(candidate) &&
-      candidate.type.label === targetOwner?.label && (!candidate.filePrivate || candidate.node.path === call.caller.node.path));
-    const candidates = uncertain || !targetOwner || (localTypes.has(targetOwner.id) && targetOwner.path !== call.caller.node.path)
-      ? [] : methodCandidates.filter((candidate) => {
-      if (candidate.filePrivate && candidate.node.path !== call.caller.node.path) return false;
-      if (candidate.privateMember && callerOwner?.id !== targetOwner.id) return false;
-      return owner(candidate)?.id === targetOwner.id && (!(call.qualifier || call.caller.staticMember) || candidate.staticMember);
+      targetTypes.some(type => type.label === candidate.type.label));
+    const candidates = uncertain ? [] : methodCandidates.filter(candidate => {
+      const candidateOwner = owner(candidate);
+      if (!candidateOwner || (candidate.privateMember && callerOwner?.id !== candidateOwner.id)) return false;
+      return targetTypes.some(type => type.id === candidateOwner.id) &&
+        (!(call.qualifier || call.caller.staticMember) || candidate.staticMember);
     });
     if (candidates.length === 1) {
       graph.relations.push({ from: call.caller.node.id, to: candidates[0].node.id,
