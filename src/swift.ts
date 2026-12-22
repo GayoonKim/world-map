@@ -125,7 +125,7 @@ export interface SwiftFileFacts extends Graph {
   unresolvedSites?: UnresolvedCallSite[];
 }
 
-export const swiftAnalysisVersion = 6;
+export const swiftAnalysisVersion = 7;
 
 export interface SwiftSnapshot {
   files: SwiftFileFacts[];
@@ -356,10 +356,14 @@ function unescapeIdentifier(name: string): string {
   return name.replace(/^`([^`]+)`$/, "$1");
 }
 
-function fileOnlyDeclaration(node: SyntaxNode): boolean {
+function declarationVisibility(node: SyntaxNode): string | undefined {
   const modifiers = children(node, "modifiers")[0];
-  return Boolean(modifiers && children(modifiers, "visibility_modifier").some(modifier =>
-    modifier.text === "private" || modifier.text === "fileprivate"));
+  return modifiers && children(modifiers, "visibility_modifier").find(modifier =>
+    modifier.text === "private" || modifier.text === "fileprivate")?.text;
+}
+
+function fileOnlyDeclaration(node: SyntaxNode): boolean {
+  return Boolean(declarationVisibility(node));
 }
 
 function extensionOverloads(body: SyntaxNode, fileOnly: boolean): FoundationShadow[] {
@@ -514,6 +518,7 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
           classInheritance.push(inherited ? { type: typeNode.id, superclass } : { type: typeNode.id });
         }
       }
+      const fileOnlyType = fileOnlyDeclaration(type);
       for (const method of children(body, "function_declaration")) {
         const methodBody = method.childForFieldName("body");
         const declared = swiftMethod(path, identity.name, method);
@@ -524,8 +529,8 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
             parameters.some(parameter => parameter.text.trimEnd().endsWith("...")))) {
           ambiguousMembers.push({ owner: name.text, name: methodName.text });
         }
-        const { modifiers, staticMember, key, id } = declared;
-        const typeModifiers = children(type, "modifiers")[0]?.text ?? "";
+        const { staticMember, key, id } = declared;
+        const visibility = declarationVisibility(method);
         const node: CodeNode = {
           id,
           kind: "function", label: key, path, line: location(method),
@@ -533,8 +538,8 @@ function extractFile(parser: SwiftParser, path: string, text: string, digest: st
         addNode(node, identity.extension ? file : typeNode);
         const declaration: Declaration = {
           node, type: typeNode, staticMember,
-          filePrivate: /\b(?:private|fileprivate)\b/.test(modifiers + " " + typeModifiers),
-          privateMember: /\bprivate\b/.test(modifiers),
+          filePrivate: fileOnlyType || Boolean(visibility),
+          privateMember: visibility === "private",
           extensionMember: identity.extension,
         };
         if (!method.hasError) graph.declarations.push(declaration);
@@ -569,16 +574,16 @@ function swiftMethod(path: string, owner: string, method: SyntaxNode) {
   const parameters = children(method, "parameter");
   const key = declarationSignature(name, parameters);
   const modifierList = children(method, "modifiers")[0];
-  const modifiers = modifierList?.text ?? "";
-  const staticModifier = /\bstatic\b/.test(modifiers);
-  const classModifier = method.children.some(child => child?.type === "class") ||
-    Boolean(modifierList && children(modifierList, "property_modifier").some(modifier => modifier.text === "class"));
+  const staticMember = method.children.some(child => child?.type === "class") ||
+    Boolean(modifierList && children(modifierList, "property_modifier").some(modifier =>
+      modifier.text === "static" || modifier.text === "class"));
   const parameterTypes = parameters.map(parameter =>
     children(parameter).filter(item => item.type !== "simple_identifier").map(item => item.text.replace(/\s/g, "")),
   );
-  // class func에도 게시된 함수 ID를 그대로 사용한다.
-  const id = JSON.stringify(["function", path, owner, staticModifier, key, parameterTypes]);
-  return { key, modifiers, staticMember: staticModifier || classModifier, id };
+  // 기존 게시본의 함수 ID는 특성을 포함한 수식어 전체 텍스트에서 static을 찾는다.
+  const publishedStatic = /\bstatic\b/.test(modifierList?.text ?? "");
+  const id = JSON.stringify(["function", path, owner, publishedStatic, key, parameterTypes]);
+  return { key, staticMember, id };
 }
 
 function returnedCallbacks(method: SyntaxNode, statement: SyntaxNode, fileMembers: SyntaxNode[]) {

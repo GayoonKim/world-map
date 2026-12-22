@@ -470,18 +470,21 @@ test("Swift 상속 호출은 프로토콜과 타입 별칭 확장, 파일 범위
   }
 });
 
-test("Swift 타입 메서드는 상속된 static과 class 오버로드를 함께 확인한다", async t => {
+test("Swift는 상속된 static과 class 오버로드를 확인하고 특성 문자열을 수식어로 보지 않는다", async t => {
   const { project } = await makeWorkspace(t);
-  await writeFile(join(project, "TypeMethods.swift"), `class Parent {}
+  await writeFile(join(project, "TypeMethods.swift"), `class Parent { func resend(_ text: String) {} }
 private extension Parent { static func deliver(_ text: String) {} }
 class Child: Parent {
     class func deliver(_ count: Int) {}
     class func available() {}
+    @available(*, deprecated, message: "static private")
+    func resend(_ count: Int) {}
 }
 extension Child {
     func run() {
         Child.deliver(1)
         Child.available()
+        self.resend(1)
     }
 }
 `);
@@ -489,9 +492,10 @@ extension Child {
   const caller = graph.nodes.find(node => node.label === "run()");
   const available = graph.nodes.find(node => node.label === "available()");
   assert.deepEqual(graph.relations.filter(edge => edge.from === caller.id && edge.kind === "calls"),
-    [{ from: caller.id, to: available.id, kind: "calls", path: "TypeMethods.swift", line: 10 }]);
+    [{ from: caller.id, to: available.id, kind: "calls", path: "TypeMethods.swift", line: 12 }]);
   assert.deepEqual(graph.unresolvedSites.filter(site => site.caller === caller.id),
-    [{ caller: caller.id, path: "TypeMethods.swift", line: 9, label: "Child.deliver" }]);
+    [{ caller: caller.id, path: "TypeMethods.swift", line: 11, label: "Child.deliver" },
+      { caller: caller.id, path: "TypeMethods.swift", line: 13, label: "self.resend" }]);
 });
 
 test("Swift 확장과 클로저는 소유 타입이 확인된 호출만 연결하고 이전 게시본에 원문 근거를 추가한다", { timeout: 20_000 }, async t => {
