@@ -125,7 +125,7 @@ export interface SwiftFileFacts extends Graph {
   unresolvedSites?: UnresolvedCallSite[];
 }
 
-const swiftAnalysisVersion = 5;
+export const swiftAnalysisVersion = 6;
 
 export interface SwiftSnapshot {
   files: SwiftFileFacts[];
@@ -568,12 +568,17 @@ function swiftMethod(path: string, owner: string, method: SyntaxNode) {
   if (!name || !method.childForFieldName("body")) return;
   const parameters = children(method, "parameter");
   const key = declarationSignature(name, parameters);
-  const modifiers = children(method, "modifiers")[0]?.text ?? "";
-  const staticMember = /\bstatic\b/.test(modifiers);
+  const modifierList = children(method, "modifiers")[0];
+  const modifiers = modifierList?.text ?? "";
+  const staticModifier = /\bstatic\b/.test(modifiers);
+  const classModifier = method.children.some(child => child?.type === "class") ||
+    Boolean(modifierList && children(modifierList, "property_modifier").some(modifier => modifier.text === "class"));
   const parameterTypes = parameters.map(parameter =>
     children(parameter).filter(item => item.type !== "simple_identifier").map(item => item.text.replace(/\s/g, "")),
   );
-  return { key, modifiers, staticMember, id: JSON.stringify(["function", path, owner, staticMember, key, parameterTypes]) };
+  // class func에도 게시된 함수 ID를 그대로 사용한다.
+  const id = JSON.stringify(["function", path, owner, staticModifier, key, parameterTypes]);
+  return { key, modifiers, staticMember: staticModifier || classModifier, id };
 }
 
 function returnedCallbacks(method: SyntaxNode, statement: SyntaxNode, fileMembers: SyntaxNode[]) {
@@ -866,8 +871,9 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolved
       unresolved(call);
       continue;
     }
+    const typeCall = Boolean(call.qualifier || call.caller.staticMember);
     const methodCandidates = (declarations.get(call.signature) ?? []).filter(candidate =>
-      !candidate.filePrivate || candidate.node.path === call.caller.node.path);
+      candidate.staticMember === typeCall && (!candidate.filePrivate || candidate.node.path === call.caller.node.path));
     // 모듈이나 파일 범위를 확정할 수 없는 확장이 같은 서명에 영향을 주면 대상 선택을 보류한다.
     const targetIds = new Set(targetTypes.map(type => type.id));
     const uncertain = methodCandidates.some(candidate => {
@@ -878,8 +884,7 @@ export function resolveSwiftGraph(snapshot: SwiftSnapshot): Graph & { unresolved
     const candidates = uncertain ? [] : methodCandidates.filter(candidate => {
       const candidateOwner = owner(candidate);
       if (!candidateOwner || (candidate.privateMember && callerOwner?.id !== candidateOwner.id)) return false;
-      return targetIds.has(candidateOwner.id) &&
-        (!(call.qualifier || call.caller.staticMember) || candidate.staticMember);
+      return targetIds.has(candidateOwner.id);
     });
     if (candidates.length === 1) {
       graph.relations.push({ from: call.caller.node.id, to: candidates[0].node.id,

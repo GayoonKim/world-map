@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { assertCopyBasis, readPublishedSource, readGraph, readSourceSnapshot, readSwiftRulePaths, writeGraph, type SourceSnapshot } from "./database.js";
 import { prepareReplica } from "./replica.js";
 import { discoverSources, isAnalyzedSource, isScriptSource, isTypeScriptSource, readScopedSource, readSource } from "./sources.js";
-import { collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph } from "./swift.js";
+import { collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph, swiftAnalysisVersion } from "./swift.js";
 import type { AnalysisRequest, AnalysisResult, Graph, PublishedSource, UnresolvedCallSite } from "./graph.js";
 
 const httpFileId = (path: string) => "http-file:" + path;
@@ -41,7 +41,8 @@ async function assembleGraph(
   const previousGraph = previous ? await readGraph(databasePath) : undefined;
   if (!scriptFiles.length) return { graph, previousGraph, additionalParsedFiles: 0 };
 
-  if (previous && previousGraph && previous.httpFiles.length === scriptFiles.length &&
+  if (previous && previousGraph && previous.files.every(file => file.analysisVersion === swiftAnalysisVersion) &&
+      previous.httpFiles.length === scriptFiles.length &&
       scriptFiles.every(({ path, digest }, i) =>
         path === previous.httpFiles[i].path && digest === previous.httpFiles[i].digest)) {
     graph.nodes = graph.nodes.concat(previousGraph.nodes.filter(node => node.kind === "function" && isScriptSource(node.path)));
