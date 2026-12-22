@@ -1,14 +1,13 @@
 name: CI
 
 on:
-  pull_request:
-    branches: [main]
+  workflow_dispatch:
 
 permissions:
   contents: read
 
 concurrency:
-  group: world-map-ci-${{ github.event.pull_request.number }}
+  group: world-map-ci-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
