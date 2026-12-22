@@ -58,11 +58,18 @@
             <h2 id="map-flow-title"></h2>
             <p id="map-flow-boundary" hidden>일부 연결을 확인할 수 없습니다.</p>
           </div>
+          <nav id="map-folder-path" aria-label="지도 폴더 경로" hidden></nav>
           <div class="map-toolbar">
-            <div id="map-view-controls" class="map-view-controls" role="group" aria-label="그래프 확대와 축소">
-              <button id="zoom-map-out" type="button" aria-label="축소">−</button>
-              <button id="zoom-map-in" type="button" aria-label="확대">+</button>
-              <button id="reset-map-view" type="button">초기화</button>
+            <div id="map-view-controls" class="map-view-controls">
+              <div class="map-history-controls" role="group" aria-label="지도 방문 이력">
+                <button id="map-back" type="button" aria-label="뒤로 가기" title="뒤로 가기" disabled>←</button>
+                <button id="map-forward" type="button" aria-label="앞으로 가기" title="앞으로 가기" disabled>→</button>
+              </div>
+              <div class="map-zoom-controls" role="group" aria-label="그래프 확대와 축소">
+                <button id="zoom-map-out" type="button" aria-label="축소">−</button>
+                <button id="zoom-map-in" type="button" aria-label="확대">+</button>
+                <button id="reset-map-view" type="button">초기화</button>
+              </div>
             </div>
             <button id="clear-map-focus" type="button" hidden>선택 해제</button>
           </div>
@@ -81,6 +88,7 @@
             </header>
             <span id="node-source-spinner" class="task-spinner" aria-hidden="true" hidden></span>
             <p id="node-source-message" class="message" role="status"></p>
+            <div id="node-source-navigation" class="node-source-navigation"></div>
             <div id="node-source-body" class="node-source-body" role="region" aria-label="소스 코드" tabindex="0" hidden>
               <pre id="node-source-lines" class="node-source-lines" aria-hidden="true"></pre>
               <pre><code id="node-source-code"></code></pre>

@@ -55,6 +55,7 @@ const staticFiles = new Map([
   ["/", [new URL("../web/index.html", import.meta.url), "text/html; charset=utf-8"]],
   ["/style.css", [new URL("../web/style.css", import.meta.url), "text/css; charset=utf-8"]],
   ["/browser.js", [new URL("./browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/file-tree-browser.js", [new URL("./file-tree-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/world-map-browser.js", [new URL("./world-map-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/source-window-browser.js", [new URL("./source-window-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/source-prism.js", [new URL("./source-prism.js", import.meta.url), "text/javascript; charset=utf-8"]],
@@ -120,7 +121,7 @@ type Registration = Awaited<ReturnType<typeof registeredRepositories>>;
 
 function loadRegistration(registration: Registration): void {
   for (const [id, item] of registration) {
-    const entry = repositoryEntry({ id, path: item.path, status: "pending" });
+    const entry = repositoryEntry({ id, path: item.path, mapExpandedPaths: item.mapExpandedPaths, status: "pending" });
     entry.remote = item.remote;
     repositories.set(id, entry);
   }
@@ -143,7 +144,8 @@ async function repositoryRoot(input: string): Promise<string> {
 async function persist(repository: Entry, latest: Registration): Promise<void> {
   const temporary = join(config, `repository-${randomUUID()}.tmp`);
   try {
-    latest.set(repository.state.id, { path: repository.state.path, remote: repository.remote });
+    latest.set(repository.state.id, { path: repository.state.path, remote: repository.remote,
+      mapExpandedPaths: repository.state.mapExpandedPaths });
     const records = Array.from(latest, ([id, record]) => ({ id, ...record }));
     const registration = records.length === 1 ? records[0] : { repositories: records };
     await writeFile(temporary, JSON.stringify(registration) + "\n", { flag: "wx", mode: 0o600 });
@@ -174,7 +176,8 @@ async function saveRegistration(path: string, latest: Registration, branch?: str
   const saved = Array.from(latest).find(([, entry]) => entry.path === path);
   const id = saved?.[0] ?? randomUUID();
   const live = repositories.get(id);
-  const repository = live ?? repositoryEntry({ id, path, status: "pending" });
+  const mapExpandedPaths = saved?.[1].mapExpandedPaths;
+  const repository = live ?? repositoryEntry({ id, path, mapExpandedPaths, status: "pending" });
   let remote = saved?.[1].remote;
   if (branch) {
     if (repository.syncing) throw new RequestError(409, "현재 저장소의 갱신이 끝난 뒤 기준 브랜치를 지정해 주세요.");
@@ -183,7 +186,7 @@ async function saveRegistration(path: string, latest: Registration, branch?: str
     if (!name) throw new RequestError(400, "지도용 폴더의 origin에 GitHub 저장소를 지정해 주세요.");
     remote = { repository: name, branch };
   }
-  if (branch || !saved) await persist({ ...repository, remote }, latest);
+  if (branch || !saved) await persist({ ...repository, state: { ...repository.state, mapExpandedPaths }, remote }, latest);
   repository.remote = remote;
   repositories.set(id, repository);
   if (saved && !live) begin(repository);

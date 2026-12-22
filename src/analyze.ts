@@ -3,12 +3,12 @@ import { createHash } from "node:crypto";
 import { assertCopyBasis, readPublishedSource, readGraph, readSourceSnapshot, readSwiftRulePaths, writeGraph, type SourceSnapshot } from "./database.js";
 import { prepareReplica } from "./replica.js";
 import { discoverSources, isAnalyzedSource, isScriptSource, isTypeScriptSource, readScopedSource, readSource } from "./sources.js";
-import { collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph } from "./swift.js";
-import type { AnalysisRequest, AnalysisResult, Graph, SourceExcerpt } from "./graph.js";
+import { collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph, swiftAnalysisVersion } from "./swift.js";
+import type { AnalysisRequest, AnalysisResult, Graph, PublishedSource, UnresolvedCallSite } from "./graph.js";
 
 const httpFileId = (path: string) => "http-file:" + path;
 
-function resolveGraph(snapshot: SourceSnapshot): Graph {
+function resolveGraph(snapshot: SourceSnapshot): Graph & { unresolvedSites: UnresolvedCallSite[] } {
   const graph = resolveSwiftGraph(snapshot);
   graph.http = [...(graph.http ?? []), ...snapshot.httpFiles.flatMap((file) => file.facts)];
   for (const file of snapshot.httpFiles) {
@@ -17,7 +17,9 @@ function resolveGraph(snapshot: SourceSnapshot): Graph {
   return graph;
 }
 
-async function readNodeSource(request: Extract<AnalysisRequest, { mode: "source" }>): Promise<SourceExcerpt | "missing" | null> {
+async function readNodeSource(request: Extract<AnalysisRequest, { mode: "source" }>): Promise<
+  Omit<PublishedSource, "publication" | "node"> | "missing" | null
+> {
   const published = await readPublishedSource(request.databasePath, request.target);
   if (!published?.digest) return "missing";
   const { node, digest, previousRulePaths } = published;
@@ -27,21 +29,20 @@ async function readNodeSource(request: Extract<AnalysisRequest, { mode: "source"
   const declaration = isScriptSource(node.path)
     ? (await import("./typescript.js")).readScriptDeclaration(source, node)
     : await readSwiftDeclaration(source, node);
-  return declaration ? { path: node.path, ...declaration } : "missing";
+  return declaration ? { path: node.path, ...declaration, unresolvedSites: published.unresolvedSites } : "missing";
 }
 
 async function assembleGraph(
   databasePath: string, sourcePath: string, approvedSources: Map<string, string>,
   snapshot: SourceSnapshot, previous: SourceSnapshot | undefined, changedSources: Map<string, string>,
-): Promise<{ graph: Graph; previousGraph?: Graph; additionalParsedFiles: number }> {
+): Promise<{ graph: ReturnType<typeof resolveGraph>; previousGraph?: Graph; additionalParsedFiles: number }> {
   const graph = resolveGraph(snapshot);
   const scriptFiles = snapshot.httpFiles;
-  const previousGraph = previous
-    ? previous.httpFiles.length ? await readGraph(databasePath) : resolveGraph(previous)
-    : undefined;
+  const previousGraph = previous ? await readGraph(databasePath) : undefined;
   if (!scriptFiles.length) return { graph, previousGraph, additionalParsedFiles: 0 };
 
-  if (previous && previousGraph && previous.httpFiles.length === scriptFiles.length &&
+  if (previous && previousGraph && previous.files.every(file => file.analysisVersion === swiftAnalysisVersion) &&
+      previous.httpFiles.length === scriptFiles.length &&
       scriptFiles.every(({ path, digest }, i) =>
         path === previous.httpFiles[i].path && digest === previous.httpFiles[i].digest)) {
     graph.nodes = graph.nodes.concat(previousGraph.nodes.filter(node => node.kind === "function" && isScriptSource(node.path)));
@@ -105,7 +106,17 @@ process.once("message", async (request: AnalysisRequest) => {
       const { graph, previousGraph, additionalParsedFiles } = await assembleGraph(
         databasePath, sourcePath, sources.files, snapshot, previous, http.changedSources,
       );
-      await writeGraph(databasePath, graph, snapshot, previous && previousGraph && { graph: previousGraph, snapshot: previous });
+      const evidence = new Map<string, UnresolvedCallSite[]>();
+      for (const site of graph.unresolvedSites) {
+        const sites = evidence.get(site.path) ?? [];
+        sites.push(site);
+        evidence.set(site.path, sites);
+      }
+      const published = { ...snapshot, files: snapshot.files.map(file => {
+        const unresolvedSites = evidence.get(file.path);
+        return JSON.stringify(unresolvedSites) === JSON.stringify(file.unresolvedSites) ? file : { ...file, unresolvedSites };
+      }) };
+      await writeGraph(databasePath, graph, published, previous && previousGraph && { graph: previousGraph, snapshot: previous });
       parsedFiles += additionalParsedFiles;
     }
     result = { analysisId, ok: true, changed, parsedFiles, replication, ruleInputs: sources.ruleInputs };

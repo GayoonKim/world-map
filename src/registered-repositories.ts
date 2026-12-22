@@ -3,8 +3,10 @@ import { lstat, open, realpath } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { git, validBranch, validRepository, type RemoteBranch } from "./remote-sync.js";
 
-export async function registeredRepositories(path: string): Promise<Map<string, { path: string; remote?: RemoteBranch }>> {
-  const repositories = new Map<string, { path: string; remote?: RemoteBranch }>();
+type RegisteredRepository = { path: string; remote?: RemoteBranch; mapExpandedPaths?: string[] };
+
+export async function registeredRepositories(path: string): Promise<Map<string, RegisteredRepository>> {
+  const repositories = new Map<string, RegisteredRepository>();
   try {
     const handle = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
     try {
@@ -22,7 +24,10 @@ export async function registeredRepositories(path: string): Promise<Map<string, 
           if (!validRepository(item.remote?.repository) || !validBranch(item.remote?.branch)) throw new Error();
           remote = { repository: item.remote.repository.toLowerCase(), branch: item.remote.branch };
         }
-        repositories.set(item.id, { path: item.path, remote });
+        const mapExpandedPaths = Array.isArray(item.mapExpandedPaths) ? [...new Set<string>(
+          item.mapExpandedPaths.filter((path: unknown): path is string => typeof path === "string" &&
+            path.split("/").every(part => part !== "" && part !== "." && part !== "..")))] : undefined;
+        repositories.set(item.id, { path: item.path, remote, mapExpandedPaths });
         paths.add(item.path);
       }
     } finally { await handle.close(); }

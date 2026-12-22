@@ -55,14 +55,23 @@ export interface SourceExcerpt {
   text: string;
 }
 
+export interface UnresolvedCallSite {
+  caller: string;
+  path: string;
+  line: number;
+  label: string;
+}
+
 export interface PublishedSource extends SourceExcerpt {
   publication: string;
   node: string;
+  unresolvedSites?: UnresolvedCallSite[];
 }
 
 export interface RepositoryState {
   id: string;
   path: string;
+  mapExpandedPaths?: string[];
   status: "pending" | "analyzing" | "ready" | "failed";
   error?: string;
   watch?: { status: "interrupted" | "failed"; reason: string } | { status: "recovering" };
@@ -101,5 +110,5 @@ export interface Replication {
 
 export type AnalysisResult =
   | { analysisId: string; ok: true; changed: boolean; parsedFiles: number; replication?: Replication; ruleInputs?: AnalysisRuleInput[] }
-  | { analysisId: string; ok: true; source: SourceExcerpt | "missing" | null }
+  | { analysisId: string; ok: true; source: (SourceExcerpt & Pick<PublishedSource, "unresolvedSites">) | "missing" | null }
   | { analysisId: string; ok: false; error: string };
