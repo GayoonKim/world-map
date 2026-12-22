@@ -4,6 +4,7 @@ import { execFileSync } from "node:child_process";
 const [command, action, value, ...args] = process.argv.slice(2);
 const number = command === "api" ? process.argv.find(arg => arg.startsWith("number="))?.slice(7) : value;
 const path = process.env.TEST_PULLS;
+const repository = process.env.TEST_REPOSITORY ?? "worldmap-fixture/photos";
 const states = JSON.parse(readFileSync(path, "utf8"));
 const pull = states[number];
 const git = (...args) => execFileSync("git", ["--git-dir", process.env.TEST_REMOTE, ...args], { encoding: "utf8" }).trim();
@@ -26,7 +27,7 @@ if (command === "api" && batch) {
     const values = {};
     for (const [, alias, id] of items.matchAll(/(p\d+):pullRequest\(number:(\d+)\)/g)) {
       const state = states[id];
-      values[alias] = state ? { number: Number(id), url: "https://github.com/worldmap-fixture/photos/pull/" + id,
+      values[alias] = state ? { number: Number(id), url: "https://github.com/" + repository + "/pull/" + id,
         state: state.merged ? "MERGED" : "OPEN", mergedAt: state.merged ? "2026-01-01T00:00:00Z" : null,
         headRefOid: state.head, baseRefName: "main", mergeCommit: state.merged ? { oid: state.head } : null,
         reviewDecision: state.reviewDecision ?? "APPROVED" } : null;
@@ -38,7 +39,7 @@ if (command === "api" && batch) {
   process.exit(0);
 }
 if (!pull) process.exit(2);
-const url = "https://github.com/worldmap-fixture/photos/pull/" + number;
+const url = "https://github.com/" + repository + "/pull/" + number;
 if (command === "pr" && action === "view") {
   if (pull.merged && pull.postMergeViewFailures > 0) {
     pull.postMergeViewFailures--;
@@ -54,17 +55,17 @@ if (command === "pr" && action === "view") {
     baseRefName: "main", baseRefOid: git("rev-list", "--max-parents=0", "main"),
     baseRef: { name: "main", target: { oid: git("rev-parse", "main") } },
     mergeCommit: pull.merged ? { oid: pull.head } : null, reviewDecision: pull.reviewDecision ?? "APPROVED",
-    commits: { nodes: [{ commit: { oid: pull.head, statusCheckRollup: { state: pull.ci ?? (pull.checksFail ? "FAILURE" : "SUCCESS") } } }] },
+    commits: { nodes: [{ commit: { oid: pull.head, statusCheckRollup: pull.ci === null ? null : { state: pull.ci ?? (pull.checksFail ? "FAILURE" : "SUCCESS") } } }] },
   } } } }));
 } else if (command === "pr" && action === "checks") {
   if (pull.checksFail) process.exit(1);
-  if (pull.noRequiredChecks) {
-    console.error("no required checks reported on the 'feature' branch");
-    process.exit(1);
-  }
   if (pull.next) {
     pull.head = pull.next;
     writeFileSync(path, JSON.stringify(states));
+  }
+  if (pull.noRequiredChecks) {
+    console.error("no required checks reported on the 'feature' branch");
+    process.exit(1);
   }
 } else if (command === "pr" && action === "merge") {
   if (pull.merged || args[args.indexOf("--match-head-commit") + 1] !== pull.head) process.exit(1);

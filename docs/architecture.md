@@ -42,7 +42,19 @@ PR 없는 최상위 작업은 `read_task`의 `closureVersion`으로 `complete_lo
 
 단계별 PR 계획은 선택한 단계의 승인 버전과 전용 worktree를 사용합니다. PR 마무리는 승인된 계획과 변경별 PR 연결, PR의 기준을 다시 확인한 후 병합, 지도 반영과 정리를 이어갑니다. 병합 시도 전 실패한 작업은 최신 계획으로 다시 승인할 수 있습니다. `get_operation_status`로 같은 요청의 상태를 읽어 에이전트 대화에서 결과와 조치할 사항을 전달합니다. Codex에 연결한 World Map 탭은 별도 실행 카드 없이 지도와 작업 목록의 단계 상태를 갱신합니다. 실행 결과와 선택은 작업 폴더 밖에 저장합니다. 저장한 코드 흐름은 현재 지도에서 위치와 연결을 모두 확인할 수 있을 때 다시 표시합니다. [MCP 연결과 실행](../src/mcp-server.ts), [웹 탭 상태](../src/mcp-browser.ts)
 
-Codex에서 지도의 선택을 바꾸지 않고 단계별 PR을 검토할 때는 `read_task_pr`에 작업과 단계 ID를 지정합니다. 결과의 `finishTarget`은 현재 head의 CI, 담당자 검토 상태, 검토 기록, 등록 대상 브랜치와 준비된 Worktree가 일치할 때 반환합니다. `finish_pr`의 `target`을 `phase`로 지정하면 Codex 승인을 통해 그 단계의 PR을 실행합니다. 이전 화면 선택형 호출도 같은 병합 보호와 승인 head 확인을 사용합니다.
+Codex에서 지도의 선택을 바꾸지 않고 단계별 PR을 검토할 때는 `read_task_pr`에 작업과 단계 ID를 지정합니다. 최신 검사 근거, 담당자 리뷰 상태, 검토 기록, 대상 브랜치와 준비된 Worktree가 일치하면 `finishTarget`을 반환합니다. 반환된 대상을 `finish_pr`로 승인하면 그 단계의 PR을 마무리합니다.
+
+#### World Map 로컬 Mac 검사
+
+`GayoonKim/world-map`의 `main` 대상 PR은 GitHub가 최신 PR 커밋에 검사 결과가 없다고 확인한 경우 로컬 Mac 검사 기록을 사용할 수 있습니다. Mac에서 해당 PR의 최신 커밋을 체크아웃한 Worktree를 지정합니다.
+
+```sh
+world-map verify-pr --project /path/to/WorldMap --worktree /path/to/pr-worktree --pr 67
+```
+
+명령은 최신 PR 커밋을 임시 디렉터리에 펼쳐 `npm ci`와 `npm test`를 실행합니다. 전체 TAP 검사가 통과하면 프로젝트의 `.worldmap/local-pr-verification`에 PR 번호, head, 기준 브랜치와 커밋, 테스트 출력을 저장합니다. `read_task_pr`로 다시 조회하면 로컬 기록을 사용한 결과에 `verification: "local_mac"`이 표시됩니다. 이 호출이 반환한 `finishTarget` 전체를 사용해 승인합니다.
+
+World Map은 승인과 병합 직전에 같은 기록을 대조합니다. PR 커밋 또는 기준 브랜치의 커밋이 바뀌면 새 검사 기록이 필요합니다. 진행 중이거나 실패한 GitHub 검사는 기존 판정을 따릅니다. GitHub 필수 검사와 리뷰 승인, World Map의 최신 검토 기록은 병합 조건으로 적용됩니다.
 
 단계별 `integration`은 실제 병합 기록과 현재 계획에 필요한 PR을 대조합니다. 일부 PR만 병합됐거나 승인 head 또는 대상 브랜치가 어긋나면 `waiting` 상태입니다. 필수 PR 각각의 실제 병합 SHA와 등록 브랜치가 일치하면 `confirmed`를 반환합니다. 지도 공개와 작업 공간 정리는 그 이후에도 진행될 수 있습니다. PR 상태 재확인은 10초 간격의 기존 공유 대기열을 사용합니다. [단계별 병합 근거](../src/pr-integration.ts)
 

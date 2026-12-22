@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { cleanBranch, finishPull, git, mergedPull, PullQueryError, validRepository, type MergedPull } from "./remote-sync.js";
 import { currentPull, matchesPull } from "./pr-review.js";
+import { requirePhaseVerification } from "./local-pr-verification.js";
 import { openTaskCatalog, type CompletionPlan } from "./tasks.js";
 import { workspacePreparation } from "./workspace-preparation.js";
 import { registeredRepositories, verifyWorktree } from "./registered-repositories.js";
@@ -60,6 +61,7 @@ type FinishApproval = {
   baseRef: string;
   resumeOnly?: boolean;
   codexNamedPhase?: boolean;
+  localVerification?: string;
   pendingPull?: (ref: FinishTarget["target"], branch: string) => Promise<MergedPull | undefined>;
   completed(result: FinishRecord): Promise<void>;
 };
@@ -192,8 +194,7 @@ export async function executeFinishPr(input: FinishTarget, approval?: FinishAppr
               (approval && current.base !== approval.base)) {
             throw new Error("승인한 커밋 또는 대상 브랜치가 바뀌었습니다. 최신 PR을 다시 검토해 주세요.");
           }
-          if (approval?.codexNamedPhase && (current.checks !== "success" || current.reviewDecision === "CHANGES_REQUESTED" ||
-              current.reviewDecision === "REVIEW_REQUIRED")) throw new Error("최신 필수 CI 통과와 필요한 리뷰 승인을 확인해 주세요.");
+          if (approval?.codexNamedPhase) await requirePhaseVerification(config, target, current, approval.localVerification);
           const review = await catalog.review(task.key, id, target);
           if (!review || review.review.status !== "pass" || !matchesPull(review.review, current) ||
               (await preparation.view(review.prepared)).status !== "ready") {

@@ -5,6 +5,7 @@ import { mkdir, realpath } from "node:fs/promises";
 import { basename, join } from "node:path";
 import { readFinish, readFinishFile, writeFinishFile, finishKey, withFinishLock, type FinishRecord } from "./finish-record.js";
 import { executeFinishPr } from "./finish-pr.js";
+import { phaseVerification, requirePhaseVerification } from "./local-pr-verification.js";
 import { RequestError } from "./local-http.js";
 import { mapViewLeaseMilliseconds, worldMapTools, type MapOperation, type MapSelection, type MapTaskProgress, type MapViewSnapshot, type McpApprovalMode, type LocalClosureKind } from "./mcp-contract.js";
 import { createTaskPlan, type CompletionPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
@@ -377,23 +378,26 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       if (running) return { pr: ref, status: "merge_pending", finishTarget: null };
       const current = await observePull(ref);
       const basis = { ...ref, head: current.head, base: current.base, baseRef: current.baseRef };
+      const verification = await phaseVerification(config, ref, current);
       let status = "review_pending";
       let finishTarget = null;
       if (current.baseRef !== branch) status = "target_changed";
       else if (current.merge) status = "merge_unconfirmed";
       else if (!current.open || current.draft) status = current.draft ? "draft" : "closed";
       else if (current.reviewDecision === "CHANGES_REQUESTED" || current.reviewDecision === "REVIEW_REQUIRED") status = "review_required";
-      else if (current.checks !== "success") status = current.checks === "failed" ? "ci_failed" : current.checks === "pending" ? "ci_pending" : "ci_unverified";
+      else if (!verification) status = current.checks === "failed" ? "ci_failed" : current.checks === "pending" ? "ci_pending" : "ci_unverified";
       else {
         const reviewed = await catalog().review(plan.key, taskId, ref);
         if (reviewed?.review.status === "review") status = "review_required";
         else if (reviewed?.review.status === "pass" && matchesPull(reviewed.review, current) &&
             (await dependencies.prepared(plan)).status === "ready") {
           status = "ready";
-          finishTarget = { target: "phase", taskId, phaseId, pr: basis, planVersion: plan.planVersion, completionVersion: plan.approvalVersion };
+          finishTarget = { target: "phase", taskId, phaseId, pr: basis, planVersion: plan.planVersion,
+            completionVersion: plan.approvalVersion, ...(verification === "github" ? {} : { localVerification: verification }) };
         }
       }
-      return { pr: basis, status, checks: current.checks, reviewDecision: current.reviewDecision, finishTarget };
+      return { pr: basis, status, checks: current.checks, reviewDecision: current.reviewDecision,
+        ...(verification && verification !== "github" ? { verification: "local_mac" } : {}), finishTarget };
     }));
     const latest = await catalog().completion(plan.key, taskId, phaseId);
     if (latest.planVersion !== plan.planVersion || latest.approvalVersion !== plan.approvalVersion) {
@@ -573,9 +577,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       return failure("계획, PR 연결 또는 대상 브랜치가 바뀌었습니다. 다시 확인해 주세요.");
     }
     const [assessment, remote] = await Promise.all([catalog().review(key, taskId, ref), currentPull(project, ref, explicit)]);
-    if (explicit && (remote.checks !== "success" || remote.reviewDecision === "CHANGES_REQUESTED" || remote.reviewDecision === "REVIEW_REQUIRED")) {
-      return failure("최신 필수 CI 통과와 필요한 리뷰 승인을 확인해 주세요.");
-    }
+    if (explicit) await requirePhaseVerification(config, ref, remote, input.localVerification);
     if (!remote.open || remote.draft || !matchesPull(pr, remote) || !assessment ||
         assessment.review.status !== "pass" || !matchesPull(assessment.review, remote) ||
         (await dependencies.prepared(plan)).status !== "ready") {
@@ -670,6 +672,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     }, {
       operationId: operation.operationId, base: pr.base, baseRef: pr.baseRef,
       completionVersion: String(input.completionVersion), resumeOnly: recovering, codexNamedPhase: explicit,
+      localVerification: typeof input.localVerification === "string" ? input.localVerification : undefined,
       pendingPull: explicit ? dependencies.pendingPull : undefined,
       completed: async (finish: FinishRecord) => complete(operation, {
         taskId, phaseId, pr: target, mergeCommit: finish.pulls.find(pull =>
