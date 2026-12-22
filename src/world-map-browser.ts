@@ -74,6 +74,77 @@ interface MapLink {
   bend?: number;
 }
 
+function quadraticLink(from: Point, to: Point, bend: number, foldback: boolean) {
+  const dx = to.x - from.x, dy = to.y - from.y;
+  const length = Math.hypot(dx, dy) || 1;
+  const control = {
+    x: (from.x + to.x) / 2 + (foldback ? Math.max(88, -dy * .14) : -dy * .14) - dy / length * bend,
+    y: (from.y + to.y) / 2 + dx * .14 + dx / length * bend,
+  };
+  const angle = Math.atan2(to.y - control.y, to.x - control.x);
+  return { control, angle, end: { x: to.x - Math.cos(angle) * 6, y: to.y - Math.sin(angle) * 6 } };
+}
+
+const callSpacing = 12;
+type CallTrace = { points: Point[]; left: number; right: number; top: number; bottom: number };
+
+function traceCall(from: Point, to: Point, bend: number, foldback: boolean): CallTrace {
+  const { control, end } = quadraticLink(from, to, bend, foldback);
+  const points = Array.from({ length: 17 }, (_, index) => {
+    const t = index / 16, s = 1 - t;
+    return { x: s * s * from.x + 2 * s * t * control.x + t * t * end.x,
+      y: s * s * from.y + 2 * s * t * control.y + t * t * end.y };
+  });
+  const xs = points.map(p => p.x), ys = points.map(p => p.y);
+  return { points, left: Math.min(...xs), right: Math.max(...xs), top: Math.min(...ys), bottom: Math.max(...ys) };
+}
+
+function coversCallCenter(trace: CallTrace, other: CallTrace): number {
+  if (trace.right + callSpacing < other.left || other.right + callSpacing < trace.left ||
+      trace.bottom + callSpacing < other.top || other.bottom + callSpacing < trace.top) return 0;
+  let score = 0;
+  // Shared endpoints naturally converge, so keep the middle of each line clickable.
+  for (const index of [6, 8, 10]) {
+    const point = trace.points[index];
+    for (let i = 1; i < other.points.length; i++) {
+      const a = other.points[i - 1], b = other.points[i];
+      const x = point.x - a.x, y = point.y - a.y, dx = b.x - a.x, dy = b.y - a.y;
+      const t = Math.max(0, Math.min(1, (x * dx + y * dy) / (dx * dx + dy * dy || 1)));
+      if ((x - t * dx) ** 2 + (y - t * dy) ** 2 < callSpacing ** 2) {
+        score += index === 8 ? 2 : 1;
+        break;
+      }
+    }
+  }
+  return score;
+}
+
+function separatedCallBends(links: MapLink[], point: (element: HTMLElement) => Point, summarized: boolean): Map<MapLink, number> {
+  const routed = new Map<MapLink, number>();
+  const placed: CallTrace[] = [];
+  const calls = links.filter(link => link.target && link.from !== link.to)
+    .sort((a, b) => Number(b.emphasis) - Number(a.emphasis));
+  for (const link of calls) {
+    const from = point(link.from), to = point(link.to);
+    if (Math.hypot(to.x - from.x, to.y - from.y) < 1) continue;
+    const foldback = Boolean(summarized && link.label && Math.abs(to.x - from.x) < 1 && to.y < from.y);
+    const bend = link.bend ?? 0;
+    const score = (trace: CallTrace) => placed.reduce((sum, other) =>
+      sum + coversCallCenter(trace, other) + coversCallCenter(other, trace), 0);
+    let best = { bend, trace: traceCall(from, to, bend, foldback), score: 0 };
+    best.score = score(best.trace);
+    for (const offset of [-28, 28, -48, 48, -72, 72, -96, 96]) {
+      if (!best.score) break;
+      const candidate = traceCall(from, to, bend + offset, foldback);
+      const candidateScore = score(candidate);
+      if (candidateScore < best.score) best = { bend: bend + offset, trace: candidate, score: candidateScore };
+    }
+    placed.push(best.trace);
+    routed.set(link, best.bend);
+  }
+  return routed;
+}
+
 interface RepositoryLayout {
   center: Point;
   color: number;
@@ -145,6 +216,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
   let visitIndex = 0;
   let points = new Map<string, HTMLButtonElement>();
   let links: MapLink[] = [];
+  let routeScale: number | undefined;
+  let routedBends = new Map<MapLink, number>();
   let pulseStart: number | undefined;
   const overviewFiles = new Map<string, string[]>();
   const layouts = new Map<string, RepositoryLayout>();
@@ -317,27 +390,41 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const progress = pulseStart === undefined || reducedMotion.matches ? 1 : Math.max(0, (now - pulseStart) / 740);
     let pulsing = false;
     const labels: { text: string; x: number; y: number }[] = [];
-    for (const { from, to, emphasis, arrow, folder, callback, kind, label, target, bend = 0 } of links) {
-      const a = from.getBoundingClientRect();
-      const b = to.getBoundingClientRect();
-      const x = a.left + a.width / 2 - bounds.left;
-      const y = a.top + a.height / 2 - bounds.top;
-      const u = b.left + b.width / 2 - bounds.left;
-      const v = b.top + b.height / 2 - bounds.top;
+    const centers = new Map<HTMLElement, Point>();
+    const point = (element: HTMLElement): Point => {
+      let center = centers.get(element);
+      if (!center) {
+        const rect = element.getBoundingClientRect();
+        center = { x: rect.left + rect.width / 2 - bounds.left, y: rect.top + rect.height / 2 - bounds.top };
+        centers.set(element, center);
+      }
+      return center;
+    };
+    const zoomScale = currentCamera().scale;
+    const summarized = Boolean(flow?.presentation?.summarized);
+    if (routeScale === undefined || (!movement && routeScale !== zoomScale)) {
+      routeScale = zoomScale;
+      routedBends = separatedCallBends(links, point, summarized);
+    }
+    for (const link of links) {
+      const { from, to, emphasis, arrow, folder, callback, kind, label, target } = link;
+      const fromPoint = point(from), toPoint = point(to);
+      const { x, y } = fromPoint, { x: u, y: v } = toPoint;
       const dx = u - x, dy = v - y;
+      const bend = routedBends.get(link) ?? link.bend ?? 0;
       const loop = from === to;
       const length = Math.hypot(dx, dy);
       if (!loop && length < 1) {
         target?.removeAttribute("d");
         continue;
       }
-      const bendsBack = flow?.presentation?.summarized && label && Math.abs(dx) < 1 && dy < 0;
-      const cx = (x + u) / 2 + (bendsBack ? Math.max(88, -dy * .14) : -dy * .14) - dy / (length || 1) * bend;
-      const cy = (y + v) / 2 + dx * .14 + dx / (length || 1) * bend;
+      const bendsBack = Boolean(summarized && label && Math.abs(dx) < 1 && dy < 0);
+      const curve = quadraticLink(fromPoint, toPoint, bend, bendsBack);
+      const { x: cx, y: cy } = curve.control;
       const loopLeft = x - 40 - bend * 1.5, loopRight = x + 38 + bend * 1.5, loopTop = y - 36 - bend;
-      const angle = loop ? Math.atan2(y - 4 - loopTop, x + 4 - loopRight) : Math.atan2(v - cy, u - cx);
-      const endX = loop ? x + 4 : u - Math.cos(angle) * 6;
-      const endY = loop ? y - 4 : v - Math.sin(angle) * 6;
+      const angle = loop ? Math.atan2(y - 4 - loopTop, x + 4 - loopRight) : curve.angle;
+      const endX = loop ? x + 4 : curve.end.x;
+      const endY = loop ? y - 4 : curve.end.y;
       target?.setAttribute("d", loop ? `M ${x} ${y} C ${loopLeft} ${loopTop} ${loopRight} ${loopTop} ${endX} ${endY}` :
         `M ${x} ${y} Q ${cx} ${cy} ${endX} ${endY}`);
       ctx.strokeStyle = folder ? "#64848d" : kind === "response" ? "#89d8c8" :
@@ -619,6 +706,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     points = new Map();
     const anchors = new Map<string, HTMLElement>();
     links = [];
+    routeScale = undefined;
     overviewPoints = [];
     folderPoints = [];
     visiblePoints = [];

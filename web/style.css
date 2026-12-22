@@ -260,7 +260,6 @@ button:disabled { opacity: .65; cursor: default; }
 .map-point.map-position:is(:hover, :focus-visible, [aria-pressed="true"]) .map-label { max-width: min(270px, 45vw); }
 .map-point.map-position[aria-pressed="true"] { z-index: 2; color: #e2fff5; font-weight: 700; }
 .map-point.map-position[aria-pressed="true"] .map-dot { outline: 2px solid var(--accent); outline-offset: 3px; }
-.map-point.map-position[aria-pressed="true"] .map-label { background: #18363c; box-shadow: inset 0 0 0 1px #4d998a; }
 .node-source {
   position: absolute; z-index: 4; display: flex; flex-direction: column; padding-inline-end: 10px;
   border: 1px solid #526c87; border-radius: 9px; overflow: hidden; color: var(--map-text); background: var(--map-panel);
