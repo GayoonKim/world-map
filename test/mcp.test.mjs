@@ -776,7 +776,9 @@ test("Codex 승인으로 실행하고 승인 카드 없이 연결 탭의 단계�
   assert.equal(new URL(a.url()).hash, "#wmView=" + connected.viewId);
   assert.equal(await card(a).isVisible(), false);
   await a.locator("#show-base-map").click();
-  await a.locator("#world-map").getByText("codex-result.ts", { exact: true }).waitFor();
+  const resultMarker = a.locator("#world-map").getByRole("button", { name: "codex-result.ts", exact: true });
+  await resultMarker.hover();
+  await resultMarker.getByText("codex-result.ts", { exact: true }).waitFor();
   assert.equal(await card(a).isVisible(), false);
 
   const phasePath = created.phaseFiles.find(phase => phase.phaseId === "phase-2").path;

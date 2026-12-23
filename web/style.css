@@ -263,7 +263,9 @@ button:disabled { opacity: .65; cursor: default; }
   bottom: auto; height: auto; display: grid; grid-template-columns: minmax(0, 1fr); align-items: start;
   gap: 44px 56px; padding: 80px clamp(44px, 6%, 68px) 84px;
 }
-#world-map #map-nodes[data-repository-overview="wide"] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+#world-map #map-nodes[data-repository-overview="wide"][data-multiple-repositories] {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
 #map-nodes[data-repository-overview] .map-position {
   position: static; transform: none; justify-content: flex-start; gap: 8px;
   width: max-content; max-width: 100%; min-height: 28px; height: auto; padding: 3px 0;
@@ -272,6 +274,42 @@ button:disabled { opacity: .65; cursor: default; }
 #map-nodes[data-repository-overview] h2.map-position::before { content: none; }
 #map-nodes[data-repository-overview] .map-position .map-label {
   position: static; min-width: 0; max-width: none; white-space: normal; overflow-wrap: anywhere;
+}
+#map-nodes[data-overview-clusters] .map-cluster {
+  width: 100%; max-width: 620px; margin-inline: auto;
+}
+#map-nodes[data-overview-clusters] .map-cluster h2.map-position { margin: 0 auto 38px; }
+.map-overview-groups {
+  display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 150px), 1fr));
+  align-items: start; gap: 26px 12px;
+}
+.map-overview-group { position: relative; min-width: 0; padding: 10px 4px; }
+.map-overview-group::before {
+  content: ""; position: absolute; inset: -14px -6px; pointer-events: none;
+  background: radial-gradient(ellipse, color-mix(in srgb, var(--node-color) 12%, transparent), transparent 70%);
+}
+.map-overview-group:nth-child(3n + 2) { margin-top: 18px; }
+#map-nodes[data-overview-clusters] .map-overview-group [data-kind="folder"] {
+  justify-content: center; margin-inline: auto;
+}
+#map-nodes[data-overview-clusters] .map-overview-group .map-points {
+  display: flex; flex-wrap: wrap; width: min(100%, 112px); margin: 8px auto 0;
+}
+#map-nodes[data-overview-clusters] .map-overview-group [data-kind="file"] {
+  position: relative; inset: auto; justify-content: center; width: 28px; height: 28px; padding: 0;
+}
+#map-nodes[data-overview-clusters] .map-overview-group [data-kind="file"]:nth-child(even) { translate: 0 5px; }
+#map-nodes[data-overview-clusters] .map-overview-group [data-kind="file"] .map-label {
+  display: none; position: absolute; inset: 100% auto auto 50%; transform: translateX(-50%);
+  max-width: min(24ch, 42vw); pointer-events: none;
+}
+#map-nodes[data-overview-clusters] .map-overview-group [data-kind="file"]:is(:hover, :focus-visible) .map-label {
+  display: block;
+}
+#map-nodes[data-folder-list] .map-cluster { width: 100%; max-width: 760px; margin-inline: auto; }
+#map-nodes[data-folder-list] .map-point { min-height: 34px; }
+#map-nodes[data-folder-list] .map-point:is([data-kind="function"], [data-kind="type"]) {
+  margin-inline-start: 22px; max-width: calc(100% - 22px);
 }
 .node-source {
   position: absolute; z-index: 4; display: flex; flex-direction: column; padding-inline-end: 10px;
