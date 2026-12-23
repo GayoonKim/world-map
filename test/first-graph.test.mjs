@@ -2293,6 +2293,17 @@ test("전체 지도에서 여러 저장소의 파일 이름을 화면 너비에 
   after.unshift(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, reducedMotion: "reduce" });
   page.setDefaultTimeout(8_000);
+  await page.addInitScript(() => {
+    const { clearRect, stroke } = CanvasRenderingContext2D.prototype;
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas.id === "map-edges") window.mapStrokes = [];
+      return clearRect.apply(this, args);
+    };
+    CanvasRenderingContext2D.prototype.stroke = function (...args) {
+      if (this.canvas.id === "map-edges") window.mapStrokes.push({ width: this.lineWidth, dash: this.getLineDash() });
+      return stroke.apply(this, args);
+    };
+  });
   await page.goto(server.url);
   const stage = page.locator("#map-stage");
   const repository = name => stage.getByRole("region", { name, exact: true });
@@ -2328,6 +2339,11 @@ test("전체 지도에서 여러 저장소의 파일 이름을 화면 너비에 
     await page.waitForFunction((layout) => document.querySelector("#map-nodes").dataset.repositoryOverview === layout,
       width === 1280 ? "wide" : "narrow");
     const layout = await readLayout();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    const strokes = await page.evaluate(() => window.mapStrokes);
+    assert.ok(strokes.length > 0);
+    assert.ok(strokes.every(stroke => Math.abs(stroke.width - 1.15) < .01 && stroke.dash.length === 0),
+      `전체 지도에서 폴더와 파일 연결선은 같은 굵기의 실선이어야 한다 (${width}px): ${JSON.stringify(strokes)}`);
     assert.equal(layout.count, 24);
     assert.equal(layout.scale, 1);
     assert.equal(layout.overlaps, false);

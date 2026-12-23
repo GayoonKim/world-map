@@ -405,13 +405,14 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const structureLinks = links.filter(link => !link.arrow);
     if (!structureLinks.length) return;
     const children = new Map<HTMLElement, MapLink[]>();
+    const routes = new Path2D(), highlighted = new Path2D();
     ctx.save();
+    ctx.lineWidth = 1.15;
     for (const link of structureLinks) {
       if (!link.folder && !repositoryOverview) {
         const from = point(link.from), to = point(link.to);
         const { control, end } = quadraticLink(from, to, 0, false);
-        ctx.strokeStyle = link.emphasis ? "#b6d5ff" : "#4e6388";
-        ctx.lineWidth = link.emphasis ? 1.65 : 1.15;
+        ctx.strokeStyle = link.emphasis ? "#b6d5ff" : "#64848d";
         ctx.beginPath();
         ctx.moveTo(from.x, from.y);
         ctx.quadraticCurveTo(control.x, control.y, end.x, end.y);
@@ -423,11 +424,10 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       children.set(link.from, siblings);
     }
 
-    const routes = new Path2D(), highlighted = new Path2D(), fileBranches = new Path2D();
     const railOffset = folderRailOffset(currentCamera().scale);
     for (const [parent, siblings] of children) {
       const from = point(parent);
-      const destinations = siblings.map(link => ({ ...point(link.to), emphasis: link.emphasis, folder: link.folder }));
+      const destinations = siblings.map(link => ({ ...point(link.to), emphasis: link.emphasis }));
       const columns = new Map<number, typeof destinations>();
       for (const destination of destinations) {
         const column = columns.get(destination.x) ?? [];
@@ -448,7 +448,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
           routes.moveTo(rail, junction);
           routes.lineTo(rail, Math.max(...column.map(destination => destination.y)));
           for (const destination of column) {
-            const path = destination.emphasis ? highlighted : destination.folder ? routes : fileBranches;
+            const path = destination.emphasis ? highlighted : routes;
             path.moveTo(rail, destination.y);
             path.lineTo(destination.x, destination.y);
           }
@@ -463,17 +463,9 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       }
     }
     ctx.strokeStyle = "#64848d";
-    ctx.setLineDash([5, 4]);
-    ctx.lineWidth = 1.15;
     ctx.stroke(routes);
-    ctx.lineWidth = 1.65;
+    ctx.strokeStyle = "#b6d5ff";
     ctx.stroke(highlighted);
-    if (repositoryOverview) {
-      ctx.setLineDash([]);
-      ctx.strokeStyle = "#4e6388";
-      ctx.lineWidth = 1.15;
-      ctx.stroke(fileBranches);
-    }
 
     // 연결선은 표식과 이름 주위에 여백을 남긴다.
     ctx.globalCompositeOperation = "destination-out";
