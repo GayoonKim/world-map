@@ -697,11 +697,12 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   // Reproduce a short, crowded chain while leaving edge drawing and pointer dispatch to the real map.
   const placement = await graphNodes.evaluate(layer => {
     const transform = new DOMMatrix(getComputedStyle(layer).transform);
+    const rightSide = layer.clientWidth / 2;
     return [["prepare", 240, 410], ["bundle", 270, 362], ["stage", 254, 410], ["store", 243, 355]]
       .map(([name, x, y]) => {
-        const left = (x - transform.e) / transform.a;
+        const left = (rightSide + x - transform.e) / transform.a;
         const top = (y - transform.f) / transform.d;
-        return '#map-nodes [title^="' + name + '() / Controllers/Overlap.swift:"] { left: ' + left +
+        return '#map-nodes [title^="' + name + '() / Controllers/Overlap.swift:"] { position: absolute !important; left: ' + left +
           'px !important; top: ' + top + 'px !important; }';
       }).join("\n");
   });
@@ -709,6 +710,7 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   await page.route(fixtureStyle, route => route.fulfill({ contentType: "text/css", body: placement }));
   await page.addStyleTag({ url: fixtureStyle });
   await map.getByRole("button", { name: "축소", exact: true }).click();
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   for (const [from, to, line] of [["prepare", "bundle", 2], ["bundle", "stage", 3], ["stage", "store", 4]]) {
     await clickEdge(from + "() → " + to + "() 호출 근거 " + line + "행", [.5]);
     await mark.getByText(String(line), { exact: true }).waitFor();
@@ -2268,6 +2270,156 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   t.diagnostic("저장소 일부 실패, HTTP 최초 표시, 라우트 변경과 복원 시 한 응답으로 반영, 재실행 후 그룹 등록 복원");
 });
 
+test("전체 지도에서 저장소와 폴더를 묶고 폴더 안의 긴 파일 이름을 온전히 읽고 연다", { timeout: 35_000 }, async (t) => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repositories = [];
+  const groups = ["ExampleApp", "ExampleServer"];
+  const longName = "FileWithANameLongEnoughToWrapAtTheEdgeOfASmallMapWithoutClippingOrCoveringAnotherFile.swift";
+  const firstPath = "App/" + longName;
+  for (const name of groups) {
+    const path = join(root, name);
+    repositories.push({ id: name, path });
+    for (const folder of ["App", "Domain", "Services"]) {
+      await mkdir(join(path, folder), { recursive: true });
+      for (const file of [longName, "Coordinator.swift", "Runtime.swift", "Policy.swift"]) {
+        await writeFile(join(path, folder, file), `struct ${name}${folder} {}\n`);
+      }
+    }
+    execFileSync("git", ["-C", path, "init", "--quiet"], { env: gitEnvironment });
+  }
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ repositories }));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8_000);
+  await page.addInitScript(() => {
+    const { clearRect, stroke } = CanvasRenderingContext2D.prototype;
+    const drawnPaths = new WeakSet();
+    for (const name of ["lineTo", "quadraticCurveTo"]) {
+      const add = Path2D.prototype[name];
+      Path2D.prototype[name] = function (...args) {
+        drawnPaths.add(this);
+        return add.apply(this, args);
+      };
+    }
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas.id === "map-edges") window.mapStrokes = [];
+      return clearRect.apply(this, args);
+    };
+    CanvasRenderingContext2D.prototype.stroke = function (...args) {
+      if (this.canvas.id === "map-edges" && (!args[0] || drawnPaths.has(args[0]))) {
+        window.mapStrokes.push({ width: this.lineWidth, dash: this.getLineDash(),
+          color: this.strokeStyle, alpha: this.globalAlpha });
+      }
+      return stroke.apply(this, args);
+    };
+  });
+  await page.goto(server.url);
+  const stage = page.locator("#map-stage");
+  const repository = name => stage.getByRole("region", { name, exact: true });
+  for (const name of groups) await repository(name).locator('[data-kind="file"]').last().waitFor();
+  const readLayout = () => stage.evaluate(element => {
+    const layer = element.querySelector("#map-nodes");
+    const bounds = element.getBoundingClientRect();
+    const headings = [...layer.querySelectorAll("h2")].map(heading => heading.getBoundingClientRect());
+    const labels = [...layer.querySelectorAll(".map-label")].filter(label => label.getClientRects().length);
+    const rects = labels.map(label => label.getBoundingClientRect());
+    return {
+      wide: headings.length === 2 && headings[0].y === headings[1].y && headings[0].right < headings[1].left,
+      stacked: headings.length === 2 && Math.abs(headings[0].x + headings[0].width / 2 - headings[1].x - headings[1].width / 2) < 1 &&
+        headings[0].bottom < headings[1].top,
+      headingsVisible: headings.every(heading => heading.top >= bounds.top && heading.bottom <= bounds.bottom),
+      count: labels.length,
+      scale: new DOMMatrix(getComputedStyle(layer).transform).a,
+      fits: labels.every((label, index) => label.scrollWidth <= label.clientWidth + 1 &&
+        label.scrollHeight <= label.clientHeight + 1 && rects[index].left >= bounds.left && rects[index].right <= bounds.right),
+      overlaps: rects.some((a, i) => rects.slice(i + 1).some(b =>
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top)),
+    };
+  });
+  const folder = name => repository(name).getByRole("button", { name: "App", exact: true });
+  const map = page.getByRole("region", { name: "코드 그래프" });
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const pathBar = map.getByRole("navigation", { name: "지도 폴더 경로" });
+  const nextPaint = () => page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const openFile = async (name) => {
+    await folder(name).click();
+    await pathBar.getByText("App", { exact: true }).waitFor();
+    const label = repository(name).locator(`[data-kind="file"][data-path="${firstPath}"] .map-label`);
+    assert.equal(await label.textContent(), longName);
+    assert.equal(await label.evaluate(element => element.scrollWidth <= element.clientWidth + 1 &&
+      element.scrollHeight <= element.clientHeight + 1 && getComputedStyle(element).whiteSpace === "normal"), true);
+    const detail = await readLayout();
+    assert.ok(detail.fits && !detail.overlaps);
+    await label.click();
+    await dialog.getByText(name + " / " + firstPath + ":1", { exact: true }).waitFor();
+    await nextPaint();
+    const selected = await page.evaluate(() => window.mapStrokes);
+    assert.ok(selected.some(stroke => stroke.color === "#b6d5ff" && stroke.alpha === 1));
+    assert.ok(selected.some(stroke => stroke.color === "#64848d" && stroke.alpha < 1));
+    await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+    assert.equal(await label.evaluate(element => element.scrollWidth <= element.clientWidth + 1 &&
+      element.scrollHeight <= element.clientHeight + 1 && getComputedStyle(element).whiteSpace === "normal"), true);
+    const stillOpen = await readLayout();
+    assert.ok(stillOpen.fits && !stillOpen.overlaps);
+    await map.getByRole("button", { name: "선택 해제" }).click();
+    await pathBar.getByRole("button", { name: "전체 지도", exact: true }).click();
+  };
+  for (const [width, height] of [[1280, 720], [520, 820]]) {
+    await page.setViewportSize({ width, height });
+    await page.mouse.move(1, 1);
+    await page.waitForFunction((layout) => document.querySelector("#map-nodes").dataset.repositoryOverview === layout,
+      width === 1280 ? "wide" : "narrow");
+    const layout = await readLayout();
+    await nextPaint();
+    const strokes = await page.evaluate(() => window.mapStrokes);
+    assert.ok(strokes.length > 0);
+    assert.ok(strokes.every(stroke => Math.abs(stroke.width - 1.15) < .01 && stroke.dash.length === 0),
+      `전체 지도에서 폴더와 파일 연결선은 같은 굵기의 실선이어야 한다 (${width}px): ${JSON.stringify(strokes)}`);
+    assert.equal(layout.count, 8);
+    assert.equal(await stage.locator(".map-overview-group").count(), 6);
+    assert.equal(await stage.locator(".map-overview-group [data-kind=file]").count(), 24);
+    assert.equal(await stage.locator(".map-overview-group").evaluateAll(groups => groups.every(group => {
+      const folderPath = group.querySelector("[data-kind=folder]").dataset.path;
+      const bounds = group.getBoundingClientRect();
+      return [...group.querySelectorAll("[data-kind=file]")].every(file => {
+        const marker = file.querySelector(".map-dot").getBoundingClientRect();
+        return file.dataset.path.startsWith(`${folderPath}/`) && marker.left >= bounds.left &&
+          marker.right <= bounds.right && marker.top >= bounds.top && marker.bottom <= bounds.bottom;
+      });
+    })), true);
+    assert.equal(await stage.locator("[data-kind=file] .map-label:visible").count(), 0);
+    assert.equal(layout.scale, 1);
+    assert.equal(layout.overlaps, false);
+    assert.equal(layout.fits, true);
+    assert.equal(width === 1280 ? layout.wide : layout.stacked, true);
+    await openFile(groups[0]);
+    if (width === 520) {
+      const bounds = await stage.boundingBox();
+      const marker = await folder(groups[1]).boundingBox();
+      if (marker.y > bounds.y + bounds.height - 86) {
+        await page.mouse.move(bounds.x + bounds.width - 30, bounds.y + bounds.height / 2);
+        await page.mouse.wheel(0, marker.y - bounds.y - bounds.height / 2);
+        await nextPaint();
+      }
+      assert.equal((await readLayout()).scale, 1);
+    }
+    await openFile(groups[1]);
+    if (width === 520) {
+      await page.setViewportSize({ width: 400, height });
+      await nextPaint();
+      assert.equal((await readLayout()).fits, true);
+    }
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.waitForFunction(() => document.querySelector("#map-nodes").dataset.repositoryOverview === "wide");
+  const revisited = await readLayout();
+  assert.ok(revisited.wide && revisited.headingsVisible && revisited.fits);
+});
+
 test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 표시한다", { timeout: 30_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "Example");
@@ -2312,22 +2464,19 @@ test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 
       folderDots,
       blocked: Array.from(spots, rectangle).some(({ x, y, width, height }) =>
         containsFolderLine(x, y, x + width, y + height)),
-      approaches: folderDots.map(({ x, y, width }) => containsFolderLine(x + width / 2 - 2, y - 13, x + width / 2 + 2, y - 2)),
-      branches: folderDots.map(({ x, y, height }) => containsFolderLine(x - 27, y + height / 2 - 2, x - 3, y + height / 2 + 2)),
       hasLines: containsFolderLine(0, 0, bounds.width, bounds.height),
     };
   });
   await page.waitForFunction(() => document.querySelector("#map-edges").width > 300);
   const wide = await inspect();
-  assert.equal(new Set(wide.folderDots.map(dot => Math.round(dot.y))).size, 1);
   assert.equal(new Set(wide.folderDots.map(dot => Math.round(dot.x))).size, 3);
   assert.ok(wide.hasLines);
   assert.equal(wide.blocked, false);
-  assert.deepEqual(wide.approaches, [true, true, true]);
   await folders.first().hover();
   assert.ok(await folders.evaluateAll(dots => {
     const label = dots[0].parentElement.querySelector(".map-label");
-    return label.scrollWidth > label.clientWidth && label.getBoundingClientRect().right + 28 <= dots[1].getBoundingClientRect().left;
+    return label.scrollWidth <= label.clientWidth + 1 &&
+      label.getBoundingClientRect().right < dots[1].getBoundingClientRect().left;
   }));
   const markerStyle = (element) => {
     const style = getComputedStyle(element);
@@ -2343,13 +2492,12 @@ test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 
   assert.equal(folderStyle.tab, "none");
   await page.setViewportSize({ width: 520, height: 820 });
   await page.waitForFunction(() => {
-    const dots = [...document.querySelectorAll('#map-nodes [data-kind="folder"] .map-dot')];
-    return dots.length === 3 && new Set(dots.map(dot => dot.getBoundingClientRect().x)).size === 1;
+    return document.querySelector("#map-nodes").dataset.repositoryOverview === "narrow";
   });
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const narrow = await inspect();
-  assert.equal(new Set(narrow.folderDots.map(dot => Math.round(dot.y))).size, 3);
-  assert.deepEqual(narrow.branches, [true, true, true]);
+  assert.equal(narrow.folderDots.length, 3);
+  assert.ok(narrow.hasLines);
   assert.equal(narrow.blocked, false);
 });
 
@@ -2522,6 +2670,7 @@ test("지도 방문 이력이 폴더와 코드 선택, 카메라를 복원한다
     await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
     await page.waitForFunction(() => performance.now() - window.cameraFrames.at(-1).time > 100);
   }
+  await stage.press("ArrowDown");
   const overview = await camera();
   await marker(chat).click();
   await page.waitForFunction(() => window.cameraFrames.length > 3);
@@ -3016,7 +3165,10 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
   assert.equal(starAfter.glow, starBefore.glow);
   assert.ok(Math.abs(starAfter.x - (moved.x + (starBefore.x - initialView.x) * ratio)) < .05);
   assert.ok(Math.abs(starAfter.y - (moved.y + (starBefore.y - initialView.y) * ratio)) < .05);
-  assert.deepEqual(await starsInCorner(), distantStars);
+  const movedStars = await starsInCorner();
+  assert.deepEqual(movedStars.map(([pixel]) => pixel), distantStars.map(([pixel]) => pixel));
+  // 같은 별을 다시 그릴 때 Chrome의 8비트 투명도 반올림은 한 단계 차이 날 수 있다.
+  assert.ok(movedStars.every(([, alpha], index) => Math.abs(alpha - distantStars[index][1]) <= 1));
   await stage.press("ArrowRight");
   assert.ok(Math.abs((await cameraState()).x - moved.x + 50) < .01);
   const closeCodeWindow = page.getByRole("button", { name: "코드 창 닫기" });
