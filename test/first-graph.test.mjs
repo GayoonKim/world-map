@@ -2271,7 +2271,7 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
 test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 표시한다", { timeout: 30_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "Example");
-  for (const folder of ["App", "AppTests", "AppUITests"]) {
+  for (const folder of ["AppLongNameThatOtherwiseReachesTheNextColumn", "AppTests", "AppUITests"]) {
     await mkdir(join(repository, folder), { recursive: true });
     await writeFile(join(repository, folder, "Source.swift"), "struct Source {}\n");
   }
@@ -2284,6 +2284,7 @@ test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 
   const browser = await chromium.launch({ executablePath: chrome, headless: true });
   after.unshift(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8_000);
   await page.goto(server.url);
   const folders = page.locator('#map-nodes [data-kind="folder"] .map-dot');
   await folders.last().waitFor();
@@ -2311,6 +2312,7 @@ test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 
       folderDots,
       blocked: Array.from(spots, rectangle).some(({ x, y, width, height }) =>
         containsFolderLine(x, y, x + width, y + height)),
+      approaches: folderDots.map(({ x, y, width }) => containsFolderLine(x + width / 2 - 2, y - 13, x + width / 2 + 2, y - 2)),
       branches: folderDots.map(({ x, y, height }) => containsFolderLine(x - 27, y + height / 2 - 2, x - 3, y + height / 2 + 2)),
       hasLines: containsFolderLine(0, 0, bounds.width, bounds.height),
     };
@@ -2321,6 +2323,12 @@ test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 
   assert.equal(new Set(wide.folderDots.map(dot => Math.round(dot.x))).size, 3);
   assert.ok(wide.hasLines);
   assert.equal(wide.blocked, false);
+  assert.deepEqual(wide.approaches, [true, true, true]);
+  await folders.first().hover();
+  assert.ok(await folders.evaluateAll(dots => {
+    const label = dots[0].parentElement.querySelector(".map-label");
+    return label.scrollWidth > label.clientWidth && label.getBoundingClientRect().right + 28 <= dots[1].getBoundingClientRect().left;
+  }));
   const markerStyle = (element) => {
     const style = getComputedStyle(element);
     return { width: style.width, height: style.height, radius: style.borderRadius,
@@ -2333,11 +2341,12 @@ test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 
   assert.equal(folderStyle.fill, fileStyle.border);
   assert.notEqual(fileStyle.fill, fileStyle.border);
   assert.equal(folderStyle.tab, "none");
-  await page.setViewportSize({ width: 690, height: 900 });
+  await page.setViewportSize({ width: 520, height: 820 });
   await page.waitForFunction(() => {
     const dots = [...document.querySelectorAll('#map-nodes [data-kind="folder"] .map-dot')];
     return dots.length === 3 && new Set(dots.map(dot => dot.getBoundingClientRect().x)).size === 1;
   });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
   const narrow = await inspect();
   assert.equal(new Set(narrow.folderDots.map(dot => Math.round(dot.y))).size, 3);
   assert.deepEqual(narrow.branches, [true, true, true]);
