@@ -2268,6 +2268,91 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   t.diagnostic("저장소 일부 실패, HTTP 최초 표시, 라우트 변경과 복원 시 한 응답으로 반영, 재실행 후 그룹 등록 복원");
 });
 
+test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 표시한다", { timeout: 30_000 }, async (t) => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "Example");
+  for (const folder of ["AppLongNameThatOtherwiseReachesTheNextColumn", "AppTests", "AppUITests"]) {
+    await mkdir(join(repository, folder), { recursive: true });
+    await writeFile(join(repository, folder, "Source.swift"), "struct Source {}\n");
+  }
+  await writeFile(join(repository, "Package.swift"), "struct Manifest {}\n");
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "example", path: repository }));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  const folders = page.locator('#map-nodes [data-kind="folder"] .map-dot');
+  await folders.last().waitFor();
+  const inspect = () => page.locator("#map-edges").evaluate(canvas => {
+    const bounds = canvas.getBoundingClientRect();
+    const scale = canvas.width / bounds.width;
+    const image = canvas.getContext("2d").getImageData(0, 0, canvas.width, canvas.height).data;
+    const containsFolderLine = (left, top, right, bottom) => {
+      for (let y = Math.max(0, Math.ceil(top * scale)); y < Math.min(canvas.height, bottom * scale); y++) {
+        for (let x = Math.max(0, Math.ceil(left * scale)); x < Math.min(canvas.width, right * scale); x++) {
+          const i = (y * canvas.width + x) * 4;
+          if (image[i + 3] > 64 && Math.abs(image[i] - 100) <= 4 &&
+              Math.abs(image[i + 1] - 132) <= 4 && Math.abs(image[i + 2] - 141) <= 4) return true;
+        }
+      }
+      return false;
+    };
+    const rectangle = (element) => {
+      const { x, y, width, height } = element.getBoundingClientRect();
+      return { x: x - bounds.x, y: y - bounds.y, width, height };
+    };
+    const folderDots = Array.from(document.querySelectorAll('#map-nodes [data-kind="folder"] .map-dot'), rectangle);
+    const spots = document.querySelectorAll("#map-nodes .map-dot, #map-nodes .map-label");
+    return {
+      folderDots,
+      blocked: Array.from(spots, rectangle).some(({ x, y, width, height }) =>
+        containsFolderLine(x, y, x + width, y + height)),
+      approaches: folderDots.map(({ x, y, width }) => containsFolderLine(x + width / 2 - 2, y - 13, x + width / 2 + 2, y - 2)),
+      branches: folderDots.map(({ x, y, height }) => containsFolderLine(x - 27, y + height / 2 - 2, x - 3, y + height / 2 + 2)),
+      hasLines: containsFolderLine(0, 0, bounds.width, bounds.height),
+    };
+  });
+  await page.waitForFunction(() => document.querySelector("#map-edges").width > 300);
+  const wide = await inspect();
+  assert.equal(new Set(wide.folderDots.map(dot => Math.round(dot.y))).size, 1);
+  assert.equal(new Set(wide.folderDots.map(dot => Math.round(dot.x))).size, 3);
+  assert.ok(wide.hasLines);
+  assert.equal(wide.blocked, false);
+  assert.deepEqual(wide.approaches, [true, true, true]);
+  await folders.first().hover();
+  assert.ok(await folders.evaluateAll(dots => {
+    const label = dots[0].parentElement.querySelector(".map-label");
+    return label.scrollWidth > label.clientWidth && label.getBoundingClientRect().right + 28 <= dots[1].getBoundingClientRect().left;
+  }));
+  const markerStyle = (element) => {
+    const style = getComputedStyle(element);
+    return { width: style.width, height: style.height, radius: style.borderRadius,
+      fill: style.backgroundColor, border: style.borderTopColor, tab: getComputedStyle(element, "::before").content };
+  };
+  const folderStyle = await folders.first().evaluate(markerStyle);
+  const fileStyle = await page.locator('#map-nodes [data-kind="file"] .map-dot').first().evaluate(markerStyle);
+  assert.deepEqual([folderStyle.width, folderStyle.height, folderStyle.radius],
+    [fileStyle.width, fileStyle.height, fileStyle.radius]);
+  assert.equal(folderStyle.fill, fileStyle.border);
+  assert.notEqual(fileStyle.fill, fileStyle.border);
+  assert.equal(folderStyle.tab, "none");
+  await page.setViewportSize({ width: 520, height: 820 });
+  await page.waitForFunction(() => {
+    const dots = [...document.querySelectorAll('#map-nodes [data-kind="folder"] .map-dot')];
+    return dots.length === 3 && new Set(dots.map(dot => dot.getBoundingClientRect().x)).size === 1;
+  });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const narrow = await inspect();
+  assert.equal(new Set(narrow.folderDots.map(dot => Math.round(dot.y))).size, 3);
+  assert.deepEqual(narrow.branches, [true, true, true]);
+  assert.equal(narrow.blocked, false);
+});
+
 test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원문 창으로 연다", { timeout: 35_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const source = "struct UploadPolicy {\n  static let maximum = 42\n}\n";

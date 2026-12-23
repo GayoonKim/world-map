@@ -7,6 +7,8 @@ const regionOf = (path: string) => path.includes("/") ? path.split("/")[0] : "";
 const pointKey = (repository: string, node: string) => JSON.stringify([repository, node]);
 const folderKey = (repository: string, path: string) => JSON.stringify([repository, "folder", path]);
 const parentPath = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+const folderColumnGap = 224;
+const folderRailOffset = (scale: number) => Math.max(16, Math.min(32, folderColumnGap * scale / 4));
 
 export interface MapCallEvidence {
   node: CodeNode;
@@ -311,6 +313,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const { x, y, scale } = currentCamera();
     layer.style.transform = `translate(${stage.clientWidth / 2 + x}px, ${stage.clientHeight / 2 + y}px) scale(${scale})`;
     layer.style.setProperty("--map-marker-scale", String(1 / scale));
+    layer.style.setProperty("--map-column-label-width", `${Math.max(24, folderColumnGap * scale - folderRailOffset(scale) - 24)}px`);
     zoomIn.disabled = scale >= 3;
     zoomOut.disabled = scale <= Math.min(.25, fit(visiblePoints).scale);
   }
@@ -351,6 +354,84 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     frame = requestAnimationFrame(draw);
   }
 
+  function drawStructureLinks(ctx: CanvasRenderingContext2D, bounds: DOMRect, point: (element: HTMLElement) => Point): void {
+    const structureLinks = links.filter(link => !link.arrow);
+    if (!structureLinks.length) return;
+    const children = new Map<HTMLElement, MapLink[]>();
+    ctx.save();
+    for (const link of structureLinks) {
+      if (!link.folder) {
+        const from = point(link.from), to = point(link.to);
+        const { control, end } = quadraticLink(from, to, 0, false);
+        ctx.strokeStyle = link.emphasis ? "#b6d5ff" : "#4e6388";
+        ctx.lineWidth = link.emphasis ? 1.65 : 1.15;
+        ctx.beginPath();
+        ctx.moveTo(from.x, from.y);
+        ctx.quadraticCurveTo(control.x, control.y, end.x, end.y);
+        ctx.stroke();
+        continue;
+      }
+      const siblings = children.get(link.from) ?? [];
+      siblings.push(link);
+      children.set(link.from, siblings);
+    }
+
+    const routes = new Path2D(), highlighted = new Path2D();
+    const railOffset = folderRailOffset(currentCamera().scale);
+    for (const [parent, siblings] of children) {
+      const from = point(parent);
+      const destinations = siblings.map(link => ({ ...point(link.to), emphasis: link.emphasis }));
+      const columns = new Map<number, typeof destinations>();
+      for (const destination of destinations) {
+        const column = columns.get(destination.x) ?? [];
+        column.push(destination);
+        columns.set(destination.x, column);
+      }
+      const branched = folderColumns === 1 || columns.size < destinations.length;
+      const firstRow = Math.min(...destinations.map(destination => destination.y));
+      const junction = firstRow - Math.min(branched ? 22 : 54, (firstRow - from.y) / 2);
+      routes.moveTo(from.x, from.y);
+      routes.lineTo(from.x, junction);
+      if (branched) {
+        const rails = [...columns.keys()].map(x => x - railOffset);
+        routes.moveTo(Math.min(from.x, ...rails), junction);
+        routes.lineTo(Math.max(from.x, ...rails), junction);
+        for (const [x, column] of columns) {
+          const rail = x - railOffset;
+          routes.moveTo(rail, junction);
+          routes.lineTo(rail, Math.max(...column.map(destination => destination.y)));
+          for (const destination of column) {
+            const path = destination.emphasis ? highlighted : routes;
+            path.moveTo(rail, destination.y);
+            path.lineTo(destination.x, destination.y);
+          }
+        }
+      } else {
+        for (const destination of destinations) {
+          const path = destination.emphasis ? highlighted : routes;
+          path.moveTo(from.x, junction);
+          path.quadraticCurveTo(destination.x, junction, destination.x, (junction + destination.y) / 2);
+          path.lineTo(destination.x, destination.y);
+        }
+      }
+    }
+    ctx.strokeStyle = "#64848d";
+    ctx.setLineDash([5, 4]);
+    ctx.lineWidth = 1.15;
+    ctx.stroke(routes);
+    ctx.lineWidth = 1.65;
+    ctx.stroke(highlighted);
+
+    // 연결선은 표식과 이름 주위에 여백을 남긴다.
+    ctx.globalCompositeOperation = "destination-out";
+    ctx.fillStyle = "#000";
+    for (const element of layer.querySelectorAll(".map-dot, .map-label")) {
+      const rect = element.getBoundingClientRect();
+      ctx.fillRect(rect.left - bounds.left - 2, rect.top - bounds.top - 2, rect.width + 4, rect.height + 4);
+    }
+    ctx.restore();
+  }
+
   function draw(now: number): void {
     if (movement) {
       const { from, to, start } = movement;
@@ -372,6 +453,17 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     if (!ctx) return;
     ctx.setTransform(scale, 0, 0, scale, 0, 0);
     ctx.clearRect(0, 0, bounds.width, bounds.height);
+    const centers = new Map<HTMLElement, Point>();
+    const point = (element: HTMLElement): Point => {
+      let center = centers.get(element);
+      if (!center) {
+        const rect = element.getBoundingClientRect();
+        center = { x: rect.left + rect.width / 2 - bounds.left, y: rect.top + rect.height / 2 - bounds.top };
+        centers.set(element, center);
+      }
+      return center;
+    };
+    drawStructureLinks(ctx, bounds, point);
     const count = Math.min(stars.length, Math.round(25 + bounds.width * bounds.height / 8_000));
     ctx.fillStyle = "#c8d7ff";
     for (let index = 0; index < count; index++) {
@@ -390,16 +482,6 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const progress = pulseStart === undefined || reducedMotion.matches ? 1 : Math.max(0, (now - pulseStart) / 740);
     let pulsing = false;
     const labels: { text: string; x: number; y: number }[] = [];
-    const centers = new Map<HTMLElement, Point>();
-    const point = (element: HTMLElement): Point => {
-      let center = centers.get(element);
-      if (!center) {
-        const rect = element.getBoundingClientRect();
-        center = { x: rect.left + rect.width / 2 - bounds.left, y: rect.top + rect.height / 2 - bounds.top };
-        centers.set(element, center);
-      }
-      return center;
-    };
     const zoomScale = currentCamera().scale;
     const summarized = Boolean(flow?.presentation?.summarized);
     if (routeScale === undefined || (!movement && routeScale !== zoomScale)) {
@@ -407,7 +489,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       routedBends = separatedCallBends(links, point, summarized);
     }
     for (const link of links) {
-      const { from, to, emphasis, arrow, folder, callback, kind, label, target } = link;
+      if (!link.arrow) continue;
+      const { from, to, emphasis, arrow, callback, kind, label, target } = link;
       const fromPoint = point(from), toPoint = point(to);
       const { x, y } = fromPoint, { x: u, y: v } = toPoint;
       const dx = u - x, dy = v - y;
@@ -427,14 +510,14 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       const endY = loop ? y - 4 : curve.end.y;
       target?.setAttribute("d", loop ? `M ${x} ${y} C ${loopLeft} ${loopTop} ${loopRight} ${loopTop} ${endX} ${endY}` :
         `M ${x} ${y} Q ${cx} ${cy} ${endX} ${endY}`);
-      ctx.strokeStyle = folder ? "#64848d" : kind === "response" ? "#89d8c8" :
+      ctx.strokeStyle = kind === "response" ? "#89d8c8" :
         emphasis ? "#b6d5ff" : arrow ? "#7898c7" : "#4e6388";
       ctx.lineWidth = emphasis ? 1.65 : 1.15;
       ctx.beginPath();
       ctx.moveTo(x, y);
       if (loop) ctx.bezierCurveTo(loopLeft, loopTop, loopRight, loopTop, endX, endY);
       else ctx.quadraticCurveTo(cx, cy, endX, endY);
-      if (folder || callback || kind === "response") ctx.setLineDash([5, 4]);
+      if (callback || kind === "response") ctx.setLineDash([5, 4]);
       ctx.stroke();
       ctx.setLineDash([]);
       if (arrow) {
@@ -482,7 +565,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     if (pulsing || movement) frame = requestAnimationFrame(draw);
   }
   function availableFolderColumns(): number {
-    return Math.max(1, Math.min(3, Math.floor((stage.clientWidth - 48) / 216)));
+    return Math.max(1, Math.min(3, Math.floor((stage.clientWidth - 120) / 216)));
   }
 
   const sceneSize = new ResizeObserver(() => {
@@ -798,7 +881,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       const mapCalls = focus && !flow ? graph.relations.filter(relation => (relation.kind === "calls" || relation.kind === "callback") &&
         (relation.from === focus.id || relation.to === focus.id)) : [];
       const visible = new Map<string, Map<string, CodeNode>>();
-      const structure = new Map<string, Point>();
+      const structure = new Map<string, { point: Point; nextColumn: boolean }>();
       const folderDots = new Map<string, HTMLElement>([["", anchor]]);
       function add(node: CodeNode, representative = false): void {
         const region = regionOf(node.path);
@@ -832,30 +915,35 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
             startY = Math.max(startY, point.y + 54);
           }
         }
+        const columnLimit = Math.min(folderColumns, visibleRepositories.length === 1 ? 3 : 2);
         const entries = paths.flatMap(path => {
           const children = tree.get(path)!;
-          return [
+          const siblings = [
             ...[...children.folders.values()].map(child => ({ child, file: undefined })),
             ...children.files.filter(file => activeFolder || expanded.size > 1 || !visible.get(regionOf(file.path))?.has(file.id))
               .map(file => ({ child: undefined, file })),
           ];
+          const columns = Math.max(1, Math.min(columnLimit, siblings.length));
+          const top = startY;
+          const rowGap = columnLimit === 1 ? 76 : 48;
+          startY += Math.ceil(siblings.length / columns) * rowGap;
+          return siblings.map((entry, index) => {
+            const column = index % columns, row = Math.floor(index / columns);
+            const point = {
+              x: center.x + (column - (columns - 1) / 2) * folderColumnGap - (columns === 1 ? 28 : 48),
+              y: top + row * rowGap,
+            };
+            return { ...entry, point, row, nextColumn: column < columns - 1 && index + 1 < siblings.length };
+          });
         });
-        const columns = Math.min(
-          activeFolder ? 3 : 2,
-          folderColumns,
-          Math.max(1, Math.ceil(entries.length / 6)),
-        );
-        const rows = Math.ceil(entries.length / columns);
         if (activeFolder?.repository === repository.id) folderDots.set(activeFolder.path, anchor);
-        for (const [index, { child, file }] of entries.entries()) {
-          const column = Math.floor(index / rows);
-          const point = { x: center.x + (column - (columns - 1) / 2) * 238 - 58, y: startY + index % rows * 40 };
+        for (const { child, file, point, row, nextColumn } of entries) {
           if (activeFolder) {
             // Large folders remain pannable without compressing all the labels onto the screen.
-            if (index % rows < 7) folderPoints.push(point);
+            if (row < 7) folderPoints.push(point);
           } else overviewPoints.push(point);
           if (file) {
-            structure.set(file.path, point);
+            structure.set(file.path, { point, nextColumn });
             add(file);
             continue;
           }
@@ -866,6 +954,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
           button.dataset.point = folderKey(repository.id, child.path);
           button.dataset.kind = "folder";
           button.dataset.path = child.path;
+          button.toggleAttribute("data-next-column", nextColumn);
           button.title = child.path;
           button.setAttribute("aria-expanded", String(!activeFolder && expanded.has(child.path)));
           const dot = document.createElement("span");
@@ -937,9 +1026,11 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
           dot.setAttribute("aria-hidden", "true");
           const label = mapLabel(stepLabels.get(button.dataset.point) ?? node.label);
           button.append(dot, label);
+          const fileEntry = structure.get(node.path);
+          button.toggleAttribute("data-next-column", node.kind === "file" && Boolean(fileEntry?.nextColumn));
           let point = flowPositions.get(node.id);
           if (!point) {
-            const file = structure.get(node.path) ?? filePoint(layout, node.path);
+            const file = fileEntry?.point ?? filePoint(layout, node.path);
             point = node.kind === "file" ? file : symbolPoint(layout, node, file);
           }
           position(button, point, flow ? index === 0 && visibleRepositories.length > 1 :

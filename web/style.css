@@ -217,16 +217,11 @@ button:disabled { opacity: .65; cursor: default; }
 .map-dot { display: inline-block; flex: 0 0 9px; height: 9px; border-radius: 50%; background: var(--node-color); }
 .map-dot.map-anchor { flex-basis: 13px; height: 13px; outline: 1px solid var(--node-color); outline-offset: 3px; }
 .map-point[data-kind="function"] .map-dot { flex-basis: 7px; height: 7px; }
-.map-point[data-kind="file"] .map-dot { flex-basis: 10px; height: 10px; border: 2px solid var(--node-color); border-radius: 2px; background: var(--map-canvas); }
-.map-point[data-kind="folder"] .map-dot {
-  position: relative; flex-basis: 14px; height: 10px; border: 1px solid var(--node-color); border-radius: 2px;
-  background: color-mix(in srgb, var(--node-color) 24%, var(--map-canvas));
+.map-point:is([data-kind="file"], [data-kind="folder"]) .map-dot {
+  flex-basis: 10px; height: 10px; border: 2px solid var(--node-color); border-radius: 1px; background: var(--map-canvas);
 }
-.map-point[data-kind="folder"] .map-dot::before {
-  content: ""; position: absolute; left: 0; top: -4px; width: 6px; height: 4px;
-  background: var(--node-color); border-radius: 2px 2px 0 0;
-}
-.map-point[data-kind="folder"][aria-expanded="true"] .map-dot { background: var(--node-color); }
+.map-point[data-kind="folder"] .map-dot { background: var(--node-color); }
+.map-point[data-kind="folder"][aria-expanded="true"] { font-weight: 700; }
 .map-point[data-kind="type"] .map-dot { border-radius: 2px; transform: rotate(45deg) scale(.85); }
 .map-position {
   position: absolute; display: flex; align-items: center; width: 28px; height: 28px; padding: 0; justify-content: center;
@@ -258,6 +253,10 @@ button:disabled { opacity: .65; cursor: default; }
 .map-point.map-position[data-dimmed="true"]:not(:hover, :focus-visible) .map-dot { opacity: .5; }
 .map-point.map-position[data-flow-focus="true"] .map-dot { outline: 1px solid #dbeaff; outline-offset: 4px; }
 .map-point.map-position:is(:hover, :focus-visible, [aria-pressed="true"]) .map-label { max-width: min(270px, 45vw); }
+.map-point[data-next-column] .map-label { max-width: min(158px, var(--map-column-label-width)); }
+.map-point[data-next-column]:is(:hover, :focus-visible, [aria-pressed="true"]) .map-label {
+  max-width: min(270px, 45vw, var(--map-column-label-width));
+}
 .map-point.map-position[aria-pressed="true"] { z-index: 2; color: #e2fff5; font-weight: 700; }
 .map-point.map-position[aria-pressed="true"] .map-dot { outline: 2px solid var(--accent); outline-offset: 3px; }
 .node-source {
