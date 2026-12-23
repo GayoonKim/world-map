@@ -700,11 +700,16 @@ function renderFlow(delivery: FlowDelivery, openMap = false, resolved = resolveF
   const flow = retained ?? resolved;
   if (flow.nodes.length) {
     if (openMap && get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
-    const topology = (graph: ResolvedFlowGraph) => JSON.stringify([
-      (graph.presentation ?? graph).nodes.map(({ repository, node }) => JSON.stringify([repository, node.id])).sort(),
-      (graph.presentation ?? graph).connections.map(({ kind, from, to, http }) =>
-        JSON.stringify([kind, from, to, http?.method, http?.path])).sort(),
-    ]);
+    const topology = (graph: ResolvedFlowGraph) => {
+      const start = graph.layout === "hierarchy" ? graph.nodes[0] : undefined;
+      return JSON.stringify([
+        graph.layout,
+        start && [start.repository, start.node.id],
+        (graph.presentation ?? graph).nodes.map(({ repository, node }) => JSON.stringify([repository, node.id])).sort(),
+        (graph.presentation ?? graph).connections.map(({ kind, from, to, http }) =>
+          JSON.stringify([kind, from, to, http?.method, http?.path])).sort(),
+      ]);
+    };
     const changed = !previous || topology(previous) !== topology(flow);
     const presentationChanged = flow.presentation?.summarized && JSON.stringify(previous?.presentation) !== JSON.stringify(flow.presentation);
     const boundariesChanged = JSON.stringify(previous?.boundaries) !== JSON.stringify(flow.boundaries);

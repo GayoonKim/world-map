@@ -14,16 +14,22 @@ export function fileTree(graph: Graph, trackedPaths?: string[]): ReadonlyMap<str
   const tracked = trackedPaths && trackedTrees.get(trackedPaths);
   const cached = trackedPaths ? tracked?.graph === graph ? tracked.folders : undefined : trees.get(graph);
   if (cached) return cached;
-  const root: FileFolder = { path: "", name: "", folders: new Map(), files: [] };
-  const folders = new Map([["", root]]);
   const filesByPath = new Map(graph.nodes.filter(node => node.kind === "file").map(node => [node.path, node]));
   for (const path of trackedPaths ?? []) {
     if (!filesByPath.has(path)) {
       filesByPath.set(path, { id: trackedFileId(path), kind: "file", path, label: path.split("/").at(-1)!, line: 1 });
     }
   }
-  const files = [...filesByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
-  for (const file of files) {
+  const folders = buildFileTree([...filesByPath.values()]);
+  if (trackedPaths) trackedTrees.set(trackedPaths, { graph, folders });
+  else trees.set(graph, folders);
+  return folders;
+}
+
+export function buildFileTree(files: CodeNode[]): Map<string, FileFolder> {
+  const root: FileFolder = { path: "", name: "", folders: new Map(), files: [] };
+  const folders = new Map([["", root]]);
+  for (const file of files.sort((a, b) => a.path.localeCompare(b.path))) {
     let parent = root;
     for (const name of file.path.split("/").slice(0, -1)) {
       const path = parent.path ? `${parent.path}/${name}` : name;
@@ -37,7 +43,5 @@ export function fileTree(graph: Graph, trackedPaths?: string[]): ReadonlyMap<str
     }
     parent.files.push(file);
   }
-  if (trackedPaths) trackedTrees.set(trackedPaths, { graph, folders });
-  else trees.set(graph, folders);
   return folders;
 }

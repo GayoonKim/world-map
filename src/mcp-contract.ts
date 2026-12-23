@@ -64,7 +64,9 @@ const flowSegment = {
 export const flowInput = {
   type: "object", required: ["title", "start"], additionalProperties: false,
   properties: { title: identifier, start: flowLocation, end: flowLocation,
-    references: { type: "array", items: flowLocation, maxItems: 48 },
+    layout: { type: "string", enum: ["hierarchy"], description: "폴더, 파일, 함수 순으로 펼치는 흐름 지도. 연결선의 설명은 생략합니다." },
+    references: { type: "array", items: flowLocation, maxItems: 48,
+      description: "hierarchy 배치에서 연결과 별개로 탐색할 관련 함수 또는 파일 위치" },
     segments: { type: "array", items: flowSegment, minItems: 1, maxItems: 48 },
   },
 };
@@ -114,7 +116,7 @@ export const worldMapTools = [
     object({ ...connection, pr: object(pr) }, ["connectionId"]), true),
   tool("create_task_plan", "사용자가 합의한 설계의 세부 계획 작성을 요청하면 공통 계획과 전체 단계 계획을 저장합니다.",
     object({ ...selection, task: commonPlan, phases: { type: "array", minItems: 1, items: phasePlan } })),
-  tool("show_code_flow", "원문에서 확인한 코드 위치와 연결을 이 World Map 탭의 지도에 표시합니다. 저장소별 publication을 먼저 읽어 주세요.",
+  tool("show_code_flow", "원문에서 확인한 코드 위치와 연결을 이 World Map 탭의 지도에 표시합니다. 관련 폴더, 파일, 함수만 펼쳐 보는 요청에는 hierarchy 배치를 사용하세요. 저장소별 publication을 먼저 읽어 주세요.",
     object({ ...selection, ...request, publications: { type: "object", minProperties: 1, additionalProperties: id }, flow: flowInput })),
   tool("prepare_task", "선택한 단계, Codex에서 명시한 단계 또는 전체 공유 Worktree를 준비합니다. 명시한 단계는 read_task의 준비 승인 대상을 사용합니다. 결과는 get_operation_status에서 확인합니다.",
     { ...object({ ...execution, phaseId: id, target: { enum: ["task", "phase"] }, preparationId: uuid },
