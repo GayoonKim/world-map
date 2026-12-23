@@ -2268,6 +2268,100 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   t.diagnostic("저장소 일부 실패, HTTP 최초 표시, 라우트 변경과 복원 시 한 응답으로 반영, 재실행 후 그룹 등록 복원");
 });
 
+test("전체 지도에서 여러 저장소의 파일 이름을 화면 너비에 맞춰 읽고 연다", { timeout: 35_000 }, async (t) => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repositories = [];
+  const groups = ["ExampleApp", "ExampleServer"];
+  const longName = "FileWithANameLongEnoughToWrapAtTheEdgeOfASmallMapWithoutClippingOrCoveringAnotherFile.swift";
+  const firstPath = "App/" + longName;
+  for (const name of groups) {
+    const path = join(root, name);
+    repositories.push({ id: name, path });
+    for (const folder of ["App", "Domain", "Services"]) {
+      await mkdir(join(path, folder), { recursive: true });
+      for (const file of [longName, "Coordinator.swift", "Runtime.swift", "Policy.swift"]) {
+        await writeFile(join(path, folder, file), `struct ${name}${folder} {}\n`);
+      }
+    }
+    execFileSync("git", ["-C", path, "init", "--quiet"], { env: gitEnvironment });
+  }
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ repositories }));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 720 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(8_000);
+  await page.goto(server.url);
+  const stage = page.locator("#map-stage");
+  const repository = name => stage.getByRole("region", { name, exact: true });
+  for (const name of groups) await repository(name).locator('[data-kind="file"]').last().waitFor();
+  const readLayout = () => stage.evaluate(element => {
+    const layer = element.querySelector("#map-nodes");
+    const bounds = element.getBoundingClientRect();
+    const headings = [...layer.querySelectorAll("h2")].map(heading => heading.getBoundingClientRect());
+    const labels = [...layer.querySelectorAll('[data-kind="file"] .map-label')];
+    const rects = labels.map(label => label.getBoundingClientRect());
+    return {
+      wide: headings[0].y === headings[1].y && headings[0].right < headings[1].left,
+      stacked: headings[0].x === headings[1].x && headings[0].bottom < headings[1].top,
+      headingsVisible: headings.every(heading => heading.top >= bounds.top && heading.bottom <= bounds.bottom),
+      count: labels.length,
+      scale: new DOMMatrix(getComputedStyle(layer).transform).a,
+      fits: labels.every((label, index) => label.scrollWidth <= label.clientWidth + 1 &&
+        label.scrollHeight <= label.clientHeight + 1 && rects[index].left >= bounds.left && rects[index].right <= bounds.right),
+      overlaps: rects.some((a, i) => rects.slice(i + 1).some(b =>
+        a.left < b.right && a.right > b.left && a.top < b.bottom && a.bottom > b.top)),
+    };
+  });
+  const openFile = async (name) => {
+    const label = repository(name).locator(`[data-kind="file"][data-path="${firstPath}"] .map-label`);
+    await label.click();
+    const dialog = page.getByRole("dialog", { name: "코드 원문" });
+    await dialog.getByText(name + " / " + firstPath + ":1", { exact: true }).waitFor();
+    await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+    await page.getByRole("button", { name: "선택 해제" }).click();
+  };
+  for (const [width, height] of [[1280, 720], [520, 820]]) {
+    await page.setViewportSize({ width, height });
+    await page.waitForFunction((layout) => document.querySelector("#map-nodes").dataset.repositoryOverview === layout,
+      width === 1280 ? "wide" : "narrow");
+    const layout = await readLayout();
+    assert.equal(layout.count, 24);
+    assert.equal(layout.scale, 1);
+    assert.equal(layout.overlaps, false);
+    assert.equal(layout.fits, true);
+    assert.equal(width === 1280 ? layout.wide : layout.stacked, true);
+    await openFile(groups[0]);
+    if (width === 520) {
+      const bounds = await stage.boundingBox();
+      const label = await repository(groups[1]).locator(`[data-kind="file"][data-path="${firstPath}"] .map-label`).boundingBox();
+      await page.mouse.move(bounds.x + bounds.width - 30, bounds.y + bounds.height / 2);
+      await page.mouse.wheel(0, label.y - bounds.y - bounds.height / 2);
+      await page.waitForFunction(() => {
+        const heading = [...document.querySelectorAll(".map-cluster h2")].at(-1);
+        return heading.getBoundingClientRect().top >= 100 && heading.getBoundingClientRect().bottom < 530;
+      });
+      assert.equal((await readLayout()).scale, 1);
+      await page.setViewportSize({ width: 400, height: 820 });
+      await page.waitForFunction(() => {
+        const stage = document.getElementById("map-stage").getBoundingClientRect();
+        const heading = document.querySelector(".map-cluster h2").getBoundingClientRect();
+        return heading.left - stage.left >= 44;
+      });
+      assert.equal((await readLayout()).fits, true);
+      await page.setViewportSize({ width, height });
+    }
+    await openFile(groups[1]);
+  }
+  await page.setViewportSize({ width: 1280, height: 720 });
+  await page.waitForFunction(() => document.querySelector("#map-nodes").dataset.repositoryOverview === "wide");
+  await page.getByRole("button", { name: "뒤로 가기" }).click();
+  const revisited = await readLayout();
+  assert.ok(revisited.wide && revisited.headingsVisible && revisited.fits);
+});
+
 test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 표시한다", { timeout: 30_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "Example");
