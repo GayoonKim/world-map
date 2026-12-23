@@ -701,6 +701,8 @@ function renderFlow(delivery: FlowDelivery, openMap = false, resolved = resolveF
   if (flow.nodes.length) {
     if (openMap && get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
     const topology = (graph: ResolvedFlowGraph) => JSON.stringify([
+      graph.layout,
+      graph.layout === "hierarchy" && graph.nodes[0]?.node.id,
       (graph.presentation ?? graph).nodes.map(({ repository, node }) => JSON.stringify([repository, node.id])).sort(),
       (graph.presentation ?? graph).connections.map(({ kind, from, to, http }) =>
         JSON.stringify([kind, from, to, http?.method, http?.path])).sort(),

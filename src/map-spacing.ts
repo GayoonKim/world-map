@@ -17,6 +17,7 @@ interface MapItem {
   width: number;
   height: number;
   folder: boolean;
+  parent?: number;
 }
 
 const angleStep = Math.PI * (3 - Math.sqrt(5));
@@ -66,12 +67,17 @@ export function spreadMapItems(
     placed.push(placement);
   });
   const order = items.map((item, index) => ({ item, index }))
-    .sort((a, b) => b.item.width - a.item.width || a.index - b.index);
+    .sort((a, b) => Number(a.item.parent !== undefined) - Number(b.item.parent !== undefined) ||
+      b.item.width - a.item.width || a.index - b.index);
   for (const { item, index } of order) {
     if (result[index]) continue;
     const angle = (index + .55) * angleStep + (item.folder ? .45 : 1.78);
     const reach = (item.folder ? .63 : .84) - (index % 5) * .052;
-    const target = {
+    const parent = item.parent === undefined ? undefined : result[item.parent];
+    const target = parent ? {
+      x: parent.x,
+      y: parent.y + (parent.y <= center.y ? 42 : -42),
+    } : {
       x: center.x + Math.cos(angle) * width * .46 * reach,
       y: center.y + Math.sin(angle) * height * .46 * reach,
     };

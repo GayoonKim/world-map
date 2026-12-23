@@ -994,7 +994,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     const config = join(project, ".worldmap");
     const tasks = join(root, "tasks");
     const taskFolder = join(tasks, "photo");
-    await Promise.all([config, taskFolder, join(client, "src"), join(backend, "src"), other]
+    await Promise.all([config, taskFolder, join(client, "src"), join(client, "transport"), join(backend, "src"), other]
       .map(path => mkdir(path, { recursive: true })));
     for (const path of [client, backend, other]) execFileSync("git", ["init", "--quiet", path], { env: gitEnvironment });
     const clientSource = [
@@ -1013,6 +1013,8 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     const backendFile = join(backend, "src", "routes.ts");
     await Promise.all([
       writeFile(join(client, "src", "photo.ts"), clientSource),
+      writeFile(join(client, "src", "unused.ts"), "export function unused() {}\n"),
+      writeFile(join(client, "transport", "upload.ts"), "export function upload() {}\n"),
       writeFile(backendFile, backendSource),
       writeFile(join(other, "Other.swift"), "struct Other { func run() {} }\n"),
       writeFile(join(config, "repository.json"), JSON.stringify({ repositories: [
@@ -1084,7 +1086,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
 
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
     await caption.waitFor({ state: "hidden" });
-    assert.deepEqual(await labels(), ["Other.swift", "src", "src"]);
+    assert.deepEqual(await labels(), ["Other.swift", "src", "src", "transport"]);
     await page.getByRole("region", { name: "photo-client", exact: true })
       .getByRole("button", { name: "src", exact: true }).click();
     await expectSource("photo.ts", /photo-client \/ src\/photo\.ts:1/, "attachPhoto");
@@ -1093,7 +1095,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await expectSource("Other.swift", /other-code \/ Other\.swift:1/, "struct Other");
     await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
     await page.getByRole("button", { name: "뒤로 가기" }).click();
-    assert.deepEqual(await labels(), ["Other.swift", "src", "src"]);
+    assert.deepEqual(await labels(), ["Other.swift", "src", "src", "transport"]);
     await page.getByRole("button", { name: "뒤로 가기" }).click();
     assert.equal(await selected.innerText(), "photo.ts");
     assert.equal((await showFlow()).isError, false);
@@ -1117,7 +1119,41 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
       .getByRole("button", { name: "src", exact: true }).click();
     await page.locator("#map-nodes").getByRole("button", { name: "routes.ts" }).waitFor();
     assert.equal(await caption.isVisible(), false);
-    t.diagnostic(`Chrome ${browser.version()}에서 앱 및 서버 원문, 실패와 재전송, 작업 화면 왕복, 전체 지도 복귀와 지도 공개본 변경을 확인했습니다.`);
+    const hierarchyName = "사진 선택부터 전송까지";
+    const showHierarchy = () => call("show_code_flow", {
+      title: hierarchyName, layout: "hierarchy", start: attach,
+      segments: [{ kind: "call", from: attach, to: send, label: "지도에서 숨길 연결 설명" }],
+      references: [{ repository: "photo-client", path: "transport/upload.ts", symbol: "upload", line: 1 }],
+    });
+    const marker = name => page.locator("#map-nodes").getByRole("button", { name, exact: true });
+    for (const width of [1280, 520]) {
+      await page.setViewportSize({ width, height: 850 });
+      assert.equal((await showHierarchy()).isError, false);
+      await title(hierarchyName).waitFor();
+      assert.deepEqual(await labels(), ["src", "transport"]);
+      assert.equal(await marker("src").getAttribute("data-flow-focus"), "true");
+      await marker("src").click();
+      assert.deepEqual(await labels(), ["photo.ts"]);
+      assert.equal(await marker("photo.ts").getAttribute("aria-expanded"), "false");
+      await marker("photo.ts").click();
+      assert.equal(await marker("photo.ts").getAttribute("aria-expanded"), "true");
+      assert.equal(await source.isVisible(), false);
+      assert.deepEqual(await labels(), ["attachPhoto", "photo.ts", "sendPhoto"]);
+      assert.deepEqual(await relations.allTextContents(), ["photo-client / attachPhoto → photo-client / sendPhoto"]);
+      await expectSource("attachPhoto", /photo-client \/ src\/photo\.ts:1/, "sendPhoto");
+      await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
+      await marker("photo.ts").click();
+      assert.deepEqual(await labels(), ["photo.ts"]);
+      await page.getByRole("button", { name: "흐름 지도", exact: true }).click();
+      await marker("transport").click();
+      await marker("upload.ts").click();
+      assert.deepEqual(await labels(), ["upload", "upload.ts"]);
+      assert.deepEqual(await relations.allTextContents(), []);
+      await page.getByRole("button", { name: "전체 지도 보기" }).click();
+      await caption.waitFor({ state: "hidden" });
+      assert.deepEqual(await labels(), ["routes.ts"]);
+    }
+    t.diagnostic(`Chrome ${browser.version()}에서 앱과 서버의 원문, 흐름 지도 복귀, 1280px 및 520px에서 폴더와 파일 확장을 확인했습니다.`);
   });
 
 test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 중복 라우트는 연결하지 않는다",

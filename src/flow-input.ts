@@ -21,6 +21,7 @@ export interface FlowResult {
   requestId: string;
   title: string;
   start: FlowLocation;
+  layout?: "hierarchy";
   end?: FlowLocation;
   references?: FlowLocation[];
   segments?: FlowSegment[];
@@ -96,7 +97,8 @@ function parseOverview(value: unknown, segmentCount: number): FlowOverview | und
 
 export function parseFlowResult(value: unknown, requestId: string): FlowResult | undefined {
   const input = record(value);
-  if (!input || !shortText(input.title, 240)) return;
+  if (!input || !shortText(input.title, 240) ||
+      (input.layout !== undefined && input.layout !== "hierarchy")) return;
   const start = location(input.start);
   const end = location(input.end);
   if (!start || (input.end !== undefined && !end)) return;
@@ -120,6 +122,6 @@ export function parseFlowResult(value: unknown, requestId: string): FlowResult |
     }
   }
   const overview = parseOverview(input.overview, segments?.length ?? 0);
-  return { requestId, title: input.title, start, end, ...(overview ? { overview } : {}),
+  return { requestId, title: input.title, start, end, ...(input.layout ? { layout: input.layout } : {}), ...(overview ? { overview } : {}),
     references: input.references === undefined ? undefined : references, segments };
 }

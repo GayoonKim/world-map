@@ -38,6 +38,7 @@ export interface ResolvedFlowGraph {
   requestId: string;
   overviewRequestId?: string;
   title: string;
+  layout?: "hierarchy";
   nodes: FlowNode[];
   connections: FlowConnection[];
   boundaries: FlowBoundary[];
@@ -316,12 +317,19 @@ export function resolveFlowGraph(view: GroupView, delivery: FlowDelivery): Resol
     return { method: match.method, path: match.path, request, route };
   }
 
-  const detail = { requestId: result.requestId, title: result.title };
+  const detail = { requestId: result.requestId, title: result.title, ...(result.layout ? { layout: result.layout } : {}) };
   const start = resolve(result.start);
   if (typeof start === "string") {
     return { ...detail, nodes: [], connections: [], boundaries: [{ reason: start, from: result.start }] };
   }
   nodes.set(nodeKey(start), start);
+  if (result.layout === "hierarchy") {
+    for (const location of result.references ?? []) {
+      const reference = resolve(location);
+      if (typeof reference === "string") boundaries.push({ reason: reference, to: location });
+      else nodes.set(nodeKey(reference), reference);
+    }
+  }
 
   const fallback: FlowSegment[] = result.end ? [{ kind: "call", from: result.start, to: result.end }] : [];
   for (const [segment, part] of (result.segments ?? fallback).entries()) {
@@ -384,6 +392,6 @@ export function resolveFlowGraph(view: GroupView, delivery: FlowDelivery): Resol
       verify(segment, from, to, "response", part.label, request.http);
     }
   }
-  const presentation = describeFlow(start, nodes, verified, result.overview, resolve, boundaries);
+  const presentation = result.layout === "hierarchy" ? undefined : describeFlow(start, nodes, verified, result.overview, resolve, boundaries);
   return { ...detail, nodes: [...nodes.values()], connections: [...connections.values()], boundaries, presentation };
 }

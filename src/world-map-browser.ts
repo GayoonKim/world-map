@@ -1,6 +1,6 @@
 import type { CodeNode, CodeRelation, GroupView } from "./graph.js";
 import type { FlowConnection, ResolvedFlowGraph } from "./flow-graph.js";
-import { fileTree } from "./file-tree-browser.js";
+import { buildFileTree, fileTree } from "./file-tree-browser.js";
 import { overlapping, spreadMapItems, type MapArea, type MapPlacement } from "./map-spacing.js";
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
@@ -242,7 +242,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
   let flow: ResolvedFlowGraph | undefined;
   let selection: Selection | undefined;
   let folder: FolderSelection | undefined;
-  let beforeFlow: { selection?: Selection; camera?: CameraSnapshot } | undefined;
+  let beforeFlow: { folder?: FolderSelection; selection?: Selection; camera?: CameraSnapshot } | undefined;
+  let flowTrees = new Map<string, ReturnType<typeof buildFileTree>>();
   let beforeFocus: FocusReturn | undefined;
   const visits: Visit[] = [{}];
   let visitIndex = 0;
@@ -359,7 +360,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
   }
 
   function visibleFolder(): FolderSelection | undefined {
-    if (flow || !folder) return;
+    if ((flow && flow.layout !== "hierarchy") || !folder) return;
     if (!selection || (selection.repository === folder.repository && parentPath(selection.node.path) === folder.path)) {
       return folder;
     }
@@ -791,7 +792,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     if (!folder) return;
     const item = entry(folder.repository);
     if (!item?.graph) return;
-    const folders = fileTree(item.graph, item.trackedPaths);
+    const folders = flow?.layout === "hierarchy" ? flowTrees.get(folder.repository) : fileTree(item.graph, item.trackedPaths);
+    if (!folders) return;
     let path = folder.path;
     while (path && !folders.has(path)) path = parentPath(path);
     return path === folder.path ? folder : { repository: folder.repository, path };
@@ -904,7 +906,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const { repository, path } = selectedFolder;
     const item = entry(repository)!;
     const parts = path ? path.split("/") : [];
-    const crumbs = ["전체 지도", names.get(repository) ?? item.repository.path, ...parts];
+    const crumbs = [flow?.layout === "hierarchy" ? "흐름 지도" : "전체 지도", names.get(repository) ?? item.repository.path, ...parts];
     const location = JSON.stringify([repository, ...crumbs]);
     if (folderPath.dataset.location === location) return;
     folderPath.dataset.location = location;
@@ -929,7 +931,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const narrow = repositoryOverview === "narrow";
     const columns = narrow || regions.length === 1 ? 1 : 2;
     const side = narrow ? 13 : 19;
-    const top = openFolder && !narrow ? 119 : 79;
+    const top = flow?.layout === "hierarchy" ? (openFolder && !narrow ? 176 : 146) : (openFolder && !narrow ? 119 : 79);
     const bottom = openFolder && narrow ? 108 : 57;
     const rows = Math.ceil(regions.length / columns);
     const key = JSON.stringify([width, height, openFolder?.repository, openFolder?.path, regions.map(region => region.dataset.repository)]);
@@ -944,9 +946,14 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       const title = cluster.querySelector<HTMLElement>("h2")!;
       const buttons = Array.from(cluster.querySelectorAll<HTMLButtonElement>(".map-point"));
       cluster.style.setProperty("--map-label-limit", `${region.width - 35}px`);
+      const files = flow?.layout === "hierarchy"
+        ? new Map(buttons.flatMap((button, i) => button.dataset.kind === "file" ? [[button.dataset.path, i] as const] : []))
+        : undefined;
       const measure = (element: HTMLElement) => {
         const label = element.querySelector<HTMLElement>(".map-label")!;
-        return { width: label.offsetWidth, height: label.offsetHeight, folder: element.dataset.kind === "folder" };
+        const kind = element.dataset.kind;
+        const parent = kind === "function" || kind === "type" ? files?.get(element.dataset.path) : undefined;
+        return { width: label.offsetWidth, height: label.offsetHeight, folder: kind === "folder", parent };
       };
       const layout = spreadMapItems(region, measure(title), buttons.map(measure), overflowTop,
         buttons.map(button => previous.get(button.dataset.point!)));
@@ -993,6 +1000,10 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const activeFolder = visibleFolder();
     const flowNodes = new Map<string, CodeNode[]>();
     const presentation = flow?.presentation ?? flow;
+    const hierarchy = flow?.layout === "hierarchy";
+    const start = hierarchy ? flow?.nodes[0] : undefined;
+    map.toggleAttribute("data-flow-hierarchy", hierarchy);
+    const scopePoints = new Map<string, HTMLButtonElement>();
     const stepLabels = new Map<string, string>();
     const focusedSteps = new Set<string>();
     const focusedLinks = presentation?.connections.filter(link => link.focus) ?? [];
@@ -1046,17 +1057,17 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       if (label) stepLabels.set(pointKey(repository, node.id), label);
     }
     renderFolderPath(activeFolder);
-    const visibleRepositories = view.repositories.filter(({ repository }) => flow ? flowNodes.has(repository.id) :
-      !activeFolder || repository.id === activeFolder.repository || repository.id === selected?.repository);
+    const visibleRepositories = view.repositories.filter(({ repository: { id } }) =>
+      (!flow || flowNodes.has(id)) && (!activeFolder || id === activeFolder.repository || id === selected?.repository));
     const previousOverview = repositoryOverview;
     const previousSize = repositoryOverviewSize;
     repositoryOverviewSize = { width: stage.clientWidth, height: stage.clientHeight };
     const selectedParent = selected && parentPath(selected.node.path);
     const selectedInRoot = !selectedParent || entry(selected?.repository)?.repository.mapExpandedPaths?.some(path =>
       path === selectedParent || path.startsWith(selectedParent + "/"));
-    const showRoot = !flow && !activeFolder && (!selected || Boolean(selectedInRoot));
+    const showRoot = !activeFolder && (hierarchy || (!flow && (!selected || Boolean(selectedInRoot))));
     const showSpatial = showRoot || Boolean(activeFolder);
-    const showMultiple = !flow && !activeFolder && visibleRepositories.length > 1;
+    const showMultiple = (!flow || hierarchy) && !activeFolder && visibleRepositories.length > 1;
     repositoryOverview = showSpatial || showMultiple ?
       overviewLayout(repositoryOverviewSize.width) : undefined;
     layer.toggleAttribute("data-spatial-map", showSpatial);
@@ -1083,7 +1094,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       cluster.dataset.repository = repository.id;
       cluster.setAttribute("aria-label", name);
       const layout = layoutFor(repository.id);
-      const center = flow ? { x: index * 300, y: 0 } : layout.center;
+      const center = flow && !hierarchy ? { x: index * 300, y: 0 } : layout.center;
       cluster.dataset.color = String(layout.color);
       const title = document.createElement("h2");
       const anchor = document.createElement("span");
@@ -1115,13 +1126,13 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         if (!representative || markers.size < 4) markers.set(node.id, node);
         visible.set(region, markers);
       }
-      const flowPositions = new Map(shownFlowNodes?.map((node, row) => [node.id, { x: center.x, y: (row + 1) * 102 }]));
-      if (shownFlowNodes) {
+      const flowPositions = new Map(!hierarchy ? shownFlowNodes?.map((node, row) => [node.id, { x: center.x, y: (row + 1) * 102 }]) : []);
+      if (shownFlowNodes && !hierarchy) {
         for (const node of shownFlowNodes) add(node);
       } else {
-        const tree = fileTree(graph, viewEntry.trackedPaths);
+        const tree = flowTrees.get(repository.id) ?? fileTree(graph, viewEntry.trackedPaths);
         const expanded = new Set([""]);
-        for (const path of repository.mapExpandedPaths ?? []) {
+        for (const path of hierarchy ? [] : repository.mapExpandedPaths ?? []) {
           if (!tree.has(path)) continue;
           for (let ancestor = path; ancestor && !expanded.has(ancestor); ancestor = parentPath(ancestor)) expanded.add(ancestor);
         }
@@ -1183,6 +1194,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
           button.dataset.path = child.path;
           button.toggleAttribute("data-next-column", nextColumn);
           button.title = child.path;
+          if (hierarchy) scopePoints.set(folderKey(repository.id, child.path), button);
+          if (start?.repository === repository.id && start.node.path.startsWith(child.path + "/")) button.dataset.flowFocus = "true";
           button.setAttribute("aria-expanded", String(!activeFolder && expanded.has(child.path)));
           const dot = document.createElement("span");
           dot.className = "map-dot";
@@ -1199,7 +1212,9 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
           if (showSpatial) button.dataset.folderColor = String((folderDots.size - 2) % 5);
           cluster.append(button);
         }
-        if (focus) {
+        if (focus && hierarchy) {
+          for (const node of shownFlowNodes ?? []) if (node.path === focus.path && node.kind !== "file") add(node);
+        } else if (focus) {
           for (const node of graph.nodes) if (node.kind === "file" && focusedPaths.has(node.path)) add(node);
           add(focus);
           if (focus.kind !== "function") {
@@ -1254,7 +1269,10 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
           button.dataset.kind = node.kind;
           button.dataset.path = node.path;
           button.setAttribute("aria-pressed", String(node.id === focus?.id));
-          button.setAttribute("aria-haspopup", "dialog");
+          const expandsFile = hierarchy && node.kind === "file" && shownFlowNodes?.some(item => item.path === node.path && item.kind !== "file");
+          if (expandsFile) button.setAttribute("aria-expanded", String(node.path === focus?.path));
+          else button.setAttribute("aria-haspopup", "dialog");
+          if (hierarchy && node.kind === "file") scopePoints.set(pointKey(repository.id, node.path), button);
           if (showSpatial) button.setAttribute("aria-label", node.label);
           button.title = `${node.label} / ${node.path}:${node.line}`;
           const dot = document.createElement("span");
@@ -1269,7 +1287,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
             const file = fileEntry?.point ?? filePoint(layout, node.path);
             point = node.kind === "file" ? file : symbolPoint(layout, node, file);
           }
-          position(button, point, flow ? index === 0 && visibleRepositories.length > 1 :
+          position(button, point, flow && !hierarchy ? index === 0 && visibleRepositories.length > 1 :
             !structure.has(node.path) && point.x < center.x);
           visiblePoints.push(point);
           if (focus && highlighted.has(node.id)) {
@@ -1278,7 +1296,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
           }
           button.dataset.dimmed = String(flow ? focusedSteps.size > 0 && !focusedSteps.has(button.dataset.point) :
             Boolean(selected && !highlighted.has(node.id)));
-          if (focusedSteps.has(button.dataset.point)) button.dataset.flowFocus = "true";
+          if (focusedSteps.has(button.dataset.point) || (start?.repository === repository.id &&
+            (node.id === start.node.id || (node.kind === "file" && node.path === start.node.path)))) button.dataset.flowFocus = "true";
           button.addEventListener("click", event => {
             if ((!repositoryOverview || spatialMarkers.length) && event.detail && event.target === label) {
               let nearest = button;
@@ -1300,7 +1319,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
                 return;
               }
             }
-            select(repository.id, node.id, node);
+            select(repository.id, node.id, node, Boolean(expandsFile));
           });
           markersList.append(button);
           points.set(button.dataset.point, button);
@@ -1308,7 +1327,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         region.append(markersList);
         cluster.append(region);
       }
-      if (flow) return cluster;
+      if (flow && !hierarchy) return cluster;
       const dotFor = (node: string) => points.get(pointKey(repository.id, node))?.querySelector<HTMLElement>(".map-dot");
       for (const node of visibleNodes) {
         const to = dotFor(node.id);
@@ -1336,22 +1355,41 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       }
       return cluster;
     });
+    const projectedLinks = new Set<string>();
+    function locateEndpoint({ repository, node }: FlowConnection["from"]): HTMLButtonElement | undefined {
+      const marker = points.get(pointKey(repository, node));
+      if (marker || !hierarchy) return marker;
+      const file = flowNodes.get(repository)?.find(item => item.id === node)?.path;
+      if (!file) return;
+      const fileMarker = scopePoints.get(pointKey(repository, file));
+      if (fileMarker) return fileMarker;
+      for (let path = parentPath(file); path; path = parentPath(path)) {
+        const folderMarker = scopePoints.get(folderKey(repository, path));
+        if (folderMarker) return folderMarker;
+      }
+    }
     for (const { from, to, kind, labels, http, focus } of presentation?.connections ?? []) {
-      const origin = points.get(pointKey(from.repository, from.node));
-      const target = points.get(pointKey(to.repository, to.node));
+      const origin = locateEndpoint(from);
+      const target = locateEndpoint(to);
       if (!origin || !target) continue;
+      const exact = origin.dataset.point === pointKey(from.repository, from.node) && target.dataset.point === pointKey(to.repository, to.node);
+      if (!exact) {
+        const pair = JSON.stringify([origin.dataset.point, target.dataset.point, kind]);
+        if (origin === target || projectedLinks.has(pair)) continue;
+        projectedLinks.add(pair);
+      }
       const originDot = origin.querySelector<HTMLElement>(".map-dot");
       const targetDot = target.querySelector<HTMLElement>(".map-dot");
       if (!originDot || !targetDot) continue;
-      const requestLabel = kind === "request" && http ? `${http.method} ${http.path}` : undefined;
-      const label = requestLabel ?? labels?.join(", ") ?? (kind === "response" ? "응답" : undefined);
+      const requestLabel = !hierarchy && kind === "request" && http ? `${http.method} ${http.path}` : undefined;
+      const label = hierarchy ? undefined : requestLabel ?? labels?.join(", ") ?? (kind === "response" ? "응답" : undefined);
       const detail = requestLabel && labels?.length ? [...new Set([requestLabel, ...labels])].join(", ") : label;
       const description = (point: HTMLButtonElement, repository: string) =>
         [names.get(repository), point.textContent].filter(Boolean).join(" / ");
       accessible.push(`${description(origin, from.repository)} → ${description(target, to.repository)}${detail ? ` (${detail})` : ""}`);
       relationFocus.push(Boolean(focus));
       const link = { from: originDot, to: targetDot, emphasis: !focusedLinks.length || Boolean(focus), arrow: true, kind, label };
-      const repository = from.repository === to.repository ? entry(from.repository) : undefined;
+      const repository = exact && from.repository === to.repository ? entry(from.repository) : undefined;
       const relationKind = kind === "call" ? "calls" : kind === "callback" ? "callback" : undefined;
       const graph = repository?.graph;
       const matches = relationKind ? graph?.relations.filter(relation => relation.kind === relationKind &&
@@ -1409,20 +1447,21 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     }
   }
 
-  function select(repository: string, id: string, node = entry(repository)?.graph?.nodes.find(item => item.id === id)): void {
+  function select(repository: string, id: string, node = entry(repository)?.graph?.nodes.find(item => item.id === id),
+    expandsFile = false): void {
     if (!node) return;
     saveVisit();
     const openedDetail = spatialMarkers.length > 0;
     const interruptFocus = Boolean(movement?.to);
     if (interruptFocus) movement = undefined;
     pulseStart = node.kind === "function" && !reducedMotion.matches ? performance.now() : undefined;
-    selection = { repository, node };
+    selection = expandsFile && selection?.repository === repository && selection.node.path === node.path ? undefined : { repository, node };
     render();
     if (spatialMarkers.length && node.kind === "function" && focusedMarkers.some(marker => marker.hasAttribute("data-map-hidden"))) {
       animateCamera(currentCamera(), fit(focusPoints, currentCamera().scale));
     } else if (openedDetail || interruptFocus) animateCamera(currentCamera(), keepSelectionInFrame(camera));
     recordVisit();
-    onSelect(selection, points.get(pointKey(repository, id)));
+    onSelect(selection, expandsFile ? undefined : points.get(pointKey(repository, id)));
   }
 
   function showCallEvidence(repository: string, evidence: MapCallEvidence, caller: CodeNode, trigger: SVGPathElement): void {
@@ -1456,6 +1495,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         camera = from;
       }
       pulseStart = undefined;
+      if (flow?.layout === "hierarchy") folder = { repository, path: parentPath(node.path) };
       selection = { repository, node, restoreSource: Boolean(trigger) };
       render();
       onSelect(selection, trigger);
@@ -1497,8 +1537,9 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       if (flowChanged) {
         if (nextFlow && !flow) {
           const current = movement ? movement.to : camera;
-          beforeFlow = { selection, camera: current && cameraSnapshot(current) };
+          beforeFlow = { folder, selection, camera: current && cameraSnapshot(current) };
         }
+        folder = nextFlow ? undefined : beforeFlow?.folder;
         selection = nextFlow ? undefined : beforeFlow?.selection;
         camera = nextFlow ? undefined : restoreCamera(beforeFlow?.camera);
         if (!nextFlow) beforeFlow = undefined;
@@ -1506,6 +1547,21 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         movement = undefined;
       }
       flow = nextFlow;
+      if (changed) {
+        flowTrees = new Map();
+        if (flow?.layout === "hierarchy") {
+          const paths = new Map<string, Set<string>>();
+          for (const { repository, node } of flow.nodes) {
+            const files = paths.get(repository) ?? new Set<string>();
+            files.add(node.path);
+            paths.set(repository, files);
+          }
+          for (const [repository, files] of paths) {
+            const graph = entry(repository)?.graph;
+            if (graph) flowTrees.set(repository, buildFileTree(graph.nodes.filter(node => node.kind === "file" && files.has(node.path))));
+          }
+        }
+      }
       for (const id of overviewFiles.keys()) if (!entry(id)) overviewFiles.delete(id);
       for (const id of layouts.keys()) if (!entry(id)) layouts.delete(id);
       let recovered = false;
@@ -1514,7 +1570,9 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         const node = entry(selection?.repository)?.graph?.nodes.find(item => item.id === selection?.node.id);
         const shown = (flow.presentation ?? flow).nodes.some(item =>
           item.repository === selection?.repository && item.node.id === node?.id);
-        if (selection && node && shown) selection.node = node;
+        const scopedFile = selection && node?.kind === "file" && flowTrees.get(selection.repository)
+          ?.get(parentPath(node.path))?.files.some(file => file.id === node.id);
+        if (selection && node && (shown || scopedFile)) selection.node = node;
         else selection = undefined;
       } else {
         const location = locationFor({ folder, selection });

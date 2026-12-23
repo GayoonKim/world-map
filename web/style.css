@@ -149,6 +149,9 @@ button:disabled { opacity: .65; cursor: default; }
 }
 #map-folder-path > button { padding: 4px 2px; background: transparent; color: var(--map-text); text-decoration: underline; }
 #map-folder-path > * + *::before { content: "/" / ""; padding-inline-end: 8px; color: var(--map-muted); }
+@container base-map (min-width: 681px) {
+  [data-flow-hierarchy] #map-folder-path { inset-block-start: 138px; }
+}
 @container base-map (max-width: 680px) {
   #map-folder-path { inset-block: auto 62px; }
 }
