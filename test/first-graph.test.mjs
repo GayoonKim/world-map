@@ -1016,6 +1016,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
       writeFile(join(client, "src", "unused.ts"), "export function unused() {}\n"),
       writeFile(join(client, "transport", "upload.ts"), "export function upload() {}\n"),
       writeFile(backendFile, backendSource),
+      writeFile(join(backend, "src", "photo.ts"), clientSource),
       writeFile(join(other, "Other.swift"), "struct Other { func run() {} }\n"),
       writeFile(join(config, "repository.json"), JSON.stringify({ repositories: [
         { id: "photo-client", path: client }, { id: "photo-backend", path: backend },
@@ -1151,8 +1152,41 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
       assert.deepEqual(await relations.allTextContents(), []);
       await page.getByRole("button", { name: "전체 지도 보기" }).click();
       await caption.waitFor({ state: "hidden" });
-      assert.deepEqual(await labels(), ["routes.ts"]);
+      assert.deepEqual(await labels(), ["photo.ts", "routes.ts"]);
     }
+
+    const backendAttach = { ...attach, repository: "photo-backend" };
+    const showShared = (start, reference) => call("show_code_flow", {
+      title: hierarchyName, layout: "hierarchy", start, references: [reference],
+    });
+    const focus = page.locator('#map-nodes [data-flow-focus="true"]');
+    assert.equal((await showShared(attach, backendAttach)).isError, false);
+    assert.equal(await focus.locator("xpath=ancestor::section[1]").getAttribute("data-repository"), "photo-client");
+    assert.equal((await showShared(backendAttach, attach)).isError, false);
+    assert.equal(await focus.locator("xpath=ancestor::section[1]").getAttribute("data-repository"), "photo-backend");
+
+    const exitFlow = page.getByRole("button", { name: "전체 지도 보기", exact: true });
+    await exitFlow.click();
+    await page.setViewportSize({ width: 1280, height: 850 });
+    await page.locator("#map-folder-path").getByRole("button", { name: "전체 지도", exact: true }).click();
+    await expectSource("Other.swift", /other-code \/ Other\.swift:1/, "struct Other");
+    await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
+    await page.locator('summary[data-search-repository="photo-client"]').click();
+    const search = page.getByRole("searchbox", { name: "기능 검색" });
+    await search.fill("attachPhoto");
+    await search.press("Enter");
+    await page.locator("#map-search-results button").filter({ hasText: /^attachPhoto/ }).click();
+    await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
+    await search.fill("");
+    await search.press("Escape");
+    assert.equal(await selected.innerText(), "attachPhoto");
+    assert.equal((await showHierarchy()).isError, false);
+    await marker("src").click();
+    await marker("photo.ts").click();
+    await exitFlow.click();
+    assert.equal(await selected.innerText(), "attachPhoto");
+    await exitFlow.click();
+    assert.equal(await selected.innerText(), "Other.swift");
     t.diagnostic(`Chrome ${browser.version()}에서 앱과 서버의 원문, 흐름 지도 복귀, 1280px 및 520px에서 폴더와 파일 확장을 확인했습니다.`);
   });
 

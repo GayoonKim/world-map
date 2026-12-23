@@ -881,7 +881,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const from = currentCamera();
     saveVisit();
     folder = next;
-    selection = beforeFocus = undefined;
+    selection = undefined;
+    if (!flow) beforeFocus = undefined;
     movement = pulseStart = undefined;
     camera = from;
     if (!next) overviewColumns = 0;
