@@ -10,10 +10,11 @@ import { promisify } from "node:util";
 import { watch } from "chokidar";
 import { json, readJsonInput, RequestError } from "./local-http.js";
 import { readCodeSearch, readGraph } from "./database.js";
-import type { AnalysisRequest, AnalysisResult, GroupView, HttpConnection, HttpFact, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
+import { trackedFileId, type AnalysisRequest, type AnalysisResult, type GroupView, type HttpConnection, type HttpFact,
+  type PublishedSource, type RepositorySearch, type RepositoryState } from "./graph.js";
 import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
-import { isAnalyzedSource, isSourceRule, sourceWatchScope, verifyAnalysisRules } from "./sources.js";
+import { isAnalyzedSource, isSourceRule, readScopedSource, sourceWatchScope, verifyAnalysisRules } from "./sources.js";
 import { currentPull, matchesPull } from "./pr-review.js";
 import { createTaskPlan, openTaskCatalog } from "./tasks.js";
 import type { TaskCatalog } from "./tasks.js";
@@ -55,7 +56,9 @@ const staticFiles = new Map([
   ["/", [new URL("../web/index.html", import.meta.url), "text/html; charset=utf-8"]],
   ["/style.css", [new URL("../web/style.css", import.meta.url), "text/css; charset=utf-8"]],
   ["/browser.js", [new URL("./browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/graph.js", [new URL("./graph.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/file-tree-browser.js", [new URL("./file-tree-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/map-spacing.js", [new URL("./map-spacing.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/world-map-browser.js", [new URL("./world-map-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/source-window-browser.js", [new URL("./source-window-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/source-prism.js", [new URL("./source-prism.js", import.meta.url), "text/javascript; charset=utf-8"]],
@@ -785,14 +788,54 @@ function readPublished<T>(database: PublishedDatabase, read: (path: string) => P
   return reading;
 }
 
+async function trackedMapFiles(root: string, target?: string): Promise<string[]> {
+  const metadata = await lstat(join(root, ".git")).catch(() => undefined);
+  if (!metadata?.isDirectory() && !metadata?.isFile()) return [];
+  const args = ["-C", root, "--literal-pathspecs", "ls-files", "--cached", "--stage", "-z"];
+  if (target) args.push("--", target);
+  const { stdout } = await execGit("git", args, {
+    ...gitOptions, maxBuffer: 16 * 1024 * 1024,
+  });
+  const scope = sourceWatchScope(root);
+  const candidates = stdout.split("\0").flatMap(entry => {
+    const match = /^100(?:644|755) [0-9a-f]{40,64} 0\t([\s\S]+)$/.exec(entry);
+    const path = match?.[1];
+    if (!path || isAnalyzedSource(path) || !scope.includesFile(join(root, path))) return [];
+    return [path];
+  });
+  const folders = new Map<string, boolean>([[root, true]]);
+  async function insideRepository(folder: string): Promise<boolean> {
+    const known = folders.get(folder);
+    if (known !== undefined) return known;
+    const nested = await lstat(join(folder, ".git")).then(() => true,
+      (error: NodeJS.ErrnoException) => error.code !== "ENOENT");
+    const allowed = !nested && await insideRepository(dirname(folder));
+    folders.set(folder, allowed);
+    return allowed;
+  }
+  const files: string[] = [];
+  for (const path of candidates) {
+    const filename = join(root, path);
+    if (await lstat(filename).then(info => info.isFile(), () => false) &&
+        await realpath(filename).catch(() => undefined) === filename &&
+        await insideRepository(dirname(filename))) files.push(path);
+  }
+  return files;
+}
+
 async function readGroup(): Promise<GroupView> {
   // 조회를 시작할 때 공개된 그래프와 연결을 함께 잡아 두고 각 DB의 읽기를 등록한다.
   const currentConnections = connections;
-  const reads = Array.from(repositories.values(), async ({ state, database }) => ({
-    repository: state,
-    publication: database?.publication,
-    graph: database ? await readPublished(database, readGraph) : null,
-  }));
+  const reads = Array.from(repositories.values(), async ({ state, database, rootIdentity }) => {
+    const tracked = database && rootIdentity && !state.watch ?
+      trackedMapFiles(state.path).catch(() => undefined) : undefined;
+    return {
+      repository: state,
+      publication: database?.publication,
+      graph: database ? await readPublished(database, readGraph) : null,
+      trackedPaths: await tracked,
+    };
+  });
   return { repositories: await Promise.all(reads), connections: currentConnections };
 }
 
@@ -1020,6 +1063,23 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
       const { database, rootIdentity } = entry;
       const changed = () => new RequestError(409, "소스 또는 공개본이 바뀌었습니다. 지도가 갱신된 뒤 다시 선택해 주세요.");
       if (!database || database.publication !== publication || !rootIdentity || entry.state.watch) throw changed();
+      if (node.startsWith(trackedFileId("")) && !url.searchParams.has("commit")) {
+        const root = entry.state.path;
+        const path = node.slice(trackedFileId("").length);
+        if (!(await trackedMapFiles(root, path).catch((): string[] => [])).includes(path)) {
+          throw new RequestError(404, "지도에 표시할 수 있는 Git 추적 파일을 찾을 수 없습니다. 경로와 제외 규칙을 확인해 주세요.");
+        }
+        let text: string;
+        try {
+          ({ source: text } = await readScopedSource(root, path, [], rootIdentity, 262_144));
+        } catch {
+          throw new RequestError(422, "파일을 미리 볼 수 없습니다. 제외 규칙과 파일 형식을 확인해 주세요.");
+        }
+        if (entry.database !== database || entry.state.watch ||
+            !sourceWatchScope(root).includesFile(join(root, path))) throw changed();
+        json(response, 200, { publication, node, path, line: 1, text } satisfies PublishedSource);
+        return;
+      }
       let result;
       try {
         result = await readPublished(database, databasePath => runAnalysis({

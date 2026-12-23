@@ -24,7 +24,7 @@ function isRegularInput(root: string, filename: string, canonical: string, opene
     opened.dev === current.dev && opened.ino === current.ino;
 }
 
-async function readRegularFile(root: string, path: string): Promise<string> {
+async function readRegularFile(root: string, path: string, maximumBytes?: number): Promise<string> {
   const file = await open(path, readFlags);
   try {
     const canonical = await realpath(path);
@@ -33,7 +33,16 @@ async function readRegularFile(root: string, path: string): Promise<string> {
     if (!isRegularInput(root, path, canonical, opened, current)) {
       throw new Error("분석 입력의 실제 경로와 파일을 다시 확인해 주세요.");
     }
-    return await file.readFile({ encoding: "utf8" });
+    if (maximumBytes === undefined) return await file.readFile({ encoding: "utf8" });
+    const bounded = Buffer.alloc(maximumBytes + 1);
+    let size = 0;
+    while (size < bounded.length) {
+      const { bytesRead } = await file.read(bounded, size, bounded.length - size, size);
+      if (!bytesRead) break;
+      size += bytesRead;
+    }
+    if (size > maximumBytes || bounded.subarray(0, size).includes(0)) throw new Error("텍스트 미리보기 범위를 초과했습니다.");
+    return new TextDecoder("utf-8", { fatal: true }).decode(bounded.subarray(0, size));
   } finally {
     await file.close();
   }
@@ -140,6 +149,12 @@ export function sourceWatchScope(root: string) {
   }
 
   return {
+    includesFile(path: string): boolean {
+      const name = relative(root, path);
+      if (!name || isAbsolute(name) || name === ".." || name.startsWith(".." + sep) || isProtected(root, path)) return false;
+      const layers = rulesFor(dirname(path));
+      return Boolean(layers && !isExcluded(path, false, [...layers, ...overrides]));
+    },
     ignored(path: string, stats?: Stats): boolean {
       const name = relative(root, path);
       if (!name) return false;
@@ -216,7 +231,9 @@ export const isAnalyzedSource = (path: string): boolean => isSwiftSource(path) |
 export { readRegularFile as readSource };
 
 // 선택한 파일에 이르는 폴더와 그 경로에 적용되는 제외 규칙만 확인한다.
-export async function readScopedSource(root: string, file: string, previousRules: string[], identity: { dev: number; ino: number }): Promise<{
+export async function readScopedSource(
+  root: string, file: string, previousRules: string[], identity: { dev: number; ino: number }, maximumBytes?: number,
+): Promise<{
   source: string; rulePaths: string[];
 }> {
   const filename = join(root, file);
@@ -250,5 +267,5 @@ export async function readScopedSource(root: string, file: string, previousRules
     folder = path;
   }
   await verifyRoot();
-  return { source: await readRegularFile(root, filename), rulePaths: [...rulePaths].sort() };
+  return { source: await readRegularFile(root, filename, maximumBytes), rulePaths: [...rulePaths].sort() };
 }

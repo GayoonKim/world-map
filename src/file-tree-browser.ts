@@ -1,4 +1,4 @@
-import type { CodeNode, Graph } from "./graph.js";
+import { trackedFileId, type CodeNode, type Graph } from "./graph.js";
 
 interface FileFolder {
   path: string;
@@ -8,13 +8,21 @@ interface FileFolder {
 }
 
 const trees = new WeakMap<Graph, Map<string, FileFolder>>();
+const trackedTrees = new WeakMap<string[], { graph: Graph; folders: Map<string, FileFolder> }>();
 
-export function fileTree(graph: Graph): ReadonlyMap<string, FileFolder> {
-  const cached = trees.get(graph);
+export function fileTree(graph: Graph, trackedPaths?: string[]): ReadonlyMap<string, FileFolder> {
+  const tracked = trackedPaths && trackedTrees.get(trackedPaths);
+  const cached = trackedPaths ? tracked?.graph === graph ? tracked.folders : undefined : trees.get(graph);
   if (cached) return cached;
   const root: FileFolder = { path: "", name: "", folders: new Map(), files: [] };
   const folders = new Map([["", root]]);
-  const files = graph.nodes.filter(node => node.kind === "file").sort((a, b) => a.path.localeCompare(b.path));
+  const filesByPath = new Map(graph.nodes.filter(node => node.kind === "file").map(node => [node.path, node]));
+  for (const path of trackedPaths ?? []) {
+    if (!filesByPath.has(path)) {
+      filesByPath.set(path, { id: trackedFileId(path), kind: "file", path, label: path.split("/").at(-1)!, line: 1 });
+    }
+  }
+  const files = [...filesByPath.values()].sort((a, b) => a.path.localeCompare(b.path));
   for (const file of files) {
     let parent = root;
     for (const name of file.path.split("/").slice(0, -1)) {
@@ -29,6 +37,7 @@ export function fileTree(graph: Graph): ReadonlyMap<string, FileFolder> {
     }
     parent.files.push(file);
   }
-  trees.set(graph, folders);
+  if (trackedPaths) trackedTrees.set(trackedPaths, { graph, folders });
+  else trees.set(graph, folders);
   return folders;
 }
