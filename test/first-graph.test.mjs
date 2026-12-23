@@ -1084,11 +1084,16 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
 
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
     await caption.waitFor({ state: "hidden" });
-    assert.deepEqual(await labels(), ["Other.swift", "photo.ts", "routes.ts", "src", "src"]);
-    for (const name of ["photo.ts", "Other.swift"]) {
-      await page.locator("#map-nodes").getByRole("button", { name, exact: true }).click();
-      await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
-    }
+    assert.deepEqual(await labels(), ["Other.swift", "src", "src"]);
+    await page.getByRole("region", { name: "photo-client", exact: true })
+      .getByRole("button", { name: "src", exact: true }).click();
+    await expectSource("photo.ts", /photo-client \/ src\/photo\.ts:1/, "attachPhoto");
+    await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
+    await page.getByRole("navigation", { name: "지도 폴더 경로" }).getByRole("button", { name: "전체 지도", exact: true }).click();
+    await expectSource("Other.swift", /other-code \/ Other\.swift:1/, "struct Other");
+    await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
+    await page.getByRole("button", { name: "뒤로 가기" }).click();
+    assert.deepEqual(await labels(), ["Other.swift", "src", "src"]);
     await page.getByRole("button", { name: "뒤로 가기" }).click();
     assert.equal(await selected.innerText(), "photo.ts");
     assert.equal((await showFlow()).isError, false);
@@ -1097,6 +1102,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
     await caption.waitFor({ state: "hidden" });
     assert.equal(await selected.innerText(), "photo.ts");
+    await page.getByRole("button", { name: "앞으로 가기" }).click();
     await page.getByRole("button", { name: "앞으로 가기" }).click();
     assert.equal(await selected.innerText(), "Other.swift");
     assert.equal((await showFlow()).isError, false);
@@ -1107,6 +1113,8 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     assert.equal(await source.isVisible(), false);
     assert.deepEqual(await labels(), ["attachPhoto", "handleFailure", "retryPhoto", "sendPhoto"]);
     await page.reload();
+    await page.getByRole("region", { name: "photo-backend", exact: true })
+      .getByRole("button", { name: "src", exact: true }).click();
     await page.locator("#map-nodes").getByRole("button", { name: "routes.ts" }).waitFor();
     assert.equal(await caption.isVisible(), false);
     t.diagnostic(`Chrome ${browser.version()}에서 앱 및 서버 원문, 실패와 재전송, 작업 화면 왕복, 전체 지도 복귀와 지도 공개본 변경을 확인했습니다.`);
@@ -2286,6 +2294,16 @@ test("전체 지도에서 저장소와 폴더를 묶고 폴더 안의 긴 파일
       }
     }
     execFileSync("git", ["-C", path, "init", "--quiet"], { env: gitEnvironment });
+    await writeFile(join(path, "README.md"), "# " + name + "\n");
+    await writeFile(join(path, ".env.example"), "protected fixture\n");
+    await writeFile(join(path, "Notes.md"), "ignored fixture\n");
+    await writeFile(join(path, "App", "Draft.md"), "nested ignored fixture\n");
+    await writeFile(join(path, ".worldmapignore"), "Notes.md\n");
+    await writeFile(join(path, "App", ".gitignore"), "Draft.md\n");
+    execFileSync("git", ["-C", path, "add", "-f", "README.md", ".env.example", "Notes.md", "App/Draft.md"],
+      { env: gitEnvironment });
+    execFileSync("git", ["-C", path, "-c", "user.name=World Map", "-c", "user.email=worldmap@example.test",
+      "commit", "--quiet", "-m", "Add a tracked root document"], { env: gitEnvironment });
   }
   await mkdir(join(project, ".worldmap"));
   await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ repositories }));
@@ -2320,12 +2338,12 @@ test("전체 지도에서 저장소와 폴더를 묶고 폴더 안의 긴 파일
   await page.goto(server.url);
   const stage = page.locator("#map-stage");
   const repository = name => stage.getByRole("region", { name, exact: true });
-  for (const name of groups) await repository(name).locator('[data-kind="file"]').last().waitFor();
+  for (const name of groups) await repository(name).getByRole("button", { name: "README.md", exact: true }).waitFor();
   const readLayout = () => stage.evaluate(element => {
     const layer = element.querySelector("#map-nodes");
     const bounds = element.getBoundingClientRect();
     const headings = [...layer.querySelectorAll("h2")].map(heading => heading.getBoundingClientRect());
-    const labels = [...layer.querySelectorAll(".map-label")].filter(label => label.getClientRects().length);
+    const labels = [...layer.querySelectorAll(".map-label")].filter(label => getComputedStyle(label).visibility === "visible");
     const rects = labels.map(label => label.getBoundingClientRect());
     return {
       wide: headings.length === 2 && headings[0].y === headings[1].y && headings[0].right < headings[1].left,
@@ -2379,19 +2397,17 @@ test("전체 지도에서 저장소와 폴더를 묶고 폴더 안의 긴 파일
     assert.ok(strokes.length > 0);
     assert.ok(strokes.every(stroke => Math.abs(stroke.width - 1.15) < .01 && stroke.dash.length === 0),
       `전체 지도에서 폴더와 파일 연결선은 같은 굵기의 실선이어야 한다 (${width}px): ${JSON.stringify(strokes)}`);
-    assert.equal(layout.count, 8);
-    assert.equal(await stage.locator(".map-overview-group").count(), 6);
-    assert.equal(await stage.locator(".map-overview-group [data-kind=file]").count(), 24);
-    assert.equal(await stage.locator(".map-overview-group").evaluateAll(groups => groups.every(group => {
-      const folderPath = group.querySelector("[data-kind=folder]").dataset.path;
-      const bounds = group.getBoundingClientRect();
-      return [...group.querySelectorAll("[data-kind=file]")].every(file => {
-        const marker = file.querySelector(".map-dot").getBoundingClientRect();
-        return file.dataset.path.startsWith(`${folderPath}/`) && marker.left >= bounds.left &&
-          marker.right <= bounds.right && marker.top >= bounds.top && marker.bottom <= bounds.bottom;
-      });
-    })), true);
-    assert.equal(await stage.locator("[data-kind=file] .map-label:visible").count(), 0);
+    assert.equal(layout.count, 10);
+    for (const name of groups) {
+      const root = repository(name);
+      assert.deepEqual(await root.locator('[data-kind="folder"]').allTextContents(), ["App", "Domain", "Services"]);
+      const rootFile = root.getByRole("button", { name: "README.md", exact: true });
+      assert.equal(await root.locator('[data-kind="file"]').count(), 1);
+      await rootFile.locator(".map-label").click();
+      await dialog.locator("#node-source-code").getByText("# " + name, { exact: true }).waitFor();
+      await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+      await map.getByRole("button", { name: "선택 해제" }).click();
+    }
     assert.equal(layout.scale, 1);
     assert.equal(layout.overlaps, false);
     assert.equal(layout.fits, true);
@@ -2418,6 +2434,20 @@ test("전체 지도에서 저장소와 폴더를 묶고 폴더 안의 긴 파일
   await page.waitForFunction(() => document.querySelector("#map-nodes").dataset.repositoryOverview === "wide");
   const revisited = await readLayout();
   assert.ok(revisited.wide && revisited.headingsVisible && revisited.fits);
+
+  const group = await (await page.request.get(server.url + "/api/group")).json();
+  const { publication, repository: entry, trackedPaths } = group.repositories[0];
+  assert.deepEqual(trackedPaths, ["README.md"]);
+  const trackedSource = async (path, revision = publication) => page.request.get(server.url + "/api/node-source?" +
+    new URLSearchParams({ node: "tracked-file:" + path, repository: entry.id, publication: revision }));
+  for (const path of [".env.example", "Notes.md", "App/Draft.md", "../README.md"]) {
+    assert.equal((await trackedSource(path)).status(), 404);
+  }
+  await writeFile(join(entry.path, ".worldmapignore"), "Notes.md\nREADME.md\n");
+  const updated = await (await page.request.get(server.url + "/api/group")).json();
+  const updatedEntry = updated.repositories.find(item => item.repository.id === entry.id);
+  assert.ok(!updatedEntry.trackedPaths?.includes("README.md"));
+  assert.ok([404, 409].includes((await trackedSource("README.md", updatedEntry.publication)).status()));
 });
 
 test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 표시한다", { timeout: 30_000 }, async (t) => {
@@ -2475,8 +2505,11 @@ test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 
   await folders.first().hover();
   assert.ok(await folders.evaluateAll(dots => {
     const label = dots[0].parentElement.querySelector(".map-label");
-    return label.scrollWidth <= label.clientWidth + 1 &&
-      label.getBoundingClientRect().right < dots[1].getBoundingClientRect().left;
+    const a = label.getBoundingClientRect();
+    return label.scrollWidth <= label.clientWidth + 1 && dots.slice(1).every(dot => {
+      const b = dot.getBoundingClientRect();
+      return a.right <= b.left || a.left >= b.right || a.bottom <= b.top || a.top >= b.bottom;
+    });
   }));
   const markerStyle = (element) => {
     const style = getComputedStyle(element);
@@ -2487,7 +2520,7 @@ test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 
   const fileStyle = await page.locator('#map-nodes [data-kind="file"] .map-dot').first().evaluate(markerStyle);
   assert.deepEqual([folderStyle.width, folderStyle.height, folderStyle.radius],
     [fileStyle.width, fileStyle.height, fileStyle.radius]);
-  assert.equal(folderStyle.fill, fileStyle.border);
+  assert.equal(folderStyle.fill, folderStyle.border);
   assert.notEqual(fileStyle.fill, fileStyle.border);
   assert.equal(folderStyle.tab, "none");
   await page.setViewportSize({ width: 520, height: 820 });
@@ -2908,13 +2941,16 @@ test("지도 노드의 원문이 저장소와 공개본에 맞게 열리고 닫�
     await writeFile(join(directory, "Media", "Secrets.swift"), "enum SyntheticProtectedExample {}\n");
   }
   await mkdir(barriers);
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ repositories: [
+    { id: "first", path: first, mapExpandedPaths: ["Media", "Server"] },
+    { id: "second", path: second, mapExpandedPaths: ["Media", "Server"] },
+  ] }));
   const server = await startServer(project, {
     WORLDMAP_TEST_PUBLICATION_BARRIERS: barriers,
     WORLDMAP_TEST_RECOVERY_BARRIERS: barriers,
   });
   after.push(() => server.stop());
-  addRepository(server.url, first);
-  addRepository(server.url, second);
   const screenshots = process.env.WORLDMAP_NODE_SOURCE_QA_DIR;
   const browser = await chromium.launch({ executablePath: chrome, headless: !screenshots });
   after.unshift(() => browser.close());
@@ -3059,7 +3095,7 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
     await policyNode(page, initialPolicy).waitFor({ timeout: 10_000 });
   } catch (error) {
     const status = await (await page.request.get("/api/repository")).json();
-    throw new Error(`최초 호출이 표시되지 않았습니다. ${JSON.stringify(status.repository)}`, { cause: error });
+    throw new Error(`최초 호출이 표시되지 않았습니다. ${JSON.stringify(status.repository)} ${error.message}`, { cause: error });
   }
   assert.deepEqual(await states.jsonValue(), ["analyzing", "ready"]);
   assert.equal(await page.locator("#flight").isVisible(), false);
@@ -3106,6 +3142,7 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
     const matrix = new DOMMatrix(getComputedStyle(node).transform);
     return { x: matrix.e, y: matrix.f, scale: matrix.a, flat: matrix.is2D };
   });
+  await map.getByRole("button", { name: "초기화" }).click();
   const initialView = await cameraState();
   assert.equal(initialView.flat, true);
   const grab = await stage.boundingBox();
@@ -3213,15 +3250,8 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
   assert.equal((await light.jsonValue()).length, lightFrames);
   assert.equal(await from.getAttribute("aria-pressed"), "true");
   await map.getByRole("button", { name: "초기화" }).click();
-  const centered = await stage.evaluate(node => {
-    const bounds = node.getBoundingClientRect();
-    const dots = [...node.querySelectorAll(".map-dot")].map(dot => dot.getBoundingClientRect());
-    const xs = dots.map(dot => dot.x + dot.width / 2 - bounds.left);
-    const ys = dots.map(dot => dot.y + dot.height / 2 - bounds.top);
-    return [(Math.min(...xs) + Math.max(...xs)) / 2 - node.clientWidth / 2,
-      (Math.min(...ys) + Math.max(...ys)) / 2 - node.clientHeight / 2];
-  });
-  assert.ok(centered.every(offset => Math.abs(offset) < .1), `선택한 함수까지 포함한 중심과의 차이: ${centered}`);
+  assert.equal((await cameraState()).scale, 1);
+  assert.equal(await from.getAttribute("aria-pressed"), "true");
   await map.getByRole("button", { name: "선택 해제" }).click();
   await map.getByRole("button", { name: "초기화" }).click();
   assert.deepEqual(await cameraState(), initialView);
@@ -3232,10 +3262,13 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
   await mkdir(join(repository, "Alpha"));
   await writeFile(join(repository, "Alpha", "Landing.swift"), "struct Landing { static func landing() { landing() } }\n");
   await writeFile(join(repository, photoRegion, "First.swift"), "func first() {}\n");
-  await map.getByRole("button", { name: "Landing.swift", exact: true }).waitFor({ timeout: 10_000 });
-  assert.equal(await map.locator(".map-region").first().getAttribute("data-region"), photoRegion);
-  assert.deepEqual((await region.getByRole("button").allTextContents()).slice(0, originalMarkers.length), originalMarkers);
+  await map.getByRole("button", { name: "ExplorerExample.swift", exact: true }).waitFor({ timeout: 10_000 });
+  const updatedMarkers = await region.getByRole("button").allTextContents();
+  assert.ok(originalMarkers.every(name => updatedMarkers.includes(name)));
   assert.deepEqual(await stablePosition(), beforeSave);
+  const pathBar = map.getByRole("navigation", { name: "지도 폴더 경로" });
+  await pathBar.getByRole("button", { name: "전체 지도", exact: true }).click();
+  await map.getByRole("button", { name: "Alpha", exact: true }).click();
   await page.emulateMedia({ reducedMotion: "no-preference" });
   await map.getByRole("button", { name: "초기화" }).click();
   await map.getByRole("button", { name: "Landing.swift", exact: true }).click();
@@ -3253,12 +3286,30 @@ function policyNode(page, target) {
     .and(page.getByTitle(new RegExp(`/[^/]*${target}\\.swift:`)));
 }
 
+async function callerInMap(page) {
+  const map = page.getByRole("region", { name: "코드 그래프" });
+  const file = map.getByRole("button", { name: basename(callerPath), exact: true });
+  if (await file.isVisible()) return file;
+  let path = "";
+  for (const part of dirname(callerPath).split("/")) {
+    path = path ? `${path}/${part}` : part;
+    const folder = map.locator(`[data-kind="folder"][data-path="${path}"]`);
+    await folder.waitFor();
+    await folder.press("Enter");
+  }
+  return file;
+}
+
 async function focusCaller(page) {
   const map = page.getByRole("region", { name: "코드 그래프" });
   const close = page.getByRole("button", { name: "코드 창 닫기" });
-  await map.getByRole("button", { name: basename(callerPath), exact: true }).press("Enter");
+  const file = await callerInMap(page);
+  await file.waitFor();
+  await file.press("Enter");
   await close.click();
-  await map.getByRole("button", { name: callerDeclaration, exact: true }).press("Enter");
+  const caller = map.getByRole("button", { name: callerDeclaration, exact: true });
+  await caller.waitFor();
+  await caller.press("Enter");
   await close.click();
 }
 
@@ -3620,7 +3671,7 @@ test("첫 지도에서 자동 감시가 끝나면 수동 재시도와 감시 공
   const page = await browser.newPage();
   await page.goto(server.url);
   addRepository(server.url, repository);
-  const graphFile = page.getByRole("region", { name: "코드 그래프" }).getByRole("button", { name: basename(callerPath), exact: true });
+  const graphFile = await callerInMap(page);
   const retry = page.getByRole("button", { name: "다시 시도" });
   await graphFile.waitFor();
   await retry.waitFor({ state: "visible", timeout: 12_000 });

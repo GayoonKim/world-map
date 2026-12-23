@@ -1,4 +1,4 @@
-import type { CodeNode, Graph, GroupView, PublishedSource, RepositorySearch, RepositoryState } from "./graph.js";
+import { trackedFileId, type CodeNode, type Graph, type GroupView, type PublishedSource, type RepositorySearch, type RepositoryState } from "./graph.js";
 import { fileTree } from "./file-tree-browser.js";
 import { parseFlowResult, type FlowDelivery } from "./flow-input.js";
 import { focusFlowOverview, resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
@@ -259,7 +259,8 @@ async function refreshNodeSource(): Promise<void> {
   if (!target) return;
   const entry = view.repositories.find(({ repository }) => repository.id === target.repository);
   const publication = entry?.publication;
-  const path = entry?.graph?.nodes.find(node => node.id === target.node)?.path;
+  const path = entry?.graph?.nodes.find(node => node.id === target.node)?.path ??
+    entry?.trackedPaths?.find(path => trackedFileId(path) === target.node);
   if (!entry?.graph || !path || !publication || (target.evidence && target.evidence.publication !== publication)) {
     closeNodeSource(nodeSource.contains(document.activeElement));
     return;
@@ -593,7 +594,11 @@ async function refresh(): Promise<void> {
       repositories: data.repositories.map(entry => {
         const old = previous.get(entry.repository.id);
         if (old?.graph && (!entry.graph || entry.publication === old.publication)) {
-          return { ...entry, graph: old.graph, publication: old.publication };
+          const trackedPaths = entry.trackedPaths;
+          const samePaths = trackedPaths?.length === old.trackedPaths?.length &&
+            trackedPaths?.every((path, i) => path === old.trackedPaths?.[i]);
+          return { ...entry, graph: old.graph, publication: old.publication,
+            trackedPaths: samePaths ? old.trackedPaths : trackedPaths };
         }
         return entry;
       }),

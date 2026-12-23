@@ -39,8 +39,15 @@ export interface HttpConnection {
   ambiguous: boolean;
 }
 
+export const trackedFileId = (path: string): string => "tracked-file:" + path;
+
 export interface GroupView {
-  repositories: { repository: RepositoryState; graph: Graph | null; publication?: string }[];
+  repositories: {
+    repository: RepositoryState;
+    graph: Graph | null;
+    publication?: string;
+    trackedPaths?: string[];
+  }[];
   connections: HttpConnection[];
 }
 
