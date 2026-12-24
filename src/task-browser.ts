@@ -712,12 +712,6 @@ export function showTaskPreviews(
           label.className = "task-row-title";
           label.textContent = phase.title;
           row.replaceChildren(label);
-          if (phase.unassigned) {
-            const owner = document.createElement("span");
-            owner.className = "task-row-status task-unassigned";
-            owner.textContent = "담당 미지정";
-            row.append(owner);
-          }
           const progress = phaseProgress.get(JSON.stringify([task.key, phase.id]));
           if (progress) {
             const state = document.createElement("span");

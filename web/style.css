@@ -505,7 +505,6 @@ button:disabled { opacity: .65; cursor: default; }
 #task-joint-groups .task-test-card { border: 0; border-top: 1px solid var(--border); border-radius: 0; }
 #task-joint-groups .task-test-card:last-child { border-radius: 0 0 8px 8px; }
 .task-row-status { grid-column: 2; }
-.task-unassigned { justify-self: start; font-weight: 600; }
 .task-tabs {
   position: sticky; inset-block-start: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 2px 6px;
   border-bottom: 1px solid var(--border); background: var(--canvas);
