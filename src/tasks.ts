@@ -4,7 +4,7 @@ import { lstat, mkdir, mkdtemp, readdir, realpath, rename, rm, writeFile } from 
 import { join, relative, resolve, sep } from "node:path";
 import { performance } from "node:perf_hooks";
 import { watch } from "chokidar";
-import { commonPlanName, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder } from "./plan.js";
+import { commonPlanName, isPhaseFile, parsePhasePlan, parseTaskPlan, phaseOrder, phaseScope, type PhaseScope } from "./plan.js";
 import type { PhasePlan, PhasePreview, PullRequestReference, TaskItem, TaskList, TaskPlan, TaskPreview } from "./plan.js";
 import { currentPull, holdView, issueCriteria, issueEvidenceView, issueState, parseReviewFile, pullKey,
   pullReviewFile, reviewView, stalePlanReview } from "./pr-review.js";
@@ -123,7 +123,8 @@ type TaskLookup =
   | { status: "found"; task: { key: string; id: string; title: string; folder: string };
       planVersion?: string; closureVersion?: string; delivery: "shared" | "separate"; review: TaskPlan["review"];
       workspaces: TaskPlan["workspaces"]; implementation: TaskPlan["implementation"];
-      phases: (PhasePlan & { title: string; dependsOn: string[]; planVersion?: string })[];
+      phases: (PhasePlan & PhaseScope & { dependsOn: string[]; planVersion?: string })[];
+      jointChecks?: TaskPlan["jointChecks"];
       linkedPulls: PullRequestReference[] };
 
 async function taskMatches(root: string, closed: (id: string) => Promise<boolean>): Promise<TaskMatch[]> {
@@ -285,6 +286,7 @@ export async function createTaskPlan(root: string, task: unknown, phases: unknow
   registeredRepositories: ReadonlySet<string>): Promise<{ key: string; id: string; created: boolean }> {
   let plan: TaskPlan;
   const files = new Map<string, unknown>([[commonPlanName, task]]);
+  const parsedPhases: PhasePlan[] = [];
   try {
     plan = parseTaskPlan(task);
     const phaseInputs = new Map(Array.isArray(phases) ? phases.map(phase => [phase?.id, phase] as const) : []);
@@ -298,9 +300,8 @@ export async function createTaskPlan(root: string, task: unknown, phases: unknow
       phaseOrder(plan, id);
       const input = phaseInputs.get(id);
       const phase = parsePhasePlan(input, id);
-      if (phase.workspaces?.some(workspace => !plan.workspaces.some(({ id }) => id === workspace))) {
-        throw new Error(`세부 계획 ${id}의 작업 공간을 공통 계획과 대조해 주세요.`);
-      }
+      phaseScope(plan, phase);
+      parsedPhases.push(phase);
       files.set(file, input);
     }
   } catch (error) {
@@ -332,6 +333,13 @@ export async function createTaskPlan(root: string, task: unknown, phases: unknow
   });
   if (occupied) return existing(key);
 
+  if (new Set(plan.workspaces.map(space => space.repositoryId)).size > 1) {
+    for (const phase of parsedPhases) {
+      if (phase.workspaces?.length !== 1) throw new RequestError(400, `세부 계획 ${phase.id}에 담당 작업 공간을 하나만 지정해 주세요.`);
+      if (!phase.approach) throw new RequestError(400, `세부 계획 ${phase.id}에 구현 방식과 선택 이유를 적어 주세요.`);
+    }
+  }
+
   // Publish the complete directory with one rename on the same volume.
   const staging = join(root, ".worldmap");
   await mkdir(staging, { recursive: true, mode: 0o700 });
@@ -354,7 +362,10 @@ export async function createTaskPlan(root: string, task: unknown, phases: unknow
 }
 
 async function readTask(root: string, key: string, before?: TaskEntry): Promise<TaskEntry | undefined> {
-  const fallback = before?.item ?? { key, title: key, phases: [] };
+  let fallback: TaskItem = before?.item ?? { key, title: key, phases: [] };
+  const invalid = (error: string): TaskEntry => ({
+    item: { ...fallback, error }, phases: new Map(), reviewState: before?.reviewState, pullReviews: before?.pullReviews,
+  });
   const folder = join(root, key);
   const digest = createHash("sha256");
   const legacyDigest = createHash("sha256");
@@ -372,16 +383,21 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
     }));
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
-    return { item: { ...fallback, error: `${commonPlanName}의 ${(error as Error).message}` }, phases: new Map() };
+    return invalid(`${commonPlanName}의 ${(error as Error).message}`);
   }
   const phases = new Map<string, PhasePlan | string>();
+  const scopes: PhaseScope[] = [];
+  const orders = new Map<string, ReturnType<typeof phaseOrder>>();
   const phaseSources = new Map<string, string>();
   for (const { id, file } of plan.phases) {
     try {
       const value = await readJson(root, join(folder, file), source => {
         legacyDigest.update(JSON.stringify([file, source]));
       });
-      phases.set(id, parsePhasePlan(value, id));
+      const parsed = parsePhasePlan(value, id);
+      orders.set(id, phaseOrder(plan, id));
+      scopes.push(phaseScope(plan, parsed));
+      phases.set(id, parsed);
       const phase = value as { changes: Record<string, unknown>[] };
       const implementation = { ...phase, changes: phase.changes.map(({ pullRequests, ...change }) => change) };
       const source = planSource([file, implementation]);
@@ -393,20 +409,26 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
         : `${file}의 ${(error as Error).message}`);
     }
   }
+  const phaseError = [...phases.values()].find(phase => typeof phase === "string");
+  if (phaseError) {
+    if (fallback.id !== plan.id) {
+      // 정리 도중 단계 파일이 사라져도 공통 계획에서 작업과 정리 대상의 ID를 찾을 수 있어야 합니다.
+      fallback = { key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) =>
+        scopes.find(scope => scope.id === id) ?? { id, title, repositoryIds: [], unassigned: false, hasJointChecks: false }) };
+    }
+    return invalid(phaseError);
+  }
   const completionVersion = legacyDigest.copy().digest("hex");
   const hasImplementation = Boolean(plan.implementation?.length);
   const planVersion = hasImplementation ? digest.digest("hex") : undefined;
   const phaseVersions = new Map<string, string>();
   if (hasImplementation) {
     const common = planSource([identity, plan.id, plan.workspaces, plan.implementation, ...(plan.delivery ? [plan.delivery] : [])]);
-    for (const { id } of plan.phases) {
-      try {
-        const scope = phaseOrder(plan, id);
-        if (scope.every(phase => phaseSources.has(phase.id))) {
-          const source = planSource(["phase", id, common, scope.map(phase => [phase, phaseSources.get(phase.id)])]);
-          phaseVersions.set(id, createHash("sha256").update(source).digest("hex"));
-        }
-      } catch {}
+    for (const [id, scope] of orders) {
+      const checks = plan.jointChecks?.filter(group => group.phaseIds.some(link => scope.some(phase => phase.id === link)));
+      const source = planSource(["phase", id, common, scope.map(phase => [phase, phaseSources.get(phase.id)]),
+        ...(checks?.length ? [checks] : [])]);
+      phaseVersions.set(id, createHash("sha256").update(source).digest("hex"));
     }
   }
   let reviewFile: ReviewFile | string | undefined;
@@ -429,9 +451,9 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
   }
   const entry = { plan, phases, completionVersion, planVersion, phaseVersions, reviewFile, reviewDigest, reviewState,
     legacyPlanVersion: hasImplementation ? legacyDigest.digest("hex") : undefined, item: {
-    key, id: plan.id, title: plan.title, phases: plan.phases.map(({ id, title }) => ({ id, title })),
+    key, id: plan.id, title: plan.title, phases: scopes,
     repositoryIds: Array.from(new Set(plan.workspaces.map(({ repositoryId }) => repositoryId))),
-    hasImplementation, summary: { changes: [plan.review.change], locations: [] },
+    hasImplementation, hasJointChecks: Boolean(plan.jointChecks?.length), summary: { changes: [plan.review.change], locations: [] },
   } } satisfies TaskEntry;
   if (before && before.item.id === entry.item.id) {
     if (typeof reviewFile === "string" && before.pullReviews?.some(card => card.issues?.length)) {
@@ -742,15 +764,15 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
         throw new RequestError(409, "작업 이름이 바뀌었습니다. 최신 이름으로 다시 조회해 주세요.");
       }
       const ordered = [...new Set(plan.phases.flatMap(({ id }) => phaseOrder(plan, id)))];
-      const phases = ordered.map(({ id, title, dependsOn }) => {
+      const phases = ordered.map(({ id, dependsOn }) => {
         const phase = entry.phases.get(id);
         if (!phase || typeof phase === "string") throw new RequestError(409, phase ?? "세부 계획을 확인해 주세요.");
-        return { ...phase, title, dependsOn, planVersion: entry.phaseVersions?.get(id),
+        return { ...phase, ...entry.item.phases.find(scope => scope.id === id)!, dependsOn, planVersion: entry.phaseVersions?.get(id),
           tests: phase.tests ?? (plan.phases.length === 1 ? plan.review.tests : undefined) };
       });
       return { status: "found", task: { key: hit.key, id: plan.id, title: plan.title, folder },
         planVersion: entry.planVersion, closureVersion: entry.completionVersion, delivery: plan.delivery ?? "shared", review: plan.review,
-        workspaces: plan.workspaces, implementation: plan.implementation, phases, linkedPulls: references(entry) };
+        workspaces: plan.workspaces, implementation: plan.implementation, phases, jointChecks: plan.jointChecks, linkedPulls: references(entry) };
     },
     async localClosure(id, key) {
       const { entry, folder, plan } = await namedActiveTask(id, key);
@@ -808,13 +830,13 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
       const pullReviews = entry.pullReviews ?? [];
       const pullReviewError = !pullReviews.length && typeof entry.reviewFile === "string" ? entry.reviewFile : undefined;
       try {
-        const phases: PhasePreview[] = plan.phases.map(({ id, title }) => {
-          const phase = phaseSequence(plan, entry.phases, id).at(-1)!;
+        const phases: PhasePreview[] = entry.item.phases.map(scope => {
+          const phase = phaseSequence(plan, entry.phases, scope.id).at(-1)!;
           const tests = phase.tests ?? (plan.phases.length === 1 ? plan.review.tests : undefined);
-          return { id, title, summary: phase.summary, approach: phase.approach,
+          return { ...scope, summary: phase.summary, approach: phase.approach,
             changes: phase.changes.map(({ id, reason }) => ({ id, reason })), tests };
         });
-        return { review: plan.review, phases, pullReviews, pullReviewError, planVersion: entry.planVersion };
+        return { review: plan.review, phases, jointChecks: plan.jointChecks, pullReviews, pullReviewError, planVersion: entry.planVersion };
       } catch (error) {
         return { error: (error as Error).message, pullReviews, pullReviewError };
       }

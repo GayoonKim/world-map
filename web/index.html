@@ -104,6 +104,7 @@
         <h1 id="task-title"></h1>
         <div class="task-tabs" role="tablist" aria-label="작업 상세">
           <button id="task-plan-tab" type="button" role="tab" aria-selected="true" aria-controls="task-planned-panel">작업 계획</button>
+          <button id="task-joint-tab" type="button" role="tab" aria-selected="false" aria-controls="task-joint-panel" tabindex="-1" hidden>공동 검증</button>
           <button id="task-tests-tab" type="button" role="tab" aria-selected="false" aria-controls="task-tests-panel" tabindex="-1" hidden>테스트 계획</button>
           <button id="task-pr-tab" type="button" role="tab" aria-selected="false" aria-controls="task-pr-panel" tabindex="-1" hidden>PR 검토</button>
         </div>
@@ -114,6 +115,7 @@
             <section class="task-plan-lead" aria-labelledby="task-phase-title">
               <h2 id="task-phase-title"></h2>
               <p id="task-phase-summary"></p>
+              <button id="task-plan-joint" class="task-joint-link" type="button" hidden>이 단계의 공동 검증</button>
             </section>
             <section id="task-phase-changes" aria-labelledby="task-phase-changes-heading" hidden>
               <h2 id="task-phase-changes-heading">변경 내용</h2>
@@ -167,8 +169,14 @@
             </section>
           </article>
         </section>
+        <section id="task-joint-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-joint-tab" tabindex="0" hidden>
+          <button id="task-joint-return" class="task-joint-link" type="button" hidden>이 단계로 돌아가기</button>
+          <p id="task-joint-error" class="message task-error" role="status" hidden></p>
+          <div id="task-joint-groups"></div>
+        </section>
         <section id="task-tests-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-tests-tab" tabindex="0" hidden>
           <h2 id="task-tests-title" hidden></h2>
+          <button id="task-tests-joint" class="task-joint-link" type="button" hidden>이 단계의 공동 검증</button>
           <p id="task-tests-empty" class="message" hidden>이 단계에 등록된 테스트 계획이 없습니다.</p>
           <div id="task-tests"></div>
         </section>

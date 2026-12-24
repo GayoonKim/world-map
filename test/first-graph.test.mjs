@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { execFileSync, fork, spawn } from "node:child_process";
 import { createHash } from "node:crypto";
-import { once } from "node:events";
+import { EventEmitter, once } from "node:events";
 import { access, mkdir, mkdtemp, readFile, readdir, realpath, rename, rm, stat, statfs, symlink, unlink, writeFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { tmpdir } from "node:os";
@@ -15,6 +15,7 @@ import { chromium } from "playwright-core";
 import { matchHttp } from "../dist/group.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
+import { createTaskPlan, openTaskCatalogAt } from "../dist/tasks.js";
 import { issueCriteria } from "../dist/pr-review.js";
 import { analyzeSwift, collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph } from "../dist/swift.js";
 import { readGraph, readPublishedSource, writeGraph } from "../dist/database.js";
@@ -936,6 +937,267 @@ function testReview(change) {
   return { change, approach: { technology: "Swift", method: "기존 검사 함수를 호출합니다.", reason: "기존 로직을 재사용합니다." },
     examples: ["사진을 고르면 용량을 확인합니다."], acceptance: ["한도를 넘으면 업로드를 시작하지 않습니다."] };
 }
+
+function scopedPlan() {
+  const phases = [
+    {
+      id: "stop", summary: "새 기기에서 로그인하면 이전 기기의 사진 전송을 중단합니다.",
+      workspaces: ["app"],
+      changes: [{ id: "PhotoUpload.swift", reason: "이전 기기에서 전송 중인 사진을 멈추고 다시 로그인하도록 안내합니다." }],
+      approach: { technology: "Swift", method: "로그인 만료 알림을 받으면 진행 중인 전송을 취소하고 로그인 화면을 엽니다.",
+        reason: "사용자가 전송이 멈춘 이유를 알고 다시 로그인할 수 있습니다." },
+      tests: [{ name: "전송 중단", steps: "사진 전송 중에 로그인 만료 알림을 보냅니다.", expected: "전송이 중단되고 로그인 화면이 열립니다." }],
+    },
+    {
+      id: "reject", summary: "서버는 이전 기기의 게시 요청을 거절합니다.",
+      workspaces: ["server"],
+      changes: [{ id: "publish.ts", reason: "이전 기기에서 보낸 사진은 앨범에 게시되지 않습니다." }],
+      approach: { technology: "TypeScript", method: "게시 직전에 현재 로그인한 기기와 요청을 보낸 기기를 대조합니다.",
+        reason: "전송 중단 알림보다 게시 요청이 먼저 도착해도 이전 기기의 사진이 올라가지 않습니다." },
+      tests: [{ name: "게시 거절", steps: "이전 기기의 로그인 정보로 게시를 요청합니다.", expected: "게시를 거절하고 앨범을 그대로 유지합니다." }],
+    },
+  ];
+  const task = {
+    schemaVersion: 2, id: "photo-login", title: "새 기기 로그인 후 사진 전송 처리",
+    workspaces: [{ id: "app", repositoryId: "photo-app", path: "app" },
+      { id: "server", repositoryId: "photo-server", path: "server" }],
+    phases: [{ id: "stop", title: "이전 기기의 사진 전송 중단", file: "worldmap-plan-stop.json" },
+      { id: "reject", title: "이전 기기의 사진 게시 거절", file: "worldmap-plan-reject.json" }],
+    review: {
+      ...testReview("새 기기에서 로그인해도 이전 기기에서 전송하던 사진이 게시되지 않도록 합니다."),
+      approach: { technology: "Swift, TypeScript", method: "앱에서 전송을 중단하고 서버에서 게시 직전에 로그인 상태를 확인합니다.",
+        reason: "기기 간 알림이 늦게 도착해도 이전 기기에서 사진을 게시할 수 없습니다." },
+      examples: ["첫 기기에서 사진을 보내는 동안 두 번째 기기에서 로그인합니다."],
+      acceptance: ["첫 기기의 전송이 중단되고 앨범에 새 사진이 추가되지 않습니다."],
+    },
+    jointChecks: [{ id: "switch", title: "전송 중 새 기기에서 로그인", phaseIds: ["stop", "reject"],
+      tests: [{ name: "두 기기의 전송과 게시 결과", steps: "첫 기기에서 사진을 보내는 동안 두 번째 기기에서 로그인하고 앨범을 엽니다.",
+        expected: "첫 기기에는 다시 로그인하라는 안내가 표시되고 두 번째 기기의 앨범에는 새 사진이 없습니다." }] }],
+  };
+  return { task, phases };
+}
+
+test("저장소별 계획과 공동 검증은 저장 전 참조를 검사하고 연결된 단계의 승인 범위에만 반영한다", async t => {
+  const { project: root, after } = await makeWorkspace(t);
+  const { task, phases } = scopedPlan();
+  const repositories = new Set(task.workspaces.map(space => space.repositoryId));
+  task.implementation = task.workspaces.map(space => ({ workspace: space.id, baseCommit: "a".repeat(40) }));
+  task.phases.push({ id: "next", title: "전송 재개", file: "worldmap-plan-next.json", dependsOn: ["stop"] });
+  phases.push({ ...phases[0], id: "next" });
+  task.jointChecks[0].phaseIds = ["stop"];
+  const save = (common, parts = phases) => createTaskPlan(root, common, parts, repositories);
+  const group = task.jointChecks[0];
+  for (const jointChecks of [[group, group], ...[{ phaseIds: [] }, { phaseIds: ["missing"] }, { phaseIds: ["stop", "stop"] },
+    { tests: [] }, { tests: [{ ...group.tests[0], expected: "" }] }].map(change => [{ ...group, ...change }])]) {
+    await assert.rejects(save({ ...task, jointChecks }), /공동 검증|중복|기대 결과/);
+  }
+  for (const change of [{ workspaces: undefined }, { workspaces: ["app", "server"] }, { workspaces: ["missing"] }, { approach: undefined }]) {
+    await assert.rejects(save(task, [{ ...phases[0], ...change }, ...phases.slice(1)]), /세부 계획 stop/);
+  }
+  await assert.rejects(save({ ...task, phases: [{ ...task.phases[0], dependsOn: ["next"] }, ...task.phases.slice(1)] }), /순환/);
+  await assert.rejects(save(task, [phases[0], phases[0], phases[2]]), /한 번씩/);
+  assert.deepEqual(await readdir(root), []);
+  const { key, created } = await save(task);
+  assert.equal(created, true);
+  assert.equal((await save(task)).created, false);
+  const catalog = await openTaskCatalogAt(root, () => {}, undefined, { observePullReviews: false });
+  after.unshift(() => catalog.close());
+  const list = catalog.list();
+  const preview = catalog.preview(key, list.revision);
+  const before = await catalog.lookupTask({ title: task.title });
+  assert.deepEqual(list.tasks[0].phases.map(p => p.repositoryIds), [["photo-app"], ["photo-server"], ["photo-app"]]);
+  assert.deepEqual(preview.phases.map(p => p.repositoryIds), before.phases.map(p => p.repositoryIds));
+  assert.deepEqual(preview.jointChecks, before.jointChecks);
+  assert.deepEqual((await catalog.preparation(key, task.id)).targets.map(p => p.id), ["app", "server"]);
+  const folder = join(root, key);
+  const common = join(folder, "worldmap-task.json");
+  const original = await readFile(common, "utf8");
+  assert.deepEqual(JSON.parse(original), task);
+  group.tests[0].expected = "첫 기기에서 전송을 멈춥니다.";
+  await atomicSave(common, JSON.stringify(task));
+  const changed = await catalog.lookupTask({ taskId: task.id });
+  assert.notEqual(changed.planVersion, before.planVersion);
+  assert.deepEqual(changed.phases.map((p, i) => p.planVersion === before.phases[i].planVersion), [false, true, false]);
+  phases[0].changes[0].pullRequests = [{ repository: "team/photo", number: 12 }];
+  await atomicSave(join(folder, task.phases[0].file), JSON.stringify(phases[0]));
+  const linked = await catalog.lookupTask({ taskId: task.id });
+  assert.equal(linked.planVersion, changed.planVersion);
+  assert.deepEqual(linked.phases.map(p => p.planVersion), changed.phases.map(p => p.planVersion));
+  task.delivery = "separate";
+  task.implementation.pop();
+  await atomicSave(common, JSON.stringify(task));
+  await assert.rejects(catalog.preparation(key, task.id, "reject"), /작업 공간|수정 대상/);
+});
+
+test("기존 계획의 재등록은 원문을 유지하고 단계 오류 중 사라진 PR 검토 기록은 보류한다", async t => {
+  const { project: root, after } = await makeWorkspace(t);
+  const { task, phases } = scopedPlan();
+  const repositories = new Set(task.workspaces.map(space => space.repositoryId));
+  delete phases[0].approach;
+  delete phases[0].workspaces;
+  task.implementation = [{ workspace: "app", baseCommit: "a".repeat(40) }];
+  const key = "previous";
+  const folder = join(root, key);
+  const phaseFile = join(folder, task.phases[0].file);
+  const report = join(folder, "worldmap-pr-review.json");
+  await mkdir(folder);
+  await writeFile(join(folder, "worldmap-task.json"), JSON.stringify(task));
+  for (const [i, phase] of phases.entries()) await writeFile(join(folder, task.phases[i].file), JSON.stringify(phase));
+  assert.equal((await createTaskPlan(root, task, phases, repositories)).created, false);
+  await writeFile(report, JSON.stringify({ schemaVersion: 3, planVersion: "a".repeat(64), issues: [], reviews: [] }));
+  const events = new EventEmitter();
+  const catalog = await openTaskCatalogAt(root, () => events.emit("changed"), undefined, { observePullReviews: false });
+  after.unshift(() => catalog.close());
+  const until = async predicate => {
+    const signal = AbortSignal.timeout(5000);
+    while (!predicate(catalog.list().tasks[0])) await once(events, "changed", { signal });
+  };
+  const initial = catalog.list();
+  assert.equal(initial.tasks[0].phases[0].unassigned, true);
+  await atomicSave(phaseFile, JSON.stringify({ ...phases[0], workspaces: ["missing"] }));
+  await until(item => item.error?.includes("missing"));
+  assert.deepEqual(catalog.list().tasks[0].phases, initial.tasks[0].phases);
+  assert.equal(catalog.taskContext(key, task.id), undefined);
+  const restarted = await openTaskCatalogAt(root, () => {}, undefined, { observePullReviews: false });
+  after.unshift(() => restarted.close());
+  const [invalid] = restarted.list().tasks;
+  assert.equal(invalid.id, task.id);
+  assert.deepEqual(invalid.phases.map(phase => phase.id), task.phases.map(phase => phase.id));
+  assert.equal(restarted.taskContext(key, task.id), undefined);
+  assert.match(restarted.preview(key, restarted.list().revision).error, /missing/);
+  await unlink(report);
+  await atomicSave(phaseFile, JSON.stringify(phases[0]));
+  await until(item => !item.error);
+  const result = await catalog.completionReview(key, task.id);
+  assert.equal(result.state, "v3");
+  assert.match(result.error, /PR 검토 기록/);
+});
+
+async function scopedWorkspace(t) {
+  const { root, project, after } = await makeWorkspace(t);
+  const config = join(project, ".worldmap");
+  const tasks = join(root, "tasks");
+  const { task, phases } = scopedPlan();
+  await mkdir(config);
+  await mkdir(tasks);
+  const repositories = task.workspaces.map(({ repositoryId: id }) => ({ id, path: join(root, id) }));
+  for (const { path } of repositories) {
+    await mkdir(path);
+    execFileSync("git", ["init", "--quiet", path], { env: gitEnvironment });
+    await writeFile(join(path, "photo.ts"), "export function upload() {}\n");
+  }
+  await writeFile(join(config, "repository.json"), JSON.stringify({ repositories }));
+  const server = await startServer(project, undefined, ["--tasks-dir", tasks]);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 860 } });
+  page.setDefaultTimeout(8_000);
+  const call = await trackPageTools(page);
+  await page.goto(server.url);
+  await showTasks(page);
+  const read = async () => JSON.parse((await call("read_selected_task")).content[0].text).selected;
+  return { task, phases, tasks, page, call, read };
+}
+
+test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마지막 유효한 내용을 유지한다", { timeout: 35_000 }, async t => {
+  const { task, phases, tasks, page, read, call } = await scopedWorkspace(t);
+  const group = task.jointChecks[0];
+  task.jointChecks.unshift({ id: "before", title: "전송 전 로그인 확인", phaseIds: ["stop"],
+    tests: [{ name: "로그인 만료", steps: "로그인이 만료된 뒤 사진을 선택합니다.", expected: "전송을 시작하지 않습니다." }] });
+  const created = JSON.parse((await call("create_task_plan", { task, phases })).content[0].text);
+  const folders = taskFolders(page, task.title);
+  const work = page.getByRole("tabpanel", { name: "작업 계획" });
+  const tests = page.getByRole("tabpanel", { name: "테스트 계획" });
+  const jointTab = page.getByRole("tab", { name: "공동 검증" });
+  const joint = page.getByRole("tabpanel", { name: "공동 검증" });
+  const link = page.getByRole("button", { name: "이 단계의 공동 검증" });
+  const back = page.getByRole("button", { name: "이 단계로 돌아가기" });
+  for (const [index, phase] of phases.entries()) {
+    const folder = folders.nth(index);
+    await folder.locator("summary").click();
+    await work.getByText(task.review.change, { exact: true }).waitFor();
+    assert.deepEqual(await folder.locator(".task-row-title").allTextContents(), [task.phases[index].title]);
+    const common = await read();
+    assert.equal(common.task.id, task.id);
+    assert.equal(common.phaseId, undefined);
+    assert.deepEqual(common.jointChecks, task.jointChecks);
+    await jointTab.click();
+    assert.equal(await joint.locator("details").count(), 2);
+    await joint.getByText(group.title, { exact: true }).click();
+    await joint.getByText(group.tests[0].expected, { exact: true }).waitFor();
+    await folder.getByRole("button", { name: task.phases[index].title }).click();
+    assert.equal(await jointTab.count(), 0);
+    const selected = await read();
+    assert.equal(selected.repositoryId, task.workspaces[index].repositoryId);
+    assert.deepEqual(selected.jointChecks, task.jointChecks.filter(check => check.phaseIds.includes(phase.id)));
+    const content = await work.innerText();
+    for (const text of [phase.summary, phase.changes[0].reason, phase.approach.method, phase.approach.reason]) {
+      assert.ok(content.includes(text));
+    }
+    assert.ok(!content.includes(phase.changes[0].id) && !content.includes(phases[1 - index].summary));
+    await page.getByRole("tab", { name: "테스트 계획" }).click();
+    await tests.getByText(phase.tests[0].expected, { exact: true }).waitFor();
+    assert.equal(await tests.getByText(phases[1 - index].tests[0].expected).count(), 0);
+    if (index === 1) await page.getByRole("tab", { name: "작업 계획" }).click();
+    await link.press("Enter");
+    assert.equal((await read()).scope, "task");
+    assert.deepEqual(await joint.locator("details[open]").evaluateAll(groups => groups.map(item => item.dataset.group)),
+      selected.jointChecks.map(check => check.id));
+    await back.press("Enter");
+    assert.deepEqual(await read(), selected);
+    assert.ok(await (index === 1 ? work : tests).isVisible());
+    assert.ok(await link.evaluate(button => button === document.activeElement));
+  }
+  const common = join(tasks, created.key, "worldmap-task.json");
+  await link.click();
+  await atomicSave(common, JSON.stringify({ ...task, jointChecks: [{ ...group, phaseIds: ["missing"] }] }));
+  await page.getByText(/마지막 유효 미리보기를 표시합니다.*missing/).waitFor();
+  assert.ok(await joint.getByText(group.tests[0].expected, { exact: true }).isVisible());
+  await atomicSave(common, JSON.stringify({ ...task, jointChecks: [{ ...group, phaseIds: ["stop"] }] }));
+  await page.getByText(/검증 연결이 바뀌었습니다/).waitFor();
+  assert.equal(await joint.locator("details[open]").count(), 0);
+  await back.click();
+  assert.equal((await read()).phaseId, "reject");
+  assert.equal(await link.count(), 0);
+});
+
+test("저장소별 목록에서 기존 담당 미지정 항목과 등록 해제된 저장소의 계획을 보존한다", { timeout: 30_000 }, async t => {
+  const { task, phases, tasks, page, read } = await scopedWorkspace(t);
+  const folder = join(tasks, "previous");
+  await mkdir(folder);
+  delete task.jointChecks;
+  task.workspaces.push({ id: "old", repositoryId: "removed", path: "old" });
+  task.phases.push({ id: "mixed", title: "기기 간 전송 결과 비교", file: "worldmap-plan-mixed.json" },
+    { id: "old", title: "이전 기기의 기록 확인", file: "worldmap-plan-old.json" });
+  phases.push({ ...phases[0], id: "mixed", workspaces: ["app", "server"] }, { ...phases[1], id: "old", workspaces: ["old"] });
+  const common = join(folder, "worldmap-task.json");
+  for (const [i, phase] of phases.entries()) await writeFile(join(folder, task.phases[i].file), JSON.stringify(phase));
+  await writeFile(common, JSON.stringify(task));
+  const rows = page.locator("#task-list .task-folder");
+  await rows.nth(2).waitFor();
+  const list = id => page.locator(`#task-list details[data-repository="${id}"] .task-folder`);
+  for (const [id, titles] of [["photo-app", [0, 2]], ["photo-server", [1, 2]], ["", [3]]]) {
+    const group = list(id);
+    await group.locator("summary").click();
+    assert.deepEqual(await group.locator(".task-row-title").allTextContents(), titles.map(index => task.phases[index].title));
+    assert.equal(await group.locator(".task-unassigned").count(), id ? 1 : 0);
+    assert.equal((await read()).scope, "task");
+  }
+  const mixed = rows.getByRole("button", { name: /기기 간 전송 결과 비교.*담당 미지정/ });
+  await mixed.last().press("Enter");
+  const selected = await read();
+  assert.equal(selected.repositoryId, "photo-server");
+  assert.deepEqual(selected.phase.repositoryIds, ["photo-app", "photo-server"]);
+  assert.equal(selected.phase.unassigned, true);
+  await atomicSave(common, JSON.stringify({ ...task, title: task.title + " 확인" }));
+  await page.locator("#task-title").filter({ hasText: task.title + " 확인" }).waitFor();
+  assert.deepEqual(await mixed.evaluateAll(buttons => buttons.map(row => row.getAttribute("aria-pressed"))), ["false", "true"]);
+  assert.equal((await read()).phaseId, "mixed");
+  await list("").getByRole("button", { name: task.phases[3].title }).click();
+  assert.deepEqual((await read()).phase.repositoryIds, ["removed"]);
+  assert.deepEqual(JSON.parse(await readFile(join(folder, task.phases[2].file))), phases[2]);
+});
 
 function photoPlan() {
   const phase = {
@@ -2332,11 +2594,14 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   await phaseFolders.first().locator("summary").click();
   await phaseFolders.nth(1).locator("summary").click();
   await page.getByRole("button", { name: "전체 코드 지도" }).click();
-  const phaseRows = phaseFolders.getByRole("button", { name: "크기 검사 추가", exact: true });
+  const phaseRows = phaseFolders.getByRole("button", { name: /크기 검사 추가.*담당 미지정/ });
   assert.deepEqual(await rowStyle(phaseRows.nth(1)), fileRowStyle);
   await phaseRows.nth(1).click();
-  assert.deepEqual(await phaseRows.evaluateAll(rows => rows.map(row => row.getAttribute("aria-pressed"))), ["true", "true"]);
+  assert.deepEqual(await phaseRows.evaluateAll(rows => rows.map(row => row.getAttribute("aria-pressed"))), ["false", "true"]);
   assert.notEqual((await rowStyle(phaseRows.nth(1))).backgroundColor, fileRowStyle.backgroundColor);
+  await phaseRows.first().press("Enter");
+  assert.deepEqual(await phaseRows.evaluateAll(rows => rows.map(row => row.getAttribute("aria-pressed"))), ["true", "false"]);
+  assert.notEqual((await rowStyle(phaseRows.first())).backgroundColor, fileRowStyle.backgroundColor);
   await page.getByRole("button", { name: "전체 코드 지도" }).click();
   assert.equal(await map.getByRole("heading", { name: "미디어 서버", exact: true }).isVisible(), true);
   await server.stop();

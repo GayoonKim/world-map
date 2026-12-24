@@ -937,7 +937,9 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
     async resume(key: string, id: string, request: string) {
       if (await dependencies.transferred?.(id)) return;
       const keyId = slot(key, id);
-      if (resuming.has(keyId) || arming.has(keyId) || !catalog()?.taskContext(key, id)) return;
+      if (resuming.has(keyId) || arming.has(keyId)) return;
+      const context = catalog()?.taskContext(key, id);
+      if (!context && !dependencies.suppliedPull) return;
       resuming.add(keyId);
       let resumed = false;
       try {
@@ -946,6 +948,8 @@ export function remoteCompletion(config: string, catalog: () => TaskCatalog | un
           if (active.has(scoped)) continue;
           const record = await load(key, id, phaseId);
           if (!record || record.state === "completed") continue;
+          // 파일 정리 중 중단된 경우 삭제한 단계 대신 저장된 정리 기록과 남은 파일을 대조합니다.
+          if (!context && (record.state !== "files" || !record.removal)) continue;
           await checkFolder(record);
           record.request = request;
           await save(record);

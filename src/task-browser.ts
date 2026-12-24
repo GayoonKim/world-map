@@ -1,6 +1,6 @@
-import type { MapSelection, MapTaskProgress } from "./mcp-contract.js";
+import { phaseLocations, selectedChecks, type MapSelection, type MapTaskProgress } from "./mcp-contract.js";
 import { showFloatingWindow } from "./source-window-browser.js";
-import type { CompletedTask, PhasePreview, TaskItem, TaskList, TaskPreview,
+import type { CompletedTask, JointCheck, PhasePreview, PlannedTest, TaskItem, TaskList, TaskPreview,
   TaskReview, TaskReviewAlternative } from "./plan.js";
 
 import type { IssueView, ReviewView } from "./pr-review.js";
@@ -128,8 +128,11 @@ export function showTaskPreviews(
   const alternativeTables = get("task-review-alternative-tables");
   let catalog: TaskList = { tasks: [], revision: 0 };
   let repositoryNames = new Map<string, string>();
+  let repositoriesReady = false;
+  let pendingSelection: MapSelection = null;
   let selected: TaskItem | undefined;
   let selectedPhase: string | undefined;
+  let selectedRepository: string | undefined;
   let viewingMcpMap = false;
   let phaseProgress = new Map<string, MapTaskProgress["status"]>();
   let listRequest = 0;
@@ -138,7 +141,12 @@ export function showTaskPreviews(
   const planTab = get<HTMLButtonElement>("task-plan-tab");
   const prTab = get<HTMLButtonElement>("task-pr-tab");
   const testsTab = get<HTMLButtonElement>("task-tests-tab");
-  const tabs = [planTab, testsTab, prTab];
+  const jointTab = get<HTMLButtonElement>("task-joint-tab");
+  const jointGroups = get("task-joint-groups");
+  const jointReturn = get<HTMLButtonElement>("task-joint-return");
+  const jointLinks = [get<HTMLButtonElement>("task-plan-joint"), get<HTMLButtonElement>("task-tests-joint")];
+  let origin: { phaseId: string; repositoryId: string; tab: HTMLButtonElement; groupIds: string[] } | undefined;
+  const tabs = [planTab, jointTab, testsTab, prTab];
   let activeTab = planTab;
   let renderedPullReviews = "";
   let highlightedReview: string | undefined;
@@ -278,7 +286,8 @@ export function showTaskPreviews(
     const review = preview?.review;
     get("task-phase").hidden = selectedPhase === undefined;
     get("task-review").hidden = selectedPhase !== undefined || !review;
-    get("task-phase-title").textContent = task.phases.find(({ id }) => id === selectedPhase)?.title ?? "";
+    const scope = task.phases.find(({ id }) => id === selectedPhase);
+    get("task-phase-title").textContent = scope?.title ?? "";
     renderReviewText(get("task-phase-summary"), phase?.summary ?? "");
     get("task-phase-changes").hidden = !phase?.changes.length;
     get("task-phase-change-list").replaceChildren(...(phase?.changes ?? []).map(({ reason }) => {
@@ -289,6 +298,9 @@ export function showTaskPreviews(
     phaseDetails.hidden = !phase?.approach;
     if (phase?.approach) showApproach(phaseDetails, phase.approach);
     setTabHidden(testsTab, selectedPhase === undefined);
+    setTabHidden(jointTab, selectedPhase !== undefined || (!task.hasJointChecks && !origin));
+    for (const link of jointLinks) link.hidden = !scope?.hasJointChecks;
+    showJointChecks(preview?.jointChecks ?? []);
     showTests(phase);
     showPullReviews(task, preview?.pullReviews ?? [], preview?.pullReviewError);
     if (selectedPhase !== undefined || !review) return;
@@ -326,25 +338,87 @@ export function showTaskPreviews(
     return list;
   }
 
-  function showTests(phase: PhasePreview | undefined): void {
-    const tests = phase?.tests ?? [];
-    const title = get("task-tests-title");
-    title.hidden = phase === undefined;
-    title.textContent = phase?.title ?? "";
-    get("task-tests-empty").hidden = !phase || Boolean(tests.length);
-    get("task-tests").replaceChildren(...tests.map((test, index) => {
+  function testCards(tests: PlannedTest[], prefix: string) {
+    return tests.map((test, index) => {
       const article = document.createElement("article");
       article.className = "task-test-card";
       const heading = document.createElement("h3");
-      heading.id = `task-test-${index}`;
+      heading.id = `${prefix}-${index}`;
       renderReviewText(heading, test.name);
       article.setAttribute("aria-labelledby", heading.id);
       const fields: [string, string][] = [["확인 방법", test.steps], ["통과 기준", test.expected]];
       if (test.basis) fields.push(["운영 근거", test.basis]);
       article.append(heading, reviewFacts(fields));
       return article;
-    }));
+    });
   }
+
+  function showTests(phase: PhasePreview | undefined): void {
+    const tests = phase?.tests ?? [];
+    const title = get("task-tests-title");
+    title.hidden = phase === undefined;
+    title.textContent = phase?.title ?? "";
+    get("task-tests-empty").hidden = !phase || Boolean(tests.length);
+    get("task-tests").replaceChildren(...testCards(tests, "task-test"));
+  }
+
+  function showJointChecks(groups: JointCheck[]): void {
+    const error = get("task-joint-error");
+    const previous = Array.from(jointGroups.querySelectorAll("details"));
+    const focused = previous.find(group => group.contains(document.activeElement))?.dataset.group;
+    const expanded = new Set(previous.filter(group => group.open).map(group => group.dataset.group));
+    jointReturn.hidden = !origin;
+    error.hidden = !origin || origin.groupIds.every(id =>
+      groups.some(group => group.id === id && group.phaseIds.includes(origin!.phaseId)));
+    error.textContent = error.hidden ? "" : "검증 연결이 바뀌었습니다. 작업 계획에서 현재 단계를 다시 확인해 주세요.";
+    jointGroups.replaceChildren(...groups.map((group, index) => {
+      const details = document.createElement("details");
+      details.dataset.group = group.id;
+      details.open = expanded.has(group.id) && (!origin?.groupIds.includes(group.id) || group.phaseIds.includes(origin.phaseId));
+      const heading = document.createElement("summary");
+      const title = document.createElement("span");
+      title.textContent = group.title;
+      const count = document.createElement("span");
+      count.textContent = `검사 ${group.tests.length}개`;
+      heading.append(title, count);
+      details.append(heading, ...testCards(group.tests, `task-joint-${index}`));
+      return details;
+    }));
+    if (focused) {
+      const group = Array.from(jointGroups.querySelectorAll("details")).find(item => item.dataset.group === focused);
+      (group?.querySelector("summary") ?? activeTab).focus({ preventScroll: true });
+    }
+  }
+
+  function openJointChecks() {
+    if (!selected || !selectedPhase || selectedRepository === undefined) return;
+    const preview = cache.get(taskViewKey(selected))?.preview;
+    const groups = preview && selectedChecks(preview, selectedPhase);
+    if (!groups?.length) {
+      notice.textContent = "공동 검증 연결을 확인할 수 없습니다. 현재 작업 계획을 다시 열어 주세요.";
+      return;
+    }
+    origin = { phaseId: selectedPhase, repositoryId: selectedRepository, tab: activeTab, groupIds: groups.map(group => group.id) };
+    open(selected);
+    showTab(jointTab);
+    let first: HTMLElement | undefined;
+    for (const group of jointGroups.querySelectorAll("details")) {
+      group.open = origin.groupIds.includes(group.dataset.group!);
+      if (group.open) first ??= group.querySelector("summary")!;
+    }
+    first?.focus();
+    first?.scrollIntoView({ block: "nearest" });
+  }
+
+  for (const link of jointLinks) link.addEventListener("click", openJointChecks);
+  jointReturn.addEventListener("click", () => {
+    if (!selected || !origin) return;
+    const { phaseId, repositoryId, tab } = origin;
+    selectTask(selected, phaseId, repositoryId);
+    if (selectedPhase) showTab(tab);
+    const link = jointLinks.find(item => !item.hidden && !item.closest("[hidden]"));
+    (link ?? activeTab).focus();
+  });
 
   function reviewLink(label: string, url: string, showArrow = true): HTMLAnchorElement {
     const link = document.createElement("a");
@@ -560,8 +634,9 @@ export function showTaskPreviews(
     get("task-list-message").textContent = catalog.error ?? (catalog.tasks.length ? "" : "진행 중 작업이 없습니다.");
     const groups = new Map<string, TaskItem[]>();
     for (const task of catalog.tasks) {
-      const ids = (task.repositoryIds ?? []).filter(id => repositoryNames.has(id));
-      for (const id of ids.length ? ids : [""]) {
+      const ids = new Set((task.repositoryIds ?? []).filter(id => repositoryNames.has(id)));
+      if (!ids.size || task.phases.some(phase => phaseLocations(phase, repositoryNames).has(""))) ids.add("");
+      for (const id of ids) {
         const group = groups.get(id) ?? [];
         group.push(task);
         groups.set(id, group);
@@ -590,7 +665,7 @@ export function showTaskPreviews(
         taskHeading.dataset.navigationKey = JSON.stringify([repository, taskKey]);
         taskHeading.title = task.title;
         const sameTask = selected !== undefined && taskViewKey(selected) === taskKey;
-        taskFolder.open = (sameTask && selectedPhase !== undefined) ||
+        taskFolder.open = (sameTask && selectedPhase !== undefined && selectedRepository === repository) ||
           (expanded.get(taskHeading.dataset.navigationKey) ?? expandedTasks.has(taskKey));
         if (sameTask && selectedPhase === undefined) taskHeading.setAttribute("aria-current", "true");
         taskHeading.addEventListener("click", event => {
@@ -626,16 +701,23 @@ export function showTaskPreviews(
         }
         const phases = document.createElement("ul");
         for (const phase of task.phases) {
+          if (!phaseLocations(phase, repositoryNames).has(repository)) continue;
           const phaseItem = document.createElement("li");
-          const active = sameTask && selectedPhase === phase.id;
+          const active = sameTask && selectedPhase === phase.id && selectedRepository === repository;
           const row = button(phase.title, JSON.stringify([repository, taskKey, phase.id]), active,
-            () => selectTask(task, phase.id));
+            () => selectTask(task, phase.id, repository));
           row.className = "sidebar-tree-item";
           row.title = phase.title;
           const label = document.createElement("span");
           label.className = "task-row-title";
           label.textContent = phase.title;
           row.replaceChildren(label);
+          if (phase.unassigned) {
+            const owner = document.createElement("span");
+            owner.className = "task-row-status task-unassigned";
+            owner.textContent = "담당 미지정";
+            row.append(owner);
+          }
           const progress = phaseProgress.get(JSON.stringify([task.key, phase.id]));
           if (progress) {
             const state = document.createElement("span");
@@ -657,9 +739,12 @@ export function showTaskPreviews(
   }
 
   function close(): void {
+    pendingSelection = null;
+    origin = undefined;
     viewingMcpMap = false;
     selected = undefined;
     selectedPhase = undefined;
+    selectedRepository = undefined;
     highlightedReview = highlightedContext = undefined;
     renderedPullReviews = "";
     previewRequest++;
@@ -671,21 +756,32 @@ export function showTaskPreviews(
     contextChanged();
   }
 
-  function selectTask(task: TaskItem, phaseId?: string): void {
+  function selectTask(task: TaskItem, phaseId?: string, repositoryId?: string): void {
     viewingMcpMap = false;
+    pendingSelection = null;
+    origin = undefined;
+    jointGroups.replaceChildren();
     const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
     showTab(planTab);
-    open(task, phaseId);
+    open(task, phaseId, repositoryId);
     if (changedTask) events.dispatchEvent(new CustomEvent<TaskItem>("task-selected", { detail: task }));
   }
 
-  function open(task: TaskItem, phaseId?: string): void {
+  function open(task: TaskItem, phaseId?: string, repositoryId?: string): void {
+    const phase = task.phases.find(phase => phase.id === phaseId);
+    const locations = phase && phaseLocations(phase, repositoryNames);
+    if (repositoryId === undefined && locations?.size === 1) repositoryId = [...locations][0];
+    if (repositoryId === undefined || !locations?.has(repositoryId)) {
+      phaseId = repositoryId = undefined;
+    }
     if (!selected || taskViewKey(selected) !== taskViewKey(task) || selectedPhase !== phaseId) {
+      map.scrollTop = 0;
       highlightedReview = highlightedContext = undefined;
       renderedPullReviews = "";
     }
     selected = task;
     selectedPhase = phaseId;
+    selectedRepository = repositoryId;
     contextChanged();
     const key = taskViewKey(task);
     const cached = cache.get(key);
@@ -745,11 +841,9 @@ export function showTaskPreviews(
       for (const key of cache.keys()) if (!valid.has(key)) cache.delete(key);
       if (selected) {
         const key = taskViewKey(selected);
-        const phaseId = selectedPhase;
         const task = data.tasks.find(task => taskViewKey(task) === key);
         if (task) {
-          const keptPhase = task.error || task.phases.some(({ id }) => id === phaseId) ? phaseId : undefined;
-          open(task, keptPhase);
+          open(task, selectedPhase, selectedRepository);
         } else close();
       } else {
         listView();
@@ -793,11 +887,13 @@ export function showTaskPreviews(
     if (!preview.review) throw new Error(preview.error ?? "선택한 작업의 계획을 확인할 수 없습니다.");
     const identity = { key: task.key, id: task.id, title: task.title };
     if (phaseId === undefined) return { repositories, selected: {
-      scope: "task", task: identity, review: preview.review, phases: task.phases, planVersion: preview.planVersion,
+      scope: "task", task: identity, review: preview.review, phases: task.phases, jointChecks: preview.jointChecks,
+      planVersion: preview.planVersion,
     } };
     const phase = preview.phases?.find(({ id }) => id === phaseId);
     if (!phase) throw new Error("선택한 하위 단계의 계획을 확인할 수 없습니다.");
-    return { repositories, selected: { scope: "phase", task: identity, phaseId, phase } };
+    return { repositories, selected: { scope: "phase", task: identity, phaseId, repositoryId: selectedRepository,
+      phase, jointChecks: selectedChecks(preview, phaseId) } };
   }
 
   async function readSelectedPull() {
@@ -818,20 +914,26 @@ export function showTaskPreviews(
   }
 
   function mapSelection(): MapSelection {
+    if (pendingSelection) return pendingSelection;
     if (!selected?.id) return null;
     const pr = activeTab === prTab && highlightedContext ?
       { repository: highlightedContext.repository, number: highlightedContext.number } : undefined;
-    return { taskId: selected.id, phaseId: selectedPhase, pr };
+    return { taskId: selected.id, phaseId: selectedPhase, repositoryId: selectedRepository, pr };
   }
 
   async function restoreMapSelection(selection: MapSelection) {
+    pendingSelection = null;
     if (!selection) return;
+    if (selection.phaseId && !repositoriesReady) {
+      pendingSelection = selection;
+      return;
+    }
     const before = previewRequest;
     if (!catalog.tasks.some(item => item.id === selection.taskId)) await refresh();
     if (before !== previewRequest) return;
     const task = catalog.tasks.find(item => item.id === selection.taskId);
     if (task) {
-      selectTask(task, task.phases.some(phase => phase.id === selection.phaseId) ? selection.phaseId : undefined);
+      selectTask(task, selection.phaseId, selection.repositoryId);
       if (selection.pr && !selectedPhase) {
         const preview = await currentPreview(task).catch(() => undefined);
         const pr = selection.pr;
@@ -855,9 +957,16 @@ export function showTaskPreviews(
   }
 
   const updateTaskRepositories = (names: Map<string, string>) => {
-    if (names.size === repositoryNames.size && Array.from(names).every(([id, name]) => repositoryNames.get(id) === name)) return;
+    if (repositoriesReady && names.size === repositoryNames.size && Array.from(names).every(([id, name]) => repositoryNames.get(id) === name)) return;
+    repositoriesReady = true;
     repositoryNames = names;
-    listView();
+    if (selected && selectedPhase) open(selected, selectedPhase, selectedRepository);
+    else listView();
+    if (pendingSelection) {
+      const selection = pendingSelection;
+      pendingSelection = null;
+      void restoreMapSelection(selection);
+    }
   };
   return { updateTaskRepositories, readSelectedTask, readSelectedPull, mapSelection, restoreMapSelection, showMcpMap };
 }

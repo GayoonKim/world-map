@@ -486,7 +486,26 @@ button:disabled { opacity: .65; cursor: default; }
 }
 #task-list .task-folder > summary .task-row-status { margin-inline-start: 6px; }
 #task-phase-summary { white-space: pre-wrap; }
+.task-joint-link {
+  min-height: 40px; margin-block-start: 8px; padding: 6px 10px; border-radius: 6px;
+  color: var(--accent); background: transparent; font-size: 14px; font-weight: 650;
+  text-decoration: underline; text-underline-offset: 4px;
+}
+.task-joint-link:hover { background: var(--surface); }
+#task-tests-joint, #task-joint-return { margin-block: 0 12px; }
+#task-joint-groups { display: grid; gap: 10px; }
+#task-joint-groups details { min-width: 0; border: 1px solid var(--border); border-radius: 8px; }
+#task-joint-groups summary {
+  padding: 12px var(--task-inset); cursor: pointer; color: var(--task-ink); font-weight: 650;
+  line-height: 1.5; scroll-margin-block-start: 56px;
+}
+#task-joint-groups summary:hover { background: var(--surface); }
+#task-joint-groups details[open] summary { color: var(--accent); }
+#task-joint-groups summary span + span { margin-inline-start: 12px; color: var(--muted); font-size: 13px; white-space: nowrap; }
+#task-joint-groups .task-test-card { border: 0; border-top: 1px solid var(--border); border-radius: 0; }
+#task-joint-groups .task-test-card:last-child { border-radius: 0 0 8px 8px; }
 .task-row-status { grid-column: 2; }
+.task-unassigned { justify-self: start; font-weight: 600; }
 .task-tabs {
   position: sticky; inset-block-start: 0; z-index: 1; display: flex; flex-wrap: wrap; gap: 2px 6px;
   border-bottom: 1px solid var(--border); background: var(--canvas);
@@ -563,7 +582,7 @@ button:disabled { opacity: .65; cursor: default; }
 .task-pr-status[data-status="hold"]::before { border-radius: 1px; }
 @media (pointer: coarse) {
   .panel-button, .map-search-fields :is(input, button), .map-toolbar button, .node-source header button,
-  .task-tabs button, .task-pr-control, [data-task-view] #task-list :is(summary, .sidebar-tree-item) { min-height: 44px; }
+  .task-tabs button, .task-joint-link, .task-pr-control, [data-task-view] #task-list :is(summary, .sidebar-tree-item) { min-height: 44px; }
   .panel-button, .node-source header button { min-width: 44px; }
 }
 @container task-content (max-width: 400px) {
