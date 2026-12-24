@@ -124,6 +124,123 @@ const draft = (base, repository = repositoryName) => ({
     ] }],
 });
 
+test("공통 단계의 저장소 위치를 연결한 탭에 복원하고 승인 대상과 분리한다", { timeout: 90_000 }, async t => {
+  const f = await fixture(t);
+  await f.stop();
+  const server = join(f.project, "media-server");
+  await mkdir(server);
+  git(server, "init", "-qb", "main");
+  await writeFile(join(server, "photo.ts"), "export function publish() {}\n");
+  await json(join(f.config, "repository.json"), { repositories: [
+    { id: "photos", path: f.repo }, { id: "server", path: server },
+  ] });
+  const { task, phases } = draft(f.base);
+  task.delivery = "shared";
+  task.workspaces.push({ id: "server", repositoryId: "server", path: "server" });
+  phases[0].workspaces = ["photos"];
+  const folder = join(f.config, "tasks", "previous");
+  await mkdir(folder, { recursive: true });
+  await json(join(folder, "worldmap-task.json"), task);
+  for (const [index, phase] of phases.entries()) await json(join(folder, task.phases[index].file), phase);
+  await f.start();
+  const client = new Client({ name: "world-map-mcp-integration", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [command, "mcp", "--project", f.project] }));
+  t.after(() => client.close());
+  const call = async (name, args) => (await client.callTool({ name, arguments: args })).structuredContent;
+  const open = { requestId: uuid() };
+  const launch = await call("open_world_map", open);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(launch.url);
+  await until(() => call("open_world_map", open), result => result.status === "connected", "탭 연결");
+  const read = () => call("read_selected_task", { connectionId: launch.connectionId });
+  await page.getByRole("tab", { name: "진행 중 작업" }).click();
+  const rows = page.locator("#task-list .task-folder");
+  const mixed = rows.getByRole("button", { name: /2단계 사진 응답.*담당 미지정/, includeHidden: true });
+  const versions = [];
+  for (const [index, location] of ["photos", "server"].entries()) {
+    await rows.nth(index).locator("summary").click();
+    await mixed.nth(index).press("Enter");
+    const result = await until(read, result => result?.selected?.repositoryId === location, "저장소 위치 선택");
+    assert.equal(result.selected.phaseId, "phase-2");
+    assert.equal(result.selected.phase.unassigned, true);
+    versions.push(result.selected.planVersion);
+  }
+  assert.equal(versions[0], versions[1]);
+  await page.route("**/api/mcp/view", route => route.request().postDataJSON()?.action === "release" ? route.abort() : route.continue());
+  await page.route("**/api/group", async route => {
+    await pause(4600);
+    await route.continue();
+  });
+  await page.reload();
+  await until(read, result => result?.selected?.repositoryId === "server", "저장소 목록 대기 중 선택 유지");
+  await page.getByRole("heading", { name: task.phases[1].title, exact: true }).waitFor();
+  await page.unroute("**/api/mcp/view");
+  await page.unroute("**/api/group");
+  await page.getByRole("tab", { name: "진행 중 작업" }).click();
+  await mixed.last().waitFor();
+  assert.equal(await mixed.last().getAttribute("aria-pressed"), "true");
+  assert.equal(await mixed.first().getAttribute("aria-pressed"), "false");
+  assert.equal((await read()).selected.repositoryId, "server");
+  // 저장소 목록이 먼저 도착하고 작업 목록은 탭 선택 동기화가 한 번 지난 뒤 도착합니다.
+  const incoming = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  const releaseNext = Promise.withResolvers();
+  let superseded = false;
+  await page.route("**/api/tasks", async route => {
+    incoming.resolve();
+    if (superseded) await releaseNext.promise;
+    else await release.promise;
+    await route.continue();
+  });
+  const releaseGroup = Promise.withResolvers();
+  await page.route("**/api/group", async route => {
+    await releaseGroup.promise;
+    await route.continue();
+  });
+  const snapshot = response => response.ok() && response.url().endsWith("/api/mcp/view") &&
+    response.request().postDataJSON()?.action === "snapshot";
+  const initial = page.waitForResponse(snapshot, { timeout: 16_000 });
+  const registered = page.waitForResponse("**/api/group", { timeout: 18_000 });
+  let restored;
+  try {
+    await page.reload();
+    await incoming.promise;
+    await initial;
+    releaseGroup.resolve();
+    await registered;
+    await page.waitForResponse(snapshot, { timeout: 10_000 });
+    restored = (await read()).selected;
+    // 갱신 요청이 먼저 시작된 목록 요청을 대체해도 해당 탭의 선택을 유지합니다.
+    superseded = true;
+    const next = page.waitForRequest("**/api/tasks", { timeout: 10_000 });
+    await json(join(folder, "worldmap-task.json"), task);
+    await next;
+    release.resolve();
+    await page.waitForResponse(snapshot, { timeout: 10_000 });
+    assert.equal((await read()).selected?.repositoryId, "server");
+  } finally {
+    releaseGroup.resolve();
+    release.resolve();
+    releaseNext.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+  assert.equal(restored?.repositoryId, "server");
+  assert.equal(restored.phaseId, "phase-2");
+  assert.equal(restored.planVersion, versions[1]);
+  await page.getByRole("heading", { name: task.phases[1].title, exact: true }).waitFor();
+  await page.getByRole("tab", { name: "진행 중 작업" }).click();
+  assert.equal(await mixed.last().getAttribute("aria-pressed"), "true");
+  assert.equal((await read()).selected.repositoryId, "server");
+  phases[1].workspaces = ["photos"];
+  await json(join(folder, task.phases[1].file), phases[1]);
+  const common = await until(read, result => result?.selected?.scope === "task", "위치가 사라지면 상위 작업으로 복귀");
+  assert.equal(common.selected.repositoryId, undefined);
+  assert.equal(common.selected.phaseId, undefined);
+  assert.equal(common.selected.task.id, task.id);
+});
+
 test("연결된 탭에서 서버가 꺼지면 오른쪽 아래에 다시 여는 방법을 안내한다", { timeout: 30_000 }, async t => {
   const f = await fixture(t);
   const browser = await chromium.launch({ channel: "chrome" });
@@ -181,6 +298,8 @@ test("명시한 후속 단계는 선행 병합 SHA를 원격에서 확인하고 
   const plan = draft(f.base);
   const ref = number => ({ repository: repositoryName, number });
   plan.task.phases[1].dependsOn = ["phase-1"];
+  plan.task.jointChecks = [{ id: "check", title: "사진 응답 확인", phaseIds: ["phase-1", "phase-2"],
+    tests: [{ name: "응답 대조", steps: "두 단계에서 사진을 전송합니다.", expected: "응답이 일치합니다." }] }];
   plan.task.phases.push({ id: "phase-3", title: "3단계 충돌 검증", file: "worldmap-plan-third.json", dependsOn: ["phase-1"] });
   plan.phases[0].changes = [{ id: "foundation", reason: "선행 변경", pullRequests: [ref(41), ref(42)] }];
   plan.phases.push({ id: "phase-3", summary: "기존 Worktree 보존", changes: [{ id: "old", reason: "별도 작업", pullRequests: [ref(45)] }] });
@@ -194,6 +313,9 @@ test("명시한 후속 단계는 선행 병합 SHA를 원격에서 확인하고 
   await firstPhase.click();
   const selection = await until(async () => (await call("read_selected_task")).structuredContent?.selected,
     result => result?.phaseId === "phase-1", "별도 브라우저 단계 선택 확인");
+  assert.equal(selection.repositoryId, "photos");
+  assert.deepEqual(selection.jointChecks, plan.task.jointChecks);
+  assert.deepEqual(before.jointChecks, selection.jointChecks);
   const request = { taskId: plan.task.id, phaseId: "phase-2" };
   const fetches = async () => (await readFile(f.preparationTrace, "utf8")).trim().split("\n").filter(Boolean).length;
   const phasePath = id => join(created.taskFolder, "worldmap-phase-" + createHash("sha256").update(id).digest("hex"), "photos");

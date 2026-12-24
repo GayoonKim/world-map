@@ -18,6 +18,7 @@ export interface TaskPlan {
   implementation?: ImplementationTarget[];
   delivery?: "shared" | "separate";
   phases: PhaseRef[];
+  jointChecks?: JointCheck[];
   review: TaskReview;
 }
 
@@ -47,6 +48,13 @@ export interface PlannedTest {
   basis?: string;
 }
 
+export interface JointCheck {
+  id: string;
+  title: string;
+  phaseIds: string[];
+  tests: PlannedTest[];
+}
+
 export interface TaskReviewAlternative {
   name: string;
   selected?: boolean;
@@ -73,13 +81,22 @@ export interface TaskSummary {
 
 export type CompletedTask = Pick<TaskItem, "key" | "title" | "summary">;
 
+export type PhaseScope = {
+  id: string;
+  title: string;
+  repositoryIds: string[];
+  unassigned: boolean;
+  hasJointChecks: boolean;
+};
+
 export interface TaskItem {
   key: string;
   id?: string;
   title: string;
-  phases: { id: string; title: string }[];
+  phases: PhaseScope[];
   repositoryIds?: string[];
   hasImplementation?: boolean;
+  hasJointChecks?: boolean;
   summary?: TaskSummary;
   reviewStatus?: ReviewView["status"];
   finish?: { merged: number; required: number; error?: string };
@@ -87,14 +104,15 @@ export interface TaskItem {
 }
 
 export interface TaskList { tasks: TaskItem[]; revision: number; error?: string }
-export type PhasePreview = {
-  id: string; title: string; summary: string; approach?: PlanApproach;
+export type PhasePreview = PhaseScope & {
+  summary: string; approach?: PlanApproach;
   changes: { id: string; reason: string }[]; tests?: PlannedTest[];
 };
 
 export interface TaskPreview {
   review?: TaskReview;
   phases?: PhasePreview[];
+  jointChecks?: JointCheck[];
   pullReviews?: ReviewView[];
   pullReviewError?: string;
   planVersion?: string;
@@ -256,12 +274,30 @@ export function parseTaskPlan(value: unknown): TaskPlan {
   if (!phases.length) throw new Error("공통 계획에 세부 계획을 하나 이상 지정해 주세요.");
   unique(new Map(), phases);
   if (new Set(phases.map(({ file }) => file)).size !== phases.length) throw new Error("세부 계획 파일이 중복됩니다.");
+  const jointChecks = data.jointChecks === undefined ? undefined : list(data.jointChecks, "공동 검증", (value, field) => {
+    const group = object(value, field);
+    const id = text(group.id, `${field}의 ID`);
+    const title = text(group.title, `공동 검증 ${id}의 제목`);
+    const phaseIds = reviewTextList(group.phaseIds, `공동 검증 ${id}의 세부 계획 ID`);
+    if (new Set(phaseIds).size !== phaseIds.length) {
+      throw new Error(`공동 검증 ${id}에서 중복된 세부 계획 ID를 제거해 주세요.`);
+    }
+    for (const phaseId of phaseIds) {
+      if (!phases.some(phase => phase.id === phaseId)) {
+        throw new Error(`공동 검증 ${id}의 세부 계획 ${phaseId}를 찾을 수 없습니다. 공통 계획의 단계 ID를 확인해 주세요.`);
+      }
+    }
+    const tests = parsePlannedTests(group.tests);
+    if (!tests?.length) throw new Error(`공동 검증 ${id}에 검사를 하나 이상 지정해 주세요.`);
+    return { id, title, phaseIds, tests };
+  });
+  if (jointChecks) unique(new Map(), jointChecks);
   const delivery = data.delivery;
   if (delivery !== undefined && delivery !== "shared" && delivery !== "separate") {
     throw new Error("PR 제출 단위를 shared 또는 separate로 지정해 주세요.");
   }
   return { id: text(data.id, "작업 ID"), title: text(data.title, "작업 이름"),
-    workspaces, implementation, delivery, phases, review: parseReview(data.review) };
+    workspaces, implementation, delivery, phases, jointChecks, review: parseReview(data.review) };
 }
 
 export function parsePhasePlan(value: unknown, id: string): PhasePlan {
@@ -302,6 +338,18 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
     changes, tests: parsePlannedTests(data.tests) };
 }
 
+export function phaseScope(plan: TaskPlan, phase: PhasePlan): PhaseScope {
+  const ref = plan.phases.find(({ id }) => id === phase.id)!;
+  const spaces = plan.workspaces.filter(space => !phase.workspaces || phase.workspaces.includes(space.id));
+  if (phase.workspaces && spaces.length !== phase.workspaces.length) {
+    const missing = phase.workspaces.find(id => !spaces.some(space => space.id === id));
+    throw new Error(`세부 계획 ${phase.id}의 작업 공간 ${missing}을 찾을 수 없습니다. 공통 계획의 작업 공간 ID를 확인해 주세요.`);
+  }
+  const repositoryIds = [...new Set(spaces.map(space => space.repositoryId))];
+  const hasJointChecks = Boolean(plan.jointChecks?.some(check => check.phaseIds.includes(ref.id)));
+  return { id: ref.id, title: ref.title, repositoryIds, unassigned: repositoryIds.length > 1, hasJointChecks };
+}
+
 export function phaseOrder(task: TaskPlan, id: string): PhaseRef[] {
   const byId = new Map(task.phases.map((phase) => [phase.id, phase]));
   const active = new Set<string>();
@@ -310,8 +358,8 @@ export function phaseOrder(task: TaskPlan, id: string): PhaseRef[] {
   function visit(next: string) {
     if (done.has(next)) return;
     const phase = byId.get(next);
-    if (!phase) throw new Error(`세부 계획 또는 선행 계획 ${next}를 찾을 수 없습니다.`);
-    if (active.has(next)) throw new Error(`세부 계획 ${next}의 선행 관계가 순환합니다.`);
+    if (!phase) throw new Error(`세부 계획 또는 선행 계획 ${next}를 찾을 수 없습니다. 선행 단계 ID를 확인해 주세요.`);
+    if (active.has(next)) throw new Error(`세부 계획 ${next}의 선행 관계가 순환합니다. 순환하는 선행 단계 지정을 제거해 주세요.`);
     active.add(next);
     for (const prerequisite of phase.dependsOn) visit(prerequisite);
     active.delete(next);

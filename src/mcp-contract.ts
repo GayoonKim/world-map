@@ -1,7 +1,25 @@
+import type { PhaseScope, TaskPreview } from "./plan.js";
+
 export const mapViewLeaseMilliseconds = 12_000;
+
+export function selectedChecks(preview: TaskPreview, phaseId?: string) {
+  return phaseId === undefined ? preview.jointChecks : preview.jointChecks?.filter(check => check.phaseIds.includes(phaseId));
+}
+
+export function phaseLocations(phase: PhaseScope, registered: ReadonlySet<string> | ReadonlyMap<string, string>) {
+  const locations = new Set(phase.repositoryIds.map(id => registered.has(id) ? id : ""));
+  if (!locations.size) locations.add("");
+  return locations;
+}
 
 const identifier = { type: "string", minLength: 1 };
 const strings = { type: "array", items: identifier };
+const approach = { type: "object", required: ["technology", "method", "reason"], properties: {
+  technology: identifier, method: identifier, reason: identifier,
+} };
+const tests = { type: "array", items: { type: "object", required: ["name", "steps", "expected"], properties: {
+  name: identifier, steps: identifier, expected: identifier, basis: identifier,
+} } };
 export const commonPlan = {
   type: "object",
   required: ["schemaVersion", "id", "title", "workspaces", "phases", "review"],
@@ -20,11 +38,13 @@ export const commonPlan = {
       id: identifier, title: identifier, file: { ...identifier, pattern: "^worldmap-plan-[A-Za-z0-9_-]+\\.json$" },
       dependsOn: strings,
     } } },
+    jointChecks: { type: "array", items: { type: "object", required: ["id", "title", "phaseIds", "tests"], properties: {
+      id: identifier, title: identifier, phaseIds: { ...strings, minItems: 1, uniqueItems: true },
+      tests: { ...tests, minItems: 1 },
+    } } },
     review: { type: "object", required: ["change", "approach", "examples", "acceptance"], properties: {
       problem: identifier, intent: identifier, change: identifier,
-      approach: { type: "object", required: ["technology", "method", "reason"], properties: {
-        technology: identifier, method: identifier, reason: identifier,
-      } },
+      approach, tests,
       examples: { ...strings, minItems: 1 }, acceptance: { ...strings, minItems: 1 },
     } },
   },
@@ -34,14 +54,13 @@ export const phasePlan = {
   required: ["id", "summary", "changes"],
   properties: {
     id: identifier,
-    summary: { ...identifier, description: "이 단계의 변경 범위와 수정할 파일 또는 모듈" },
-    workspaces: strings,
+    summary: { ...identifier, description: "이 단계에서 사용자가 겪는 상황과 달라지는 결과" },
+    workspaces: { ...strings, description: "여러 저장소가 참여하면 담당 작업 공간 ID를 하나만 지정합니다." },
+    approach: { ...approach, description: "여러 저장소가 참여하면 단계별 구현 방식과 선택 이유를 작성합니다." },
     changes: { type: "array", items: { type: "object", required: ["id", "reason"], properties: {
-      id: identifier, reason: identifier,
+      id: identifier, reason: { ...identifier, description: "사용자가 확인할 수 있는 동작과 결과" },
     } } },
-    tests: { type: "array", items: { type: "object", required: ["name", "steps", "expected"], properties: {
-      name: identifier, steps: identifier, expected: identifier,
-    } } },
+    tests,
   },
 };
 const flowLocation = {
@@ -151,6 +170,7 @@ export const worldMapTools = [
 export type MapSelection = {
   taskId: string;
   phaseId?: string;
+  repositoryId?: string;
   pr?: { repository: string; number: number };
 } | null;
 

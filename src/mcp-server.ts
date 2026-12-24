@@ -9,6 +9,7 @@ import { phaseVerification, requirePhaseVerification } from "./local-pr-verifica
 import { RequestError } from "./local-http.js";
 import { mapViewLeaseMilliseconds, worldMapTools, type MapOperation, type MapSelection, type MapTaskProgress, type MapViewSnapshot, type McpApprovalMode, type LocalClosureKind } from "./mcp-contract.js";
 import { createTaskPlan, type CompletionPlan, type PreparationPlan, type TaskCatalog } from "./tasks.js";
+import { phaseLocations, selectedChecks } from "./mcp-contract.js";
 import type { WorkspacePreparationView } from "./plan.js";
 import { currentPull, matchesPull, pullKey, type CurrentPull, type ReviewBasis } from "./pr-review.js";
 import { git, type MergedPull, type RemoteBranch } from "./remote-sync.js";
@@ -96,11 +97,13 @@ function selectionFrom(value: unknown): MapSelection {
   const item = record(value);
   const taskId = required(item.taskId, /^.{1,180}$/u);
   const phaseId = item.phaseId === undefined ? undefined : required(item.phaseId, /^.{1,180}$/u);
-  if (item.pr === undefined) return { taskId, phaseId };
+  const repositoryId = item.repositoryId === undefined ? undefined : required(item.repositoryId, /^.{0,180}$/u);
+  if (repositoryId !== undefined && !phaseId) throw new RequestError(400, "저장소 위치와 세부 계획을 함께 지정해 주세요.");
+  if (item.pr === undefined) return { taskId, phaseId, repositoryId };
   const pr = record(item.pr);
   const repository = required(pr.repository, /^[a-z0-9-]+\/[a-z0-9_.-]+$/i);
   if (!Number.isSafeInteger(pr.number) || Number(pr.number) < 1) throw new RequestError(400, "선택한 PR 번호를 확인해 주세요.");
-  return { taskId, phaseId, pr: { repository: repository.toLowerCase(), number: Number(pr.number) } };
+  return { taskId, phaseId, repositoryId, pr: { repository: repository.toLowerCase(), number: Number(pr.number) } };
 }
 
 function viewOf(operation: Operation): MapOperation {
@@ -206,6 +209,15 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     if (!item || !item.id) return failure("진행 중 작업을 다시 선택해 주세요.");
     const context = catalog().taskContext(item.key, item.id, view.selection.phaseId);
     if (!context) return failure("최신 작업과 단계를 확인해 주세요.");
+    if (view.selection.phaseId) {
+      const phase = item.phases.find(phase => phase.id === view.selection?.phaseId);
+      if (!phase) return failure("최신 작업과 단계를 확인해 주세요.");
+      const locations = phaseLocations(phase, new Set(dependencies.repositories().map(repo => repo.id)));
+      const location = view.selection.repositoryId;
+      if (location === undefined ? locations.size !== 1 : !locations.has(location)) {
+        return failure("세부 계획의 저장소 위치가 바뀌었습니다. 진행 중 작업에서 다시 선택해 주세요.");
+      }
+    }
     return { list, item, taskId: item.id, context, selection: view.selection };
   }
 
@@ -217,9 +229,10 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
     if (preview.stale || !preview.review) return failure(preview.error ?? "현재 계획을 다시 확인해 주세요.");
     return { ...result, selected: {
       task: { key: item.key, id: taskId, title: item.title, folder: context.folder },
-      scope: selection.phaseId ? "phase" : "task", phaseId: selection.phaseId,
+      scope: selection.phaseId ? "phase" : "task", phaseId: selection.phaseId, repositoryId: selection.repositoryId,
       planVersion: selection.phaseId ? context.phaseVersions?.get(selection.phaseId) : context.planVersion,
-      review: preview.review, phases: preview.phases, linkedPulls: catalog().linkedPulls(item.key, taskId, selection.phaseId),
+      review: preview.review, phases: preview.phases, jointChecks: selectedChecks(preview, selection.phaseId),
+      linkedPulls: catalog().linkedPulls(item.key, taskId, selection.phaseId),
       phase: preview.phases?.find(phase => phase.id === selection.phaseId), delivery: context.delivery ?? "shared",
     } };
   }
