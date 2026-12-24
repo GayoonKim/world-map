@@ -124,7 +124,7 @@ const draft = (base, repository = repositoryName) => ({
     ] }],
 });
 
-test("공통 단계의 저장소 위치를 연결한 탭에 복원하고 승인 대상과 분리한다", { timeout: 60_000 }, async t => {
+test("공통 단계의 저장소 위치를 연결한 탭에 복원하고 승인 대상과 분리한다", { timeout: 90_000 }, async t => {
   const f = await fixture(t);
   await f.stop();
   const server = join(f.project, "media-server");
@@ -186,9 +186,12 @@ test("공통 단계의 저장소 위치를 연결한 탭에 복원하고 승인 
   // 저장소 목록이 먼저 도착하고 작업 목록은 탭 선택 동기화가 한 번 지난 뒤 도착합니다.
   const incoming = Promise.withResolvers();
   const release = Promise.withResolvers();
+  const releaseNext = Promise.withResolvers();
+  let superseded = false;
   await page.route("**/api/tasks", async route => {
     incoming.resolve();
-    await release.promise;
+    if (superseded) await releaseNext.promise;
+    else await release.promise;
     await route.continue();
   });
   const releaseGroup = Promise.withResolvers();
@@ -209,9 +212,18 @@ test("공통 단계의 저장소 위치를 연결한 탭에 복원하고 승인 
     await registered;
     await page.waitForResponse(snapshot, { timeout: 10_000 });
     restored = (await read()).selected;
+    // 갱신 요청이 먼저 시작된 목록 요청을 대체해도 해당 탭의 선택을 유지합니다.
+    superseded = true;
+    const next = page.waitForRequest("**/api/tasks", { timeout: 10_000 });
+    await json(join(folder, "worldmap-task.json"), task);
+    await next;
+    release.resolve();
+    await page.waitForResponse(snapshot, { timeout: 10_000 });
+    assert.equal((await read()).selected?.repositoryId, "server");
   } finally {
     releaseGroup.resolve();
     release.resolve();
+    releaseNext.resolve();
     await page.unrouteAll({ behavior: "wait" });
   }
   assert.equal(restored?.repositoryId, "server");

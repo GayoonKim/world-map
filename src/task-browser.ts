@@ -839,7 +839,9 @@ export function showTaskPreviews(
       catalog = data;
       const valid = new Set(data.tasks.map(taskViewKey));
       for (const key of cache.keys()) if (!valid.has(key)) cache.delete(key);
-      if (selected) {
+      if (pendingSelection && (!pendingSelection.phaseId || repositoriesReady)) {
+        await applyPendingSelection();
+      } else if (selected) {
         const key = taskViewKey(selected);
         const task = data.tasks.find(task => taskViewKey(task) === key);
         if (task) {
@@ -925,24 +927,30 @@ export function showTaskPreviews(
     // 작업 목록을 기다리는 동안에도 탭 동기화가 저장된 위치를 유지하도록 합니다.
     pendingSelection = selection;
     if (!selection || (selection.phaseId && !repositoriesReady)) return;
-    if (!catalog.tasks.some(item => item.id === selection.taskId)) await refresh();
-    if (pendingSelection !== selection) return;
+    if (!catalog.tasks.some(item => item.id === selection.taskId)) return refresh();
+    await applyPendingSelection();
+  }
+
+  async function applyPendingSelection() {
+    const selection = pendingSelection;
+    if (!selection) return;
     pendingSelection = null;
     const task = catalog.tasks.find(item => item.id === selection.taskId);
-    if (task) {
-      selectTask(task, selection.phaseId, selection.repositoryId);
-      if (selection.pr && !selectedPhase) {
-        const preview = await currentPreview(task).catch(() => undefined);
-        const pr = selection.pr;
-        const matching = preview?.pullReviews?.find(pull => pull.repository === pr.repository && pull.number === pr.number);
-        if (matching && selected === task && !prTab.hidden) {
-          highlightedReview = JSON.stringify([taskViewKey(task), matching.repository, matching.number]);
-          highlightedContext = selectionFor(task, matching);
-          renderedPullReviews = "";
-          showPlan();
-          showTab(prTab);
-        }
-      }
+    if (!task) {
+      close();
+      return;
+    }
+    selectTask(task, selection.phaseId, selection.repositoryId);
+    const pr = selection.pr;
+    if (!pr || selectedPhase) return;
+    const preview = await currentPreview(task).catch(() => undefined);
+    const matching = preview?.pullReviews?.find(pull => pull.repository === pr.repository && pull.number === pr.number);
+    if (matching && selected === task && !prTab.hidden) {
+      highlightedReview = JSON.stringify([taskViewKey(task), matching.repository, matching.number]);
+      highlightedContext = selectionFor(task, matching);
+      renderedPullReviews = "";
+      showPlan();
+      showTab(prTab);
     }
   }
 
