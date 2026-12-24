@@ -922,15 +922,12 @@ export function showTaskPreviews(
   }
 
   async function restoreMapSelection(selection: MapSelection) {
-    pendingSelection = null;
-    if (!selection) return;
-    if (selection.phaseId && !repositoriesReady) {
-      pendingSelection = selection;
-      return;
-    }
-    const before = previewRequest;
+    // 작업 목록을 기다리는 동안에도 탭 동기화가 저장된 위치를 유지하도록 합니다.
+    pendingSelection = selection;
+    if (!selection || (selection.phaseId && !repositoriesReady)) return;
     if (!catalog.tasks.some(item => item.id === selection.taskId)) await refresh();
-    if (before !== previewRequest) return;
+    if (pendingSelection !== selection) return;
+    pendingSelection = null;
     const task = catalog.tasks.find(item => item.id === selection.taskId);
     if (task) {
       selectTask(task, selection.phaseId, selection.repositoryId);
@@ -962,11 +959,7 @@ export function showTaskPreviews(
     repositoryNames = names;
     if (selected && selectedPhase) open(selected, selectedPhase, selectedRepository);
     else listView();
-    if (pendingSelection) {
-      const selection = pendingSelection;
-      pendingSelection = null;
-      void restoreMapSelection(selection);
-    }
+    if (pendingSelection) void restoreMapSelection(pendingSelection);
   };
   return { updateTaskRepositories, readSelectedTask, readSelectedPull, mapSelection, restoreMapSelection, showMcpMap };
 }
