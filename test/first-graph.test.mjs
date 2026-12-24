@@ -1162,7 +1162,7 @@ test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마
   assert.equal(await link.count(), 0);
 });
 
-test("저장소별 목록에서 기존 담당 미지정 항목과 등록 해제된 저장소의 계획을 보존한다", { timeout: 30_000 }, async t => {
+test("기존 공동 단계는 양쪽 목록에 제목만 표시하고 등록 해제된 저장소의 계획도 보존한다", { timeout: 30_000 }, async t => {
   const { task, phases, tasks, page, read } = await scopedWorkspace(t);
   const folder = join(tasks, "previous");
   await mkdir(folder);
@@ -1180,11 +1180,10 @@ test("저장소별 목록에서 기존 담당 미지정 항목과 등록 해제�
   for (const [id, titles] of [["photo-app", [0, 2]], ["photo-server", [1, 2]], ["", [3]]]) {
     const group = list(id);
     await group.locator("summary").click();
-    assert.deepEqual(await group.locator(".task-row-title").allTextContents(), titles.map(index => task.phases[index].title));
-    assert.equal(await group.locator(".task-unassigned").count(), id ? 1 : 0);
+    assert.deepEqual(await group.getByRole("button").allTextContents(), titles.map(index => task.phases[index].title));
     assert.equal((await read()).scope, "task");
   }
-  const mixed = rows.getByRole("button", { name: /기기 간 전송 결과 비교.*담당 미지정/ });
+  const mixed = rows.getByRole("button", { name: task.phases[2].title, exact: true });
   await mixed.last().press("Enter");
   const selected = await read();
   assert.equal(selected.repositoryId, "photo-server");
@@ -2594,7 +2593,7 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   await phaseFolders.first().locator("summary").click();
   await phaseFolders.nth(1).locator("summary").click();
   await page.getByRole("button", { name: "전체 코드 지도" }).click();
-  const phaseRows = phaseFolders.getByRole("button", { name: /크기 검사 추가.*담당 미지정/ });
+  const phaseRows = phaseFolders.getByRole("button", { name: task.phases[0].title, exact: true });
   assert.deepEqual(await rowStyle(phaseRows.nth(1)), fileRowStyle);
   await phaseRows.nth(1).click();
   assert.deepEqual(await phaseRows.evaluateAll(rows => rows.map(row => row.getAttribute("aria-pressed"))), ["false", "true"]);

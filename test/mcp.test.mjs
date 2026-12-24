@@ -157,7 +157,7 @@ test("공통 단계의 저장소 위치를 연결한 탭에 복원하고 승인 
   const read = () => call("read_selected_task", { connectionId: launch.connectionId });
   await page.getByRole("tab", { name: "진행 중 작업" }).click();
   const rows = page.locator("#task-list .task-folder");
-  const mixed = rows.getByRole("button", { name: /2단계 사진 응답.*담당 미지정/, includeHidden: true });
+  const mixed = rows.getByRole("button", { name: task.phases[1].title, exact: true, includeHidden: true });
   const versions = [];
   for (const [index, location] of ["photos", "server"].entries()) {
     await rows.nth(index).locator("summary").click();
