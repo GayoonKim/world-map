@@ -359,10 +359,11 @@ button:disabled { opacity: .65; cursor: default; }
 #node-source-code::selection, #node-source-code ::selection, #map-search-query::selection { color: #ecfff9; background: #285c57; }
 #node-source-code .token:is(.keyword, .atrule) { color: #ceafff; }
 #node-source-code .token:is(.function, .method, .function-variable) { color: #f1cf91; }
-#node-source-code .token:is(.class-name, .builtin, .tag) { color: #8ecff0; }
-#node-source-code .token:is(.string, .attr-value, .template-string, .char, .regex) { color: #ade19e; }
+#node-source-code .token:is(.class-name, .builtin, .tag, .selector, .path, .title) { color: #8ecff0; }
+#node-source-code .token:is(.string, .attr-value, .template-string, .char, .regex, .code-block) { color: #ade19e; }
 #node-source-code .token:is(.number, .boolean, .constant, .symbol) { color: #f3af9c; }
-#node-source-code .token:is(.property, .attr-name, .parameter, .interpolation) { color: #b3cbf6; }
+#node-source-code .token:is(.property, .attr-name, .parameter, .interpolation, .key, .variable) { color: #b3cbf6; }
+#node-source-code .token.method.builtin:not(.punctuation) { color: #f1cf91; }
 #node-source-code .token:is(.operator, .punctuation) { color: #abb6ce; }
 #node-source-code .token:is(.comment, .prolog, .doctype, .cdata) { color: #96a6b6; }
 @keyframes turn { to { transform: rotate(360deg); } }

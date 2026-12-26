@@ -2868,6 +2868,124 @@ test("지도에서 폴더 표식과 계층 연결선을 화면 너비에 맞춰 
   assert.equal(narrow.blocked, false);
 });
 
+test("지도 원문 창에서 확장자별 핵심 구문의 색과 원문을 확인한다", { timeout: 40_000 }, async t => {
+  const { repository, project, after } = await makeFixture(t);
+  const samples = [
+    ["Sample.ts", "export const answer = 42;", ".keyword", "rgb(206, 175, 255)"],
+    ["Sample.tsx", "const view = <style>{`body { color: red; }`}</style>;", ".tag:not(.punctuation)", "rgb(142, 207, 240)"],
+    ["Sample.js", "const answer = 42;", ".number", "rgb(243, 175, 156)"],
+    ["Sample.swift", "let greeting = \"안녕\"", ".string", "rgb(173, 225, 158)"],
+    ["types.d.mts", "export function read(): number;", ".keyword", "rgb(206, 175, 255)"],
+    ["config.cts", "const value: number = 2;", ".keyword", "rgb(206, 175, 255)"],
+    ["script.mjs", "export const answer = 42;", ".keyword", "rgb(206, 175, 255)"],
+    ["script.cjs", "module.exports = 42;", ".number", "rgb(243, 175, 156)"],
+    ["view.jsx", "const view = <span>hello</span>;", ".tag:not(.punctuation)", "rgb(142, 207, 240)"],
+    ["data.json", '{"enabled": true}', ".property", "rgb(179, 203, 246)"],
+    ["Package.resolved", '{"version": 3}', ".property", "rgb(179, 203, 246)"],
+    ["page.html", '<style>body { color: red; }</style>\n<img src="missing" onerror="window.executed = true">', ".attr-name"],
+    ["style.css", ".item { color: red; }", ".selector"],
+    ["firestore.rules", "match /items/{id} { allow read, write: if false; }", ".path:not(.punctuation)"],
+    ["run.sh", 'echo "$name"', ".variable", "rgb(179, 203, 246)"],
+    ["build.yaml", "steps: 1", ".key", "rgb(179, 203, 246)"],
+    ["check.yml", "enabled: true", ".key", "rgb(179, 203, 246)"],
+    ["config.toml", "[server]\nport = 80", ".key", "rgb(179, 203, 246)"],
+    ["guide.md", "# 제목\n일반 문장\n```sh\necho ok\n```", ".title:not(.punctuation)", "rgb(142, 207, 240)"],
+    ["Info.plist", "<plist><dict/></plist>", ".tag:not(.punctuation)"],
+    ["App.entitlements", "<plist><key>mode</key></plist>", ".tag:not(.punctuation)"],
+    ["Main.storyboard", '<document type="screen"/>', ".attr-name"],
+    ["App.xcscheme", '<Scheme version="1"/>', ".attr-name"],
+    ["contents.xcworkspacedata", '<Workspace version="1"/>', ".attr-name"],
+    ["plain.txt", "const value = 1;"],
+  ];
+  const folders = ["Code", "Config", "Docs", "Apple"];
+  const files = samples.map(([name, ...rest], index) => [`Source/${folders[Math.floor(index / 7)]}/${name}`, ...rest]);
+  for (const folder of folders) await mkdir(join(repository, "Source", folder), { recursive: true });
+  for (const [path, text] of files) await writeFile(join(repository, path), text + "\n");
+  execFileSync("git", ["-C", repository, "add", "Source"], { env: gitEnvironment });
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1480, height: 920 } });
+  page.setDefaultTimeout(5_000);
+  await page.goto(server.url);
+  const map = page.getByRole("region", { name: "코드 그래프" });
+  await map.locator('[data-kind="folder"][data-path="Source"]').click();
+  const file = path => map.locator(`[data-kind="file"][data-path="${path}"]`);
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const code = dialog.locator("#node-source-code");
+  const close = dialog.getByRole("button", { name: "코드 창 닫기" });
+  const color = selector => code.locator(".token" + selector).first().evaluate(token => getComputedStyle(token).color);
+  const plainColor = await page.locator("#node-source-code").evaluate(node => getComputedStyle(node).color);
+  let currentFolder;
+  for (const [path, text, role, expectedColor] of files) {
+    const name = basename(path);
+    if (dirname(path) !== currentFolder) {
+      if (currentFolder) await map.getByRole("button", { name: "Source", exact: true }).click();
+      currentFolder = dirname(path);
+      await map.locator(`[data-kind="folder"][data-path="${currentFolder}"]`).click();
+    }
+    await file(path).click();
+    await code.getByText(text, { exact: true }).waitFor();
+    assert.equal(await code.textContent(), text + "\n", name);
+    const lines = text.split("\n").map((_, index) => index + 1).join("\n");
+    assert.equal(await dialog.locator("#node-source-lines").innerText(), lines, name);
+    if (role) {
+      assert.ok(await code.locator(".token" + role).count(), name + " " + role);
+      const actual = await color(role);
+      assert.notEqual(actual, plainColor, name);
+      if (expectedColor) assert.equal(actual, expectedColor, name);
+    } else {
+      assert.equal(await code.locator(".token").count(), 0, name);
+    }
+    if (name === "Sample.tsx") assert.equal(await color(".template-string.string"), "rgb(173, 225, 158)");
+    if (name === "page.html") {
+      assert.equal(await code.locator("img, style").count(), 0);
+      assert.notEqual(await color(".selector"), plainColor);
+    }
+    if (name === "firestore.rules") {
+      assert.equal(await color(".method:not(.punctuation)"), "rgb(241, 207, 145)");
+      assert.equal(await color(".method.punctuation"), "rgb(171, 182, 206)");
+      assert.notEqual(await color(".variable:not(.punctuation)"), await color(role));
+    }
+    if (name === "guide.md") {
+      assert.notEqual(await color(".code-block"), plainColor);
+      assert.ok(await code.evaluate(node => [...node.childNodes].some(child =>
+        child.nodeType === Node.TEXT_NODE && child.textContent.includes("일반 문장"))));
+    }
+    await close.click();
+  }
+
+  await map.getByRole("button", { name: "Source", exact: true }).click();
+  await map.locator('[data-kind="folder"][data-path="Source/Code"]').click();
+  const captured = Promise.withResolvers();
+  const release = Promise.withResolvers();
+  await page.route("**/api/node-source?*", async route => {
+    const node = new URL(route.request().url()).searchParams.get("node");
+    if (!node.endsWith("/script.mjs")) return route.continue();
+    const response = await route.fetch();
+    captured.resolve();
+    await release.promise;
+    await route.fulfill({ response });
+  });
+  try {
+    await file("Source/Code/script.mjs").click();
+    await captured.promise;
+    await file("Source/Code/config.cts").press("Enter");
+    await code.getByText("const value: number = 2;", { exact: true }).waitFor();
+    const late = page.waitForResponse(response => response.url().includes("script.mjs"));
+    release.resolve();
+    await (await late).finished();
+    await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+    assert.equal(await code.textContent(), "const value: number = 2;\n");
+    assert.equal(await color(".keyword"), "rgb(206, 175, 255)");
+  } finally {
+    release.resolve();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+});
+
 test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원문 창으로 연다", { timeout: 35_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const source = "struct UploadPolicy {\n  static let maximum = 42\n}\n";
