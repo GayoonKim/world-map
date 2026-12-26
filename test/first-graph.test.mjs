@@ -2872,7 +2872,7 @@ test("지도 원문 창에서 확장자별 핵심 구문의 색과 원문을 확
   const { repository, project, after } = await makeFixture(t);
   const samples = [
     ["Sample.ts", "export const answer = 42;", ".keyword", "rgb(206, 175, 255)"],
-    ["Sample.tsx", "const view = <span>hello</span>;", ".tag:not(.punctuation)", "rgb(142, 207, 240)"],
+    ["Sample.tsx", "const view = <style>{`body { color: red; }`}</style>;", ".tag:not(.punctuation)", "rgb(142, 207, 240)"],
     ["Sample.js", "const answer = 42;", ".number", "rgb(243, 175, 156)"],
     ["Sample.swift", "let greeting = \"안녕\"", ".string", "rgb(173, 225, 158)"],
     ["types.d.mts", "export function read(): number;", ".keyword", "rgb(206, 175, 255)"],
@@ -2882,14 +2882,14 @@ test("지도 원문 창에서 확장자별 핵심 구문의 색과 원문을 확
     ["view.jsx", "const view = <span>hello</span>;", ".tag:not(.punctuation)", "rgb(142, 207, 240)"],
     ["data.json", '{"enabled": true}', ".property", "rgb(179, 203, 246)"],
     ["Package.resolved", '{"version": 3}', ".property", "rgb(179, 203, 246)"],
-    ["page.html", '<img src="missing" onerror="window.executed = true">', ".attr-name"],
+    ["page.html", '<style>body { color: red; }</style>\n<img src="missing" onerror="window.executed = true">', ".attr-name"],
     ["style.css", ".item { color: red; }", ".selector"],
-    ["firestore.rules", "match /items/{id} { allow read: if false; }", ".path:not(.punctuation)"],
-    ["run.sh", 'echo "$name"', ".variable"],
+    ["firestore.rules", "match /items/{id} { allow read, write: if false; }", ".path:not(.punctuation)"],
+    ["run.sh", 'echo "$name"', ".variable", "rgb(179, 203, 246)"],
     ["build.yaml", "steps: 1", ".key", "rgb(179, 203, 246)"],
     ["check.yml", "enabled: true", ".key", "rgb(179, 203, 246)"],
     ["config.toml", "[server]\nport = 80", ".key", "rgb(179, 203, 246)"],
-    ["guide.md", "# 제목\n일반 문장\n```sh\necho ok\n```", ".title"],
+    ["guide.md", "# 제목\n일반 문장\n```sh\necho ok\n```", ".title:not(.punctuation)", "rgb(142, 207, 240)"],
     ["Info.plist", "<plist><dict/></plist>", ".tag:not(.punctuation)"],
     ["App.entitlements", "<plist><key>mode</key></plist>", ".tag:not(.punctuation)"],
     ["Main.storyboard", '<document type="screen"/>', ".attr-name"],
@@ -2939,9 +2939,14 @@ test("지도 원문 창에서 확장자별 핵심 구문의 색과 원문을 확
     } else {
       assert.equal(await code.locator(".token").count(), 0, name);
     }
-    if (name === "page.html") assert.equal(await code.locator("img").count(), 0);
+    if (name === "Sample.tsx") assert.equal(await color(".template-string.string"), "rgb(173, 225, 158)");
+    if (name === "page.html") {
+      assert.equal(await code.locator("img, style").count(), 0);
+      assert.notEqual(await color(".selector"), plainColor);
+    }
     if (name === "firestore.rules") {
       assert.equal(await color(".method:not(.punctuation)"), "rgb(241, 207, 145)");
+      assert.equal(await color(".method.punctuation"), "rgb(171, 182, 206)");
       assert.notEqual(await color(".variable:not(.punctuation)"), await color(role));
     }
     if (name === "guide.md") {

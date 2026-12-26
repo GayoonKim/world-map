@@ -174,11 +174,22 @@ export function showSourceWindow(pane: HTMLElement) {
 
 type SyntaxToken = string | SyntaxToken[] | { type: string; content: SyntaxToken; alias?: string | string[] };
 type SourcePrism = { languages: Record<string, object | undefined>; tokenize: (text: string, grammar: object) => SyntaxToken[] };
-const sourceLanguages = new Map([["swift", "swift"], ["ts", "typescript"], ["tsx", "tsx"], ["js", "javascript"]]);
+const sourceLanguages = new Map([
+  ["swift", "swift"],
+  ["ts", "typescript"], ["mts", "typescript"], ["cts", "typescript"], ["tsx", "tsx"],
+  ["js", "javascript"], ["mjs", "javascript"], ["cjs", "javascript"], ["jsx", "jsx"],
+  ["json", "json"], ["resolved", "json"],
+  ["html", "markup"], ["css", "css"],
+  ["rules", "firestore-security-rules"],
+  ["sh", "bash"], ["yaml", "yaml"], ["yml", "yaml"], ["toml", "toml"],
+  ["md", "markdown"],
+  ["plist", "xml"], ["entitlements", "xml"], ["storyboard", "xml"],
+  ["xcscheme", "xml"], ["xcworkspacedata", "xml"],
+]);
 
 function tokenizeSource(path: string, text: string): SyntaxToken {
-  const extension = path.slice(path.lastIndexOf(".") + 1);
-  const language = sourceLanguages.get(extension);
+  const extension = /\.([a-z]+)$/i.exec(path)?.[1];
+  const language = extension && sourceLanguages.get(extension.toLowerCase());
   const prism = (window as Window & { Prism?: SourcePrism }).Prism;
   const grammar = language && prism?.languages[language];
   if (!prism || !grammar) return text;
