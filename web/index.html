@@ -179,18 +179,19 @@
           </article>
         </section>
         <section id="task-joint-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-joint-tab" tabindex="0" hidden>
-          <button id="task-joint-return" class="task-joint-link" type="button" hidden>이 단계로 돌아가기</button>
-          <p id="task-joint-error" class="message task-error" role="status" hidden></p>
           <div id="task-joint-groups"></div>
         </section>
         <section id="task-tests-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-tests-tab" tabindex="0" hidden>
           <h2 id="task-tests-title" hidden></h2>
-          <button id="task-tests-joint" class="task-joint-link" type="button" hidden>
-            <span>공동 검증 보기</span>
-            <span id="task-joint-participants" hidden></span>
-          </button>
           <p id="task-tests-empty" class="message" hidden>이 단계에 등록된 테스트 계획이 없습니다.</p>
-          <div id="task-tests"></div>
+          <section id="task-phase-tests" aria-labelledby="task-phase-tests-heading" hidden>
+            <h3 id="task-phase-tests-heading">이 단계의 테스트</h3>
+            <div id="task-tests"></div>
+          </section>
+          <section id="task-shared-tests" aria-labelledby="task-shared-tests-heading" hidden>
+            <h3 id="task-shared-tests-heading">공동 검증</h3>
+            <div id="task-shared-groups"></div>
+          </section>
         </section>
         <section id="task-pr-panel" class="task-panel" role="tabpanel" aria-labelledby="task-pr-tab" tabindex="0" hidden>
           <div id="task-pr-reviews"></div>

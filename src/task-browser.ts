@@ -155,9 +155,6 @@ export function showTaskPreviews(
   const testsTab = get<HTMLButtonElement>("task-tests-tab");
   const jointTab = get<HTMLButtonElement>("task-joint-tab");
   const jointGroups = get("task-joint-groups");
-  const jointReturn = get<HTMLButtonElement>("task-joint-return");
-  const jointLink = get<HTMLButtonElement>("task-tests-joint");
-  let origin: { phaseId: string; repositoryId: string; groupIds: string[] } | undefined;
   const tabs = [planTab, jointTab, testsTab, prTab];
   let activeTab = planTab;
   let renderedPullReviews = "";
@@ -357,16 +354,9 @@ export function showTaskPreviews(
     phaseDetails.hidden = !phase?.approach;
     if (phase?.approach) showApproach(phaseDetails, phase.approach);
     setTabHidden(testsTab, selectedPhase === undefined);
-    setTabHidden(jointTab, selectedPhase !== undefined || (!task.hasJointChecks && !origin));
-    const checks = phase && preview ? selectedChecks(preview, phase.id) ?? [] : [];
-    jointLink.hidden = !checks.length;
-    const phaseIds = new Set(checks.flatMap(group => group.phaseIds));
-    const repositories = new Set(task.phases.filter(item => phaseIds.has(item.id)).flatMap(item => item.repositoryIds));
-    const participants = get("task-joint-participants");
-    participants.hidden = repositories.size < 2;
-    participants.textContent = Array.from(repositories, id => repositoryNames.get(id) ?? id).join(", ");
-    showJointChecks(preview?.jointChecks ?? []);
-    showTests(phase);
+    setTabHidden(jointTab, selectedPhase !== undefined || !task.hasJointChecks);
+    showJointChecks(selectedPhase === undefined ? preview?.jointChecks ?? [] : []);
+    showTests(phase, preview);
     showPullReviews(task, preview?.pullReviews ?? [], preview?.pullReviewError);
     if (selectedPhase !== undefined || !review) return;
     const problem = review.problem ?? review.intent;
@@ -407,11 +397,11 @@ export function showTaskPreviews(
     return list;
   }
 
-  function testCards(tests: PlannedTest[], prefix: string) {
+  function testCards(tests: PlannedTest[], prefix: string, level: "h3" | "h4" | "h5") {
     return tests.map((test, index) => {
       const article = document.createElement("article");
       article.className = "task-test-card";
-      const heading = document.createElement("h3");
+      const heading = document.createElement(level);
       heading.id = `${prefix}-${index}`;
       renderReviewText(heading, test.name);
       article.setAttribute("aria-labelledby", heading.id);
@@ -422,35 +412,51 @@ export function showTaskPreviews(
     });
   }
 
-  function showTests(phase: PhasePreview | undefined): void {
+  function showTests(phase: PhasePreview | undefined, preview: TaskPreview | undefined): void {
     const tests = phase?.tests ?? [];
+    const groups = phase && preview ? selectedChecks(preview, phase.id) ?? [] : [];
     const title = get("task-tests-title");
     title.hidden = phase === undefined;
     title.textContent = phase?.title ?? "";
-    get("task-tests-empty").hidden = !phase || Boolean(tests.length);
-    get("task-tests").replaceChildren(...testCards(tests, "task-test"));
+    get("task-tests-empty").hidden = !phase || Boolean(tests.length || groups.length);
+    get("task-phase-tests").hidden = !tests.length;
+    get("task-tests").replaceChildren(...testCards(tests, "task-test", "h4"));
+    get("task-shared-tests").hidden = !groups.length;
+    get("task-shared-groups").replaceChildren(...groups.map((group, index) => {
+      const section = document.createElement("section");
+      const heading = document.createElement("h4");
+      heading.id = `task-shared-group-${index}`;
+      renderReviewText(heading, group.title);
+      section.setAttribute("aria-labelledby", heading.id);
+      const header = document.createElement("header");
+      header.append(heading);
+      const participants = new Set(preview?.phases?.filter(item => group.phaseIds.includes(item.id))
+        .flatMap(item => item.repositoryIds));
+      if (participants.size > 1) {
+        const names = document.createElement("span");
+        names.textContent = Array.from(participants, id => repositoryNames.get(id) ?? id).join(", ");
+        header.append(names);
+      }
+      section.append(header, ...testCards(group.tests, `task-shared-test-${index}`, "h5"));
+      return section;
+    }));
   }
 
   function showJointChecks(groups: JointCheck[]): void {
-    const error = get("task-joint-error");
     const previous = Array.from(jointGroups.querySelectorAll("details"));
     const focused = previous.find(group => group.contains(document.activeElement))?.dataset.group;
     const expanded = new Set(previous.filter(group => group.open).map(group => group.dataset.group));
-    jointReturn.hidden = !origin;
-    error.hidden = !origin || origin.groupIds.every(id =>
-      groups.some(group => group.id === id && group.phaseIds.includes(origin!.phaseId)));
-    error.textContent = error.hidden ? "" : "검증 연결이 바뀌었습니다. 작업 계획에서 현재 단계를 다시 확인해 주세요.";
     jointGroups.replaceChildren(...groups.map((group, index) => {
       const details = document.createElement("details");
       details.dataset.group = group.id;
-      details.open = expanded.has(group.id) && (!origin?.groupIds.includes(group.id) || group.phaseIds.includes(origin.phaseId));
+      details.open = expanded.has(group.id);
       const heading = document.createElement("summary");
       const title = document.createElement("span");
       title.textContent = group.title;
       const count = document.createElement("span");
       count.textContent = `검사 ${group.tests.length}개`;
       heading.append(title, count);
-      details.append(heading, ...testCards(group.tests, `task-joint-${index}`));
+      details.append(heading, ...testCards(group.tests, `task-joint-${index}`, "h3"));
       return details;
     }));
     if (focused) {
@@ -458,35 +464,6 @@ export function showTaskPreviews(
       (group?.querySelector("summary") ?? activeTab).focus({ preventScroll: true });
     }
   }
-
-  function openJointChecks() {
-    if (!selected || !selectedPhase || selectedRepository === undefined) return;
-    const preview = cache.get(taskViewKey(selected))?.preview;
-    const groups = preview && selectedChecks(preview, selectedPhase);
-    if (!groups?.length) {
-      notice.textContent = "공동 검증 연결을 확인할 수 없습니다. 현재 작업 계획을 다시 열어 주세요.";
-      return;
-    }
-    origin = { phaseId: selectedPhase, repositoryId: selectedRepository, groupIds: groups.map(group => group.id) };
-    open(selected);
-    showTab(jointTab);
-    let first: HTMLElement | undefined;
-    for (const group of jointGroups.querySelectorAll("details")) {
-      group.open = origin.groupIds.includes(group.dataset.group!);
-      if (group.open) first ??= group.querySelector("summary")!;
-    }
-    first?.focus();
-    first?.scrollIntoView({ block: "nearest" });
-  }
-
-  jointLink.addEventListener("click", openJointChecks);
-  jointReturn.addEventListener("click", () => {
-    if (!selected || !origin) return;
-    const { phaseId, repositoryId } = origin;
-    selectTask(selected, phaseId, repositoryId);
-    if (selectedPhase) showTab(testsTab);
-    (jointLink.hidden ? activeTab : jointLink).focus();
-  });
 
   function reviewLink(label: string, url: string, showArrow = true): HTMLAnchorElement {
     const link = document.createElement("a");
@@ -802,7 +779,6 @@ export function showTaskPreviews(
 
   function close(): void {
     pendingSelection = null;
-    origin = undefined;
     viewingMcpMap = false;
     selected = undefined;
     selectedPhase = undefined;
@@ -821,7 +797,6 @@ export function showTaskPreviews(
   function selectTask(task: TaskItem, phaseId?: string, repositoryId?: string): void {
     viewingMcpMap = false;
     pendingSelection = null;
-    origin = undefined;
     jointGroups.replaceChildren();
     const changedTask = !selected || taskViewKey(selected) !== taskViewKey(task);
     showTab(planTab);

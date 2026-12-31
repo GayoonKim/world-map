@@ -1232,13 +1232,16 @@ test("새 작업 계획에서 저장소별 역할과 단계의 완료 기준을 
     }
     assert.equal(await work.getByRole("button", { name: /공동 검증/ }).count(), 0);
     await page.getByRole("tab", { name: "테스트 계획" }).click();
-    const link = page.getByRole("button", { name: /공동 검증 보기/ });
-    assert.match(await link.innerText(), /photo-app, photo-server/);
-    await link.click();
-    await page.getByRole("button", { name: "이 단계로 돌아가기" }).click();
+    const tests = page.getByRole("tabpanel", { name: "테스트 계획" });
+    const local = tests.getByRole("region", { name: "이 단계의 테스트" });
+    const shared = tests.getByRole("region", { name: "공동 검증", exact: true });
+    await local.getByText(phase.tests[0].steps, { exact: true }).waitFor();
+    await shared.getByText(task.jointChecks[0].tests[0].expected, { exact: true }).waitFor();
+    assert.match(await shared.innerText(), /photo-app, photo-server/);
+    assert.equal(await tests.getByRole("button", { name: /공동 검증/ }).count(), 0);
+    assert.equal(await page.getByRole("tab", { name: "공동 검증" }).count(), 0);
     assert.deepEqual(await read(), selected);
-    assert.ok(await page.getByRole("tabpanel", { name: "테스트 계획" }).isVisible());
-    assert.ok(await link.evaluate(button => button === document.activeElement));
+    assert.deepEqual(await snapshot(), saved);
   }
   await page.getByRole("tab", { name: "작업 계획" }).click();
   await toggle.click();
@@ -1286,7 +1289,7 @@ test("한 저장소의 새 계획은 명시한 기술 제약과 한 개의 완�
   assert.equal(await work.getByRole("button", { name: /나머지 기준/ }).count(), 0);
 });
 
-test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마지막 유효한 내용을 유지한다", { timeout: 35_000 }, async t => {
+test("두 저장소의 세부 테스트에 연결된 공동 검증만 표시하고 마지막 유효한 내용을 유지한다", { timeout: 35_000 }, async t => {
   const { task, phases, tasks, page, read, call } = await scopedWorkspace(t);
   const group = task.jointChecks[0];
   task.jointChecks.unshift({ id: "before", title: "전송 전 로그인 확인", phaseIds: ["stop"],
@@ -1297,8 +1300,8 @@ test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마
   const tests = page.getByRole("tabpanel", { name: "테스트 계획" });
   const jointTab = page.getByRole("tab", { name: "공동 검증" });
   const joint = page.getByRole("tabpanel", { name: "공동 검증" });
-  const link = page.getByRole("button", { name: /공동 검증 보기/ });
-  const back = page.getByRole("button", { name: "이 단계로 돌아가기" });
+  const local = tests.getByRole("region", { name: "이 단계의 테스트" });
+  const shared = tests.getByRole("region", { name: "공동 검증", exact: true });
   for (const [index, phase] of phases.entries()) {
     const folder = folders.nth(index);
     await folder.locator("summary").click();
@@ -1326,29 +1329,38 @@ test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마
     await page.getByRole("tab", { name: "테스트 계획" }).click();
     await tests.getByText(phase.tests[0].expected, { exact: true }).waitFor();
     assert.equal(await tests.getByText(phases[1 - index].tests[0].expected).count(), 0);
-    assert.equal(await tests.getByRole("button", { name: /공동 검증 보기/ }).count(), 1);
-    await link.press("Enter");
-    assert.equal((await read()).scope, "task");
-    assert.deepEqual(await joint.locator("details[open]").evaluateAll(groups => groups.map(item => item.dataset.group)),
-      selected.jointChecks.map(check => check.id));
-    await back.press("Enter");
+    assert.deepEqual(await local.getByRole("article").getByRole("heading").allTextContents(), phase.tests.map(test => test.name));
+    assert.deepEqual(await shared.getByRole("heading", { level: 4 }).allTextContents(), selected.jointChecks.map(check => check.title));
+    assert.deepEqual(await shared.getByRole("article").getByRole("heading").allTextContents(),
+      selected.jointChecks.flatMap(check => check.tests.map(test => test.name)));
+    assert.equal(await shared.getByText(group.tests[0].expected, { exact: true }).count(), 1);
+    assert.equal(await shared.getByText("photo-app, photo-server", { exact: true }).count(), 1);
+    assert.equal(await tests.getByRole("button", { name: /공동 검증/ }).count(), 0);
     assert.deepEqual(await read(), selected);
-    assert.ok(await tests.isVisible());
-    assert.ok(await link.evaluate(button => button === document.activeElement));
   }
   const common = join(tasks, created.key, "worldmap-task.json");
-  await link.click();
+  const selected = await read();
   await atomicSave(common, JSON.stringify({ ...task, jointChecks: [{ ...group, phaseIds: ["missing"] }] }));
   await page.getByText(/마지막 유효 미리보기를 표시합니다.*missing/).waitFor();
-  assert.ok(await joint.getByText(group.tests[0].expected, { exact: true }).isVisible());
+  assert.ok(await shared.getByText(group.tests[0].expected, { exact: true }).isVisible());
+  assert.ok(await local.getByText(phases[1].tests[0].expected, { exact: true }).isVisible());
   await atomicSave(common, JSON.stringify({ ...task, jointChecks: [{ ...group, phaseIds: ["stop"] }] }));
-  await page.getByText(/검증 연결이 바뀌었습니다/).waitFor();
-  assert.equal(await joint.locator("details[open]").count(), 0);
-  await back.click();
+  await shared.waitFor({ state: "hidden" });
   assert.equal((await read()).phaseId, "reject");
-  assert.equal(await link.count(), 0);
+  assert.equal((await read()).repositoryId, selected.repositoryId);
   assert.ok(await tests.isVisible());
-  assert.ok(await page.getByRole("tab", { name: "테스트 계획" }).evaluate(tab => tab === document.activeElement));
+  assert.ok(await local.isVisible());
+  const stage = join(tasks, created.key, task.phases[1].file);
+  await atomicSave(stage, JSON.stringify({ ...phases[1], tests: [] }));
+  await tests.getByText("이 단계에 등록된 테스트 계획이 없습니다.").waitFor();
+  await atomicSave(common, JSON.stringify(task));
+  await shared.getByText(group.tests[0].expected, { exact: true }).waitFor();
+  assert.equal(await local.count(), 0);
+  assert.equal(await tests.getByText("이 단계에 등록된 테스트 계획이 없습니다.").isVisible(), false);
+  assert.equal(await shared.getByRole("article").count(), 1);
+  assert.deepEqual((await read()).jointChecks, selected.jointChecks);
+  await page.setViewportSize({ width: 390, height: 820 });
+  assert.ok(await tests.evaluate(panel => panel.scrollWidth <= panel.clientWidth));
 });
 
 test("기존 공동 단계는 양쪽 목록에 제목만 표시하고 등록 해제된 저장소의 계획도 보존한다", { timeout: 30_000 }, async t => {
