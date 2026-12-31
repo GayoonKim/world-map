@@ -198,9 +198,9 @@ function parseReviewAlternative(value: unknown, field: string): TaskReviewAltern
   };
 }
 
-function parsePlannedTests(value: unknown): PlannedTest[] | undefined {
+function parsePlannedTests(value: unknown, label = "테스트 계획"): PlannedTest[] | undefined {
   if (value === undefined) return;
-  return list(value, "테스트 계획", (value, field) => {
+  return list(value, label, (value, field) => {
     const test = object(value, field);
     return {
       name: text(test.name, `${field}의 검증 대상`),
@@ -213,15 +213,15 @@ function parsePlannedTests(value: unknown): PlannedTest[] | undefined {
 
 function parsePlanApproach(value: unknown, field: string): PlanApproach {
   const approach = object(value, field);
-  const alternatives = approach.alternatives === undefined ? undefined : list(approach.alternatives, "검토한 대안", parseReviewAlternative);
+  const alternatives = approach.alternatives === undefined ? undefined : list(approach.alternatives, `${field}의 검토한 대안`, parseReviewAlternative);
   if (alternatives && alternatives.filter(option => option.selected).length > 1) {
-    throw new Error("검토한 대안의 채택안은 한 개만 지정해 주세요.");
+    throw new Error(`${field}에서 검토한 대안의 채택안은 한 개만 지정해 주세요.`);
   }
   return {
-    technology: text(approach.technology, "사용 기술"),
-    method: text(approach.method, "구현 방식"),
-    reason: text(approach.reason, "선택 이유"),
-    architectureImpact: optionalText(approach.architectureImpact, "기존 아키텍처에 미치는 영향"),
+    technology: text(approach.technology, `${field}의 사용 기술`),
+    method: text(approach.method, `${field}의 구현 방식`),
+    reason: text(approach.reason, `${field}의 선택 이유`),
+    architectureImpact: optionalText(approach.architectureImpact, `${field}의 기존 아키텍처에 미치는 영향`),
     alternatives,
   };
 }
@@ -311,13 +311,14 @@ export function parseTaskPlan(value: unknown): TaskPlan {
 }
 
 export function parsePhasePlan(value: unknown, id: string, version: TaskPlan["schemaVersion"] = 2): PhasePlan {
-  const data = object(value, "세부 계획");
+  const label = `세부 계획 ${id}`;
+  const data = object(value, label);
   if (data.id !== id) throw new Error(`세부 계획 ID가 공통 계획의 ${id}와 일치해야 합니다.`);
   const legacy = version === 2;
   if (legacy && (data.insight !== undefined || data.acceptance !== undefined)) {
     throw new Error(`세부 계획 ${id}의 개발자 관점과 완료 기준은 공통 계획의 schemaVersion 3에서 사용해 주세요.`);
   }
-  const changes = list(data.changes, "변경", (value, at) => {
+  const changes = list(data.changes, `${label}의 변경`, (value, at) => {
     const item = object(value, at);
     const pullRequests = item.pullRequests === undefined ? undefined : list(item.pullRequests, `${at}.pullRequests`, (value, at) => {
       const reference = object(value, at);
@@ -343,16 +344,16 @@ export function parsePhasePlan(value: unknown, id: string, version: TaskPlan["sc
       });
     return { id: text(item.id, `${at}.id`), reason: text(item.reason, `${at}.reason`), pullRequests, issueDecisions };
   });
-  if (!legacy && !changes.length) throw new Error(`세부 계획 ${id}에 변경 내용을 하나 이상 적어 주세요.`);
-  const workspaces = data.workspaces === undefined ? undefined : list(data.workspaces, "세부 계획의 작업 공간", text);
+  if (!legacy && !changes.length) throw new Error(`${label}에 변경 내용을 하나 이상 적어 주세요.`);
+  const workspaces = data.workspaces === undefined ? undefined : list(data.workspaces, `${label}의 작업 공간`, text);
   if (workspaces && (!workspaces.length || new Set(workspaces).size !== workspaces.length)) {
-    throw new Error("세부 계획의 작업 공간을 하나 이상 지정하고 중복을 제거해 주세요.");
+    throw new Error(`${label}의 작업 공간을 하나 이상 지정하고 중복을 제거해 주세요.`);
   }
-  return { id, summary: text(data.summary, "세부 계획 설명"), workspaces,
-    insight: legacy ? undefined : text(data.insight, `세부 계획 ${id}의 개발자 관점`),
-    acceptance: legacy ? undefined : reviewTextList(data.acceptance, `세부 계획 ${id}의 완료 기준`),
-    approach: data.approach === undefined ? undefined : parsePlanApproach(data.approach, "세부 계획의 구현 상세"),
-    changes, tests: parsePlannedTests(data.tests) };
+  return { id, summary: text(data.summary, `${label}의 설명`), workspaces,
+    insight: legacy ? undefined : text(data.insight, `${label}의 개발자 관점`),
+    acceptance: legacy ? undefined : reviewTextList(data.acceptance, `${label}의 완료 기준`),
+    approach: data.approach === undefined ? undefined : parsePlanApproach(data.approach, `${label}의 구현 상세`),
+    changes, tests: parsePlannedTests(data.tests, `${label}의 테스트 계획`) };
 }
 
 export function phaseScope(plan: TaskPlan, phase: PhasePlan): PhaseScope {

@@ -1010,6 +1010,8 @@ test("버전 3은 공통 설명과 각 단계의 기준을 저장 전에 검사�
     { workspaces: undefined }, { workspaces: ["app", "app"] }, { workspaces: ["app", "server"] }, { workspaces: ["unknown"] }]) {
     await assert.rejects(save(task, [{ ...phases[0], ...change }, phases[1]]), /세부 계획/);
   }
+  await assert.rejects(save(task, [phases[0], { ...phases[1], changes: [{ id: "publish", reason: " " }] }]),
+    /세부 계획 reject의 변경\[0\]\.reason/);
   const legacy = scopedPlan();
   await assert.rejects(save(legacy.task), /schemaVersion 3/);
   await assert.rejects(save(task, legacy.phases), /개발자 관점/);
@@ -1246,6 +1248,21 @@ test("새 작업 계획에서 저장소별 역할과 단계의 완료 기준을 
   await page.setViewportSize({ width: 710, height: 720 });
   assert.ok(await work.evaluate(panel => panel.scrollWidth <= panel.clientWidth));
   assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+});
+
+test("참고 저장소가 있어도 실제 담당 저장소의 역할을 한 번씩 표시한다", { timeout: 25_000 }, async t => {
+  const { page, call } = await scopedWorkspace(t);
+  const { task, phases } = readingPlan();
+  task.implementation.pop();
+  phases[1].workspaces = ["app"];
+  phases[1].changes.push({ id: "notice", reason: phases[0].changes[0].reason });
+  const result = await call("create_task_plan", { task, phases });
+  assert.equal(result.isError, false, JSON.stringify(result));
+  await openTask(page, task.title);
+  const roles = page.locator("#task-review-roles");
+  await roles.waitFor();
+  assert.deepEqual(await roles.locator("dt").allTextContents(), ["photo-app"]);
+  assert.deepEqual(await roles.locator("dd").allTextContents(), phases.map(p => p.changes[0].reason));
 });
 
 test("한 저장소의 새 계획은 명시한 기술 제약과 한 개의 완료 기준을 함께 보여준다", { timeout: 25_000 }, async t => {

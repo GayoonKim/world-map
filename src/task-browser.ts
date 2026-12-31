@@ -320,7 +320,7 @@ export function showTaskPreviews(
         byRepository.set(id, changes);
       }
     }
-    roles.hidden = byRepository.size < 2;
+    roles.hidden = byRepository.size === 0;
     roles.replaceChildren();
     if (roles.hidden) return;
     for (const [id, changes] of byRepository) {
@@ -372,7 +372,7 @@ export function showTaskPreviews(
     renderReviewText(intent, intentText ?? "");
     get("task-review-change-heading").textContent = modern ? "어떻게 달라지나요?" : "의도와 바뀌는 동작";
     renderReviewText(get("task-review-change"), review.change);
-    showRoles(modern ? preview?.phases ?? [] : []);
+    showRoles(modern && (task.repositoryIds?.length ?? 0) > 1 ? preview?.phases ?? [] : []);
     const reviewInsight = get("task-review-insight");
     reviewInsight.hidden = !review.insight;
     renderReviewText(reviewInsight.querySelector("p")!, review.insight ?? "");

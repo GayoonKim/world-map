@@ -65,7 +65,7 @@ SWIFT
 ```sh
 world_map_dir="$PWD"
 sample="$(mktemp -d "${TMPDIR:-/tmp}/worldmap-photo-plan.XXXXXX")"
-mkdir -p "$sample/.worldmap/tasks/photo-upload-limit"
+mkdir -p "$sample/.worldmap/tasks"
 printf '.worldmap/\n' > "$sample/.gitignore"
 cp "$world_map_dir/src/plan.ts" "$sample/.worldmap/plan-contract.ts"
 
@@ -92,7 +92,7 @@ cat > "$sample/AGENTS.md" <<'EOF'
 # 합성 사진 업로드 계획
 
 - 계획 입력 계약은 .worldmap/plan-contract.ts에서 확인한다.
-- 구현 승인 전에는 .worldmap/tasks/photo-upload-limit의 계획 JSON만 작성하거나 수정한다.
+- 구현 승인 전에는 World Map에 등록한 작업의 계획 JSON만 작성하거나 수정한다. 등록 결과의 taskFolder에서 파일을 찾는다.
 - 한도를 바꿀 때는 달라지는 동작, 사용 예시와 완료 기준을 함께 갱신한다.
 - 검토한 Swift 함수, 등록 저장소와 기준 커밋을 계획 근거로 삼는다.
 EOF
