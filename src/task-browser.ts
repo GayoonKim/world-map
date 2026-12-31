@@ -45,6 +45,15 @@ function renderReviewText(element: HTMLElement, text: string, codeByDefault = fa
   element.replaceChildren(content);
 }
 
+function renderPlanList(list: HTMLElement, texts: string[]): void {
+  list.replaceChildren(...texts.map(text => {
+    const item = document.createElement("li");
+    renderReviewText(item, text);
+    return item;
+  }));
+}
+
+type Approach = NonNullable<TaskReview["approach"]>;
 type ReviewTableOption = { name: string } & Partial<TaskReviewAlternative>;
 
 function renderReviewTable(candidates: ReviewTableOption[]): HTMLElement {
@@ -124,6 +133,9 @@ export function showTaskPreviews(
   const spinner = get("task-preview-spinner");
   const direction = get("task-review-details");
   const phaseDetails = get("task-phase-details");
+  const criteria = get("task-criteria");
+  const criteriaList = get("task-review-acceptance");
+  const criteriaToggle = get<HTMLButtonElement>("task-criteria-toggle");
   const alternativesPanel = get("task-review-alternatives");
   const alternativeTables = get("task-review-alternative-tables");
   let catalog: TaskList = { tasks: [], revision: 0 };
@@ -188,9 +200,9 @@ export function showTaskPreviews(
       next.focus();
     });
   }
-  let reviewComparison: { approach: TaskReview["approach"]; groupSize: number } | undefined;
+  let reviewComparison: { approach: Approach; groupSize: number } | undefined;
 
-  function showReviewComparisons(approach: TaskReview["approach"]): void {
+  function showReviewComparisons(approach: Approach): void {
     const options = approach.alternatives ?? [];
     const hasChoice = options.some(option => option.selected);
     alternativesPanel.hidden = options.length === 0 || (hasChoice && options.length === 1);
@@ -266,7 +278,7 @@ export function showTaskPreviews(
     return response.json() as Promise<T>;
   }
 
-  function showApproach(container: HTMLElement, approach: TaskReview["approach"]): void {
+  function showApproach(container: HTMLElement, approach: Approach): void {
     const method = get("task-review-approach");
     if (method.parentElement !== container) container.firstElementChild!.after(method, get("task-review-rationale"));
     renderReviewText(get("task-review-technology"), approach.technology, true);
@@ -278,23 +290,70 @@ export function showTaskPreviews(
     showReviewComparisons(approach);
   }
 
+  function showCriteria(anchor: HTMLElement, items: string[], collapsible: boolean): void {
+    if (anchor.nextElementSibling !== criteria) anchor.after(criteria);
+    criteria.hidden = !items.length;
+    renderPlanList(criteriaList, items);
+    criteriaToggle.hidden = !collapsible || items.length <= 3;
+    setCriteriaExpanded(criteriaToggle.getAttribute("aria-expanded") === "true");
+  }
+
+  function setCriteriaExpanded(expanded: boolean): void {
+    expanded = expanded && !criteriaToggle.hidden;
+    criteriaToggle.setAttribute("aria-expanded", String(expanded));
+    const remaining = criteriaList.children.length - 3;
+    criteriaToggle.textContent = criteriaToggle.hidden ? "" : expanded ? "나머지 기준 접기" : `나머지 기준 ${remaining}개 보기`;
+    for (const item of Array.from(criteriaList.querySelectorAll("li")).slice(3)) {
+      item.hidden = !criteriaToggle.hidden && !expanded;
+    }
+  }
+
+  criteriaToggle.addEventListener("click", () => setCriteriaExpanded(criteriaToggle.getAttribute("aria-expanded") !== "true"));
+
+  function showRoles(phases: PhasePreview[]): void {
+    const roles = get("task-review-roles");
+    const byRepository = new Map<string, string[]>();
+    for (const phase of phases) {
+      for (const id of phase.repositoryIds) {
+        const changes = byRepository.get(id) ?? [];
+        changes.push(...phase.changes.map(change => change.reason));
+        byRepository.set(id, changes);
+      }
+    }
+    roles.hidden = byRepository.size < 2;
+    roles.replaceChildren();
+    if (roles.hidden) return;
+    for (const [id, changes] of byRepository) {
+      const name = document.createElement("dt");
+      name.textContent = repositoryNames.get(id) ?? id;
+      roles.append(name);
+      for (const text of new Set(changes)) {
+        const change = document.createElement("dd");
+        renderReviewText(change, text);
+        roles.append(change);
+      }
+    }
+  }
+
   function showPlan(): void {
     const task = selected;
     if (!task) return;
     const preview = cache.get(taskViewKey(task))?.preview;
     const phase = preview?.phases?.find(({ id }) => id === selectedPhase);
     const review = preview?.review;
+    const modern = preview?.schemaVersion === 3;
     get("task-phase").hidden = selectedPhase === undefined;
     get("task-review").hidden = selectedPhase !== undefined || !review;
     const scope = task.phases.find(({ id }) => id === selectedPhase);
     get("task-phase-title").textContent = scope?.title ?? "";
+    get("task-phase-changes-heading").textContent = modern ? "어떻게 달라지나요?" : "변경 내용";
     renderReviewText(get("task-phase-summary"), phase?.summary ?? "");
     get("task-phase-changes").hidden = !phase?.changes.length;
-    get("task-phase-change-list").replaceChildren(...(phase?.changes ?? []).map(({ reason }) => {
-      const item = document.createElement("li");
-      renderReviewText(item, reason);
-      return item;
-    }));
+    renderPlanList(get("task-phase-change-list"), phase?.changes.map(change => change.reason) ?? []);
+    const insight = get("task-phase-insight");
+    insight.hidden = !phase?.insight;
+    renderReviewText(insight.querySelector("p")!, phase?.insight ?? "");
+    if (selectedPhase !== undefined) showCriteria(insight, phase?.acceptance ?? [], modern);
     phaseDetails.hidden = !phase?.approach;
     if (phase?.approach) showApproach(phaseDetails, phase.approach);
     setTabHidden(testsTab, selectedPhase === undefined);
@@ -311,19 +370,23 @@ export function showTaskPreviews(
     const intentText = review.problem === undefined ? undefined : review.intent;
     intent.hidden = intentText === undefined;
     renderReviewText(intent, intentText ?? "");
+    get("task-review-change-heading").textContent = modern ? "어떻게 달라지나요?" : "의도와 바뀌는 동작";
     renderReviewText(get("task-review-change"), review.change);
-    showApproach(direction, review.approach);
+    showRoles(modern ? preview?.phases ?? [] : []);
+    const reviewInsight = get("task-review-insight");
+    reviewInsight.hidden = !review.insight;
+    renderReviewText(reviewInsight.querySelector("p")!, review.insight ?? "");
+    showCriteria(reviewInsight, review.acceptance, modern);
+    direction.hidden = !review.approach;
+    if (review.approach) showApproach(direction, review.approach);
+    const samples = get("task-review-samples");
+    const sampleParent = modern ? get("task-review-change").parentElement! : direction;
+    if (samples.parentElement !== sampleParent) sampleParent.append(samples);
+    samples.hidden = !review.examples && !review.analogy;
+    get("task-review-examples").hidden = !review.examples;
     get("task-review-analogy").hidden = !review.analogy;
     renderReviewText(get("task-review-analogy-text"), review.analogy ?? "");
-    for (const [id, texts] of [
-      ["task-review-examples", review.examples], ["task-review-acceptance", review.acceptance],
-    ] as const) {
-      get(id).replaceChildren(...texts.map(text => {
-        const item = document.createElement("li");
-        renderReviewText(item, text);
-        return item;
-      }));
-    }
+    renderPlanList(get("task-review-examples"), review.examples ?? []);
   }
 
   function reviewFacts(items: [string, string][]): HTMLDListElement {
@@ -769,6 +832,7 @@ export function showTaskPreviews(
       phaseId = repositoryId = undefined;
     }
     if (!selected || taskViewKey(selected) !== taskViewKey(task) || selectedPhase !== phaseId) {
+      criteriaToggle.setAttribute("aria-expanded", "false");
       map.scrollTop = 0;
       highlightedReview = highlightedContext = undefined;
       renderedPullReviews = "";
@@ -883,12 +947,13 @@ export function showTaskPreviews(
     if (!preview.review) throw new Error(preview.error ?? "선택한 작업의 계획을 확인할 수 없습니다.");
     const identity = { key: task.key, id: task.id, title: task.title };
     if (phaseId === undefined) return { repositories, selected: {
-      scope: "task", task: identity, review: preview.review, phases: task.phases, jointChecks: preview.jointChecks,
+      scope: "task", task: identity, schemaVersion: preview.schemaVersion, review: preview.review,
+      phases: preview.schemaVersion === 3 ? preview.phases : task.phases, jointChecks: preview.jointChecks,
       planVersion: preview.planVersion,
     } };
     const phase = preview.phases?.find(({ id }) => id === phaseId);
     if (!phase) throw new Error("선택한 하위 단계의 계획을 확인할 수 없습니다.");
-    return { repositories, selected: { scope: "phase", task: identity, phaseId, repositoryId: selectedRepository,
+    return { repositories, selected: { scope: "phase", task: identity, schemaVersion: preview.schemaVersion, phaseId, repositoryId: selectedRepository,
       phase, jointChecks: selectedChecks(preview, phaseId) } };
   }
 
@@ -959,7 +1024,7 @@ export function showTaskPreviews(
     if (repositoriesReady && names.size === repositoryNames.size && Array.from(names).every(([id, name]) => repositoryNames.get(id) === name)) return;
     repositoriesReady = true;
     repositoryNames = names;
-    if (selected && selectedPhase) open(selected, selectedPhase, selectedRepository);
+    if (selected) open(selected, selectedPhase, selectedRepository);
     else listView();
     if (pendingSelection) void restoreMapSelection(pendingSelection);
   };
