@@ -115,11 +115,14 @@
             <section class="task-plan-lead" aria-labelledby="task-phase-title">
               <h2 id="task-phase-title"></h2>
               <p id="task-phase-summary"></p>
-              <button id="task-plan-joint" class="task-joint-link" type="button" hidden>이 단계의 공동 검증</button>
             </section>
             <section id="task-phase-changes" aria-labelledby="task-phase-changes-heading" hidden>
               <h2 id="task-phase-changes-heading">변경 내용</h2>
               <ul id="task-phase-change-list"></ul>
+            </section>
+            <section id="task-phase-insight" aria-labelledby="task-phase-insight-heading" hidden>
+              <h2 id="task-phase-insight-heading">개발자 관점</h2>
+              <p></p>
             </section>
             <section id="task-phase-details" class="task-plan-details" aria-labelledby="task-phase-details-heading" hidden>
               <h2 id="task-phase-details-heading">구현 상세</h2>
@@ -134,10 +137,16 @@
               <h2 id="task-review-change-heading">의도와 바뀌는 동작</h2>
               <p id="task-review-intent" hidden></p>
               <p id="task-review-change"></p>
+              <dl id="task-review-roles" hidden></dl>
             </section>
-            <section aria-labelledby="task-review-acceptance-heading">
+            <section id="task-review-insight" aria-labelledby="task-review-insight-heading" hidden>
+              <h2 id="task-review-insight-heading">개발자 관점</h2>
+              <p></p>
+            </section>
+            <section id="task-criteria" aria-labelledby="task-review-acceptance-heading">
               <h2 id="task-review-acceptance-heading">완료 기준</h2>
               <ul id="task-review-acceptance"></ul>
+              <button id="task-criteria-toggle" type="button" aria-controls="task-review-acceptance" aria-expanded="false" hidden></button>
             </section>
             <section id="task-review-details" class="task-plan-details" aria-labelledby="task-review-details-heading">
               <h2 id="task-review-details-heading">구현 방향</h2>
@@ -158,7 +167,7 @@
                   <div id="task-review-alternative-tables"></div>
                 </div>
               </section>
-              <section aria-labelledby="task-review-examples-heading">
+              <section id="task-review-samples" aria-labelledby="task-review-examples-heading">
                 <h3 id="task-review-examples-heading">사용 예시</h3>
                 <ul id="task-review-examples" role="list"></ul>
                 <div id="task-review-analogy" hidden>
@@ -170,15 +179,19 @@
           </article>
         </section>
         <section id="task-joint-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-joint-tab" tabindex="0" hidden>
-          <button id="task-joint-return" class="task-joint-link" type="button" hidden>이 단계로 돌아가기</button>
-          <p id="task-joint-error" class="message task-error" role="status" hidden></p>
           <div id="task-joint-groups"></div>
         </section>
         <section id="task-tests-panel" class="task-panel task-plan-panel" role="tabpanel" aria-labelledby="task-tests-tab" tabindex="0" hidden>
           <h2 id="task-tests-title" hidden></h2>
-          <button id="task-tests-joint" class="task-joint-link" type="button" hidden>이 단계의 공동 검증</button>
           <p id="task-tests-empty" class="message" hidden>이 단계에 등록된 테스트 계획이 없습니다.</p>
-          <div id="task-tests"></div>
+          <section id="task-phase-tests" aria-labelledby="task-phase-tests-heading" hidden>
+            <h3 id="task-phase-tests-heading">이 단계의 테스트</h3>
+            <div id="task-tests"></div>
+          </section>
+          <section id="task-shared-tests" aria-labelledby="task-shared-tests-heading" hidden>
+            <h3 id="task-shared-tests-heading">공동 검증</h3>
+            <div id="task-shared-groups"></div>
+          </section>
         </section>
         <section id="task-pr-panel" class="task-panel" role="tabpanel" aria-labelledby="task-pr-tab" tabindex="0" hidden>
           <div id="task-pr-reviews"></div>

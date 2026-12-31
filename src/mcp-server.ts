@@ -231,7 +231,7 @@ function manageMcp(project: string, directory: string, path: string, runId: stri
       task: { key: item.key, id: taskId, title: item.title, folder: context.folder },
       scope: selection.phaseId ? "phase" : "task", phaseId: selection.phaseId, repositoryId: selection.repositoryId,
       planVersion: selection.phaseId ? context.phaseVersions?.get(selection.phaseId) : context.planVersion,
-      review: preview.review, phases: preview.phases, jointChecks: selectedChecks(preview, selection.phaseId),
+      schemaVersion: preview.schemaVersion, review: preview.review, phases: preview.phases, jointChecks: selectedChecks(preview, selection.phaseId),
       linkedPulls: catalog().linkedPulls(item.key, taskId, selection.phaseId),
       phase: preview.phases?.find(phase => phase.id === selection.phaseId), delivery: context.delivery ?? "shared",
     } };

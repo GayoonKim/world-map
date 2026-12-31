@@ -977,6 +977,80 @@ function scopedPlan() {
   return { task, phases };
 }
 
+function readingPlan() {
+  const { task, phases } = scopedPlan();
+  task.schemaVersion = 3;
+  task.review = {
+    problem: "다른 기기에서 로그인해도 이전 기기의 사진이 앨범에 올라올 수 있습니다.",
+    change: task.review.change,
+    insight: "알림이 늦게 도착해도 게시 직전에 로그인 상태를 확인하면 사진이 올라오지 않습니다.",
+    acceptance: ["첫 기기의 전송이 멈춥니다.", "로그인 화면이 열립니다.", "새 사진이 올라오지 않습니다.",
+      "안내가 늦어도 게시를 거절합니다.", "다시 로그인하면 전송할 수 있습니다."],
+  };
+  task.implementation = task.workspaces.map(space => ({ workspace: space.id, baseCommit: "a".repeat(40) }));
+  task.phases[1].dependsOn = ["stop"];
+  for (const [index, phase] of phases.entries()) {
+    phase.insight = phase.approach.reason;
+    delete phase.approach;
+    phase.acceptance = task.review.acceptance.slice(0, 3 + index);
+  }
+  return { task, phases };
+}
+
+test("버전 3은 공통 설명과 각 단계의 기준을 저장 전에 검사하고 실제 변경만 검토에 반영한다", async t => {
+  const { project: root, after } = await makeWorkspace(t);
+  const { task, phases } = readingPlan();
+  const repositories = new Set(task.workspaces.map(space => space.repositoryId));
+  const save = (common, parts = phases) => createTaskPlan(root, common, parts, repositories);
+  for (const [field, value] of [["problem", undefined], ["change", ""], ["insight", " "], ["acceptance", []],
+    ["acceptance", ["정상", "  "]]]) {
+    await assert.rejects(save({ ...task, review: { ...task.review, [field]: value } }), /문제|변경|관점|완료 기준/);
+  }
+  for (const change of [{ insight: undefined }, { acceptance: undefined }, { acceptance: [" "] }, { changes: [] },
+    { workspaces: undefined }, { workspaces: ["app", "app"] }, { workspaces: ["app", "server"] }, { workspaces: ["unknown"] }]) {
+    await assert.rejects(save(task, [{ ...phases[0], ...change }, phases[1]]), /세부 계획/);
+  }
+  await assert.rejects(save(task, [phases[0], { ...phases[1], changes: [{ id: "publish", reason: " " }] }]),
+    /세부 계획 reject의 변경\[0\]\.reason/);
+  const legacy = scopedPlan();
+  await assert.rejects(save(legacy.task), /schemaVersion 3/);
+  await assert.rejects(save(task, legacy.phases), /개발자 관점/);
+  await assert.rejects(save({ ...task, schemaVersion: 4 }), /schemaVersion/);
+  await assert.rejects(save({ ...task, phases: [{ ...task.phases[0], dependsOn: ["reject"] }, task.phases[1]] }), /순환/);
+  await assert.rejects(save({ ...task, jointChecks: [{ ...task.jointChecks[0], phaseIds: ["missing"] }] }), /공동 검증/);
+  assert.deepEqual(await readdir(root), []);
+
+  task.phases.push({ id: "retry", title: "다시 전송", file: "worldmap-plan-retry.json" });
+  phases.push({ ...phases[0], id: "retry", acceptance: ["전송을 재개합니다."], approach: legacy.phases[0].approach });
+  const { key } = await save(task);
+  assert.equal((await save(task)).created, false);
+  await assert.rejects(save({ ...task, title: "충돌" }), error => error.status === 409);
+  const catalog = await openTaskCatalogAt(root, () => {}, undefined, { observePullReviews: false });
+  after.unshift(() => catalog.close());
+  const read = () => catalog.lookupTask({ taskId: task.id });
+  const before = await read();
+  const preview = catalog.preview(key, catalog.list().revision);
+  assert.equal(before.schemaVersion, 3);
+  assert.deepEqual(preview.review, before.review);
+  assert.deepEqual(preview.phases.map(p => p.acceptance), phases.map(p => p.acceptance));
+  assert.deepEqual(before.phases.map(p => p.insight), phases.map(p => p.insight));
+  assert.equal(before.phases[2].approach.reason, legacy.phases[0].approach.reason);
+  const path = join(root, key, task.phases[0].file);
+  phases[0].acceptance[0] = "전송을 중단하고 임시 파일을 지웁니다.";
+  await atomicSave(path, JSON.stringify(phases[0]));
+  const changed = await read();
+  assert.notEqual(changed.planVersion, before.planVersion);
+  assert.notEqual(changed.closureVersion, before.closureVersion);
+  assert.deepEqual(changed.phases.map((p, i) => p.planVersion === before.phases[i].planVersion), [false, false, true]);
+  phases[0].changes[0].pullRequests = [{ repository: "team/photo", number: 12 }];
+  await atomicSave(path, JSON.stringify(phases[0]));
+  const linked = await read();
+  assert.equal(linked.planVersion, changed.planVersion);
+  assert.deepEqual(linked.linkedPulls, phases[0].changes[0].pullRequests);
+  assert.deepEqual(linked.phases.map(p => p.planVersion), changed.phases.map(p => p.planVersion));
+  assert.notEqual(linked.closureVersion, changed.closureVersion);
+});
+
 test("저장소별 계획과 공동 검증은 저장 전 참조를 검사하고 연결된 단계의 승인 범위에만 반영한다", async t => {
   const { project: root, after } = await makeWorkspace(t);
   const { task, phases } = scopedPlan();
@@ -1100,7 +1174,122 @@ async function scopedWorkspace(t) {
   return { task, phases, tasks, page, call, read };
 }
 
-test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마지막 유효한 내용을 유지한다", { timeout: 35_000 }, async t => {
+test("새 작업 계획에서 저장소별 역할과 단계의 완료 기준을 읽고 펼침과 복구를 확인한다", { timeout: 35_000 }, async t => {
+  const { page, call, read, tasks } = await scopedWorkspace(t);
+  const { task, phases } = readingPlan();
+  phases[1].insight += " <b>게시 직전</b>";
+  const input = { task, phases };
+  const save = async data => {
+    const result = await call("create_task_plan", data);
+    assert.equal(result.isError, false, JSON.stringify(result));
+    return JSON.parse(result.content[0].text);
+  };
+  assert.equal((await call("create_task_plan", { task, phases: [phases[0], { ...phases[1], acceptance: [] }] })).isError, true);
+  assert.deepEqual(await readdir(tasks), []);
+  const { key } = await save(input);
+  assert.equal((await save(input)).created, false);
+  const work = page.getByRole("tabpanel", { name: "작업 계획" });
+  const folders = taskFolders(page, task.title);
+  const criteria = work.getByRole("region", { name: "완료 기준" });
+  const toggle = criteria.getByRole("button");
+  const visible = () => criteria.getByRole("listitem").allTextContents();
+  const files = [join(tasks, key, "worldmap-task.json"), ...task.phases.map(p => join(tasks, key, p.file))];
+  const snapshot = () => Promise.all(files.map(path => readFile(path, "utf8")));
+  const saved = await snapshot();
+  for (const [i, phase] of phases.entries()) {
+    const folder = folders.nth(i);
+    await folder.locator("summary").click();
+    await work.getByText(task.review.problem, { exact: true }).waitFor();
+    assert.deepEqual(await work.getByRole("heading", { level: 2 }).allTextContents(),
+      ["해결할 문제", "어떻게 달라지나요?", "개발자 관점", "완료 기준"]);
+    assert.deepEqual(await work.locator("dt").allTextContents(), ["photo-app", "photo-server"]);
+    assert.deepEqual(await work.locator("dd").allTextContents(), phases.map(p => p.changes[0].reason));
+    const common = await read();
+    assert.equal(common.schemaVersion, 3);
+    assert.deepEqual(common.review.acceptance, task.review.acceptance);
+    assert.deepEqual(common.phases.map(p => p.acceptance), phases.map(p => p.acceptance));
+    assert.deepEqual(await visible(), task.review.acceptance.slice(0, 3));
+    assert.equal(await toggle.innerText(), "나머지 기준 2개 보기");
+    await toggle.press("Enter");
+    assert.deepEqual(await visible(), task.review.acceptance);
+    assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+    assert.deepEqual(await read(), common);
+    assert.deepEqual(await snapshot(), saved);
+    await folder.getByRole("button", { name: task.phases[i].title }).click();
+    await work.getByText(phase.insight, { exact: true }).waitFor();
+    assert.equal(await work.locator("b").count(), 0);
+    assert.deepEqual(await visible(), phase.acceptance.slice(0, 3));
+    const selected = await read();
+    assert.deepEqual(selected.phase.acceptance, phase.acceptance);
+    assert.equal(selected.repositoryId, task.workspaces[i].repositoryId);
+    if (i === 0) assert.equal(await toggle.count(), 0);
+    else {
+      assert.equal(await toggle.innerText(), "나머지 기준 1개 보기");
+      await toggle.click();
+      assert.deepEqual(await visible(), phase.acceptance);
+      await toggle.press("Space");
+      assert.deepEqual(await visible(), phase.acceptance.slice(0, 3));
+    }
+    assert.equal(await work.getByRole("button", { name: /공동 검증/ }).count(), 0);
+    await page.getByRole("tab", { name: "테스트 계획" }).click();
+    const tests = page.getByRole("tabpanel", { name: "테스트 계획" });
+    const local = tests.getByRole("region", { name: "이 단계의 테스트" });
+    const shared = tests.getByRole("region", { name: "공동 검증", exact: true });
+    await local.getByText(phase.tests[0].steps, { exact: true }).waitFor();
+    await shared.getByText(task.jointChecks[0].tests[0].expected, { exact: true }).waitFor();
+    assert.match(await shared.innerText(), /photo-app, photo-server/);
+    assert.equal(await tests.getByRole("button", { name: /공동 검증/ }).count(), 0);
+    assert.equal(await page.getByRole("tab", { name: "공동 검증" }).count(), 0);
+    assert.deepEqual(await read(), selected);
+    assert.deepEqual(await snapshot(), saved);
+  }
+  await page.getByRole("tab", { name: "작업 계획" }).click();
+  await toggle.click();
+  await atomicSave(files[2], JSON.stringify({ ...phases[1], acceptance: ["  "] }));
+  await page.getByText(/마지막 유효 미리보기.*완료 기준/).waitFor();
+  assert.deepEqual(await visible(), phases[1].acceptance);
+  const next = { ...phases[1], insight: "게시 요청 전에 로그인 상태를 확인합니다." };
+  await atomicSave(files[2], JSON.stringify(next));
+  await work.getByText(next.insight, { exact: true }).waitFor();
+  assert.deepEqual(await visible(), phases[1].acceptance);
+  await page.setViewportSize({ width: 710, height: 720 });
+  assert.ok(await work.evaluate(panel => panel.scrollWidth <= panel.clientWidth));
+  assert.equal(await toggle.getAttribute("aria-expanded"), "true");
+});
+
+test("참고 저장소가 있어도 실제 담당 저장소의 역할을 한 번씩 표시한다", { timeout: 25_000 }, async t => {
+  const { page, call } = await scopedWorkspace(t);
+  const { task, phases } = readingPlan();
+  task.implementation.pop();
+  phases[1].workspaces = ["app"];
+  phases[1].changes.push({ id: "notice", reason: phases[0].changes[0].reason });
+  const result = await call("create_task_plan", { task, phases });
+  assert.equal(result.isError, false, JSON.stringify(result));
+  await openTask(page, task.title);
+  const roles = page.locator("#task-review-roles");
+  await roles.waitFor();
+  assert.deepEqual(await roles.locator("dt").allTextContents(), ["photo-app"]);
+  assert.deepEqual(await roles.locator("dd").allTextContents(), phases.map(p => p.changes[0].reason));
+});
+
+test("한 저장소의 새 계획은 명시한 기술 제약과 한 개의 완료 기준을 함께 보여준다", { timeout: 25_000 }, async t => {
+  const { page, call } = await scopedWorkspace(t);
+  const { task, phases } = readingPlan();
+  task.workspaces.length = task.implementation.length = task.phases.length = phases.length = 1;
+  delete task.jointChecks;
+  task.review.acceptance.length = 1;
+  task.review.approach = scopedPlan().task.review.approach;
+  const result = await call("create_task_plan", { task, phases });
+  assert.equal(result.isError, false, JSON.stringify(result));
+  await openTask(page, task.title);
+  const work = page.getByRole("tabpanel", { name: "작업 계획" });
+  await work.getByText(task.review.approach.method, { exact: true }).waitFor();
+  assert.equal(await work.locator("dt").count(), 0);
+  assert.equal(await work.getByRole("region", { name: "완료 기준" }).getByRole("listitem").count(), 1);
+  assert.equal(await work.getByRole("button", { name: /나머지 기준/ }).count(), 0);
+});
+
+test("두 저장소의 세부 테스트에 연결된 공동 검증만 표시하고 마지막 유효한 내용을 유지한다", { timeout: 35_000 }, async t => {
   const { task, phases, tasks, page, read, call } = await scopedWorkspace(t);
   const group = task.jointChecks[0];
   task.jointChecks.unshift({ id: "before", title: "전송 전 로그인 확인", phaseIds: ["stop"],
@@ -1111,8 +1300,8 @@ test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마
   const tests = page.getByRole("tabpanel", { name: "테스트 계획" });
   const jointTab = page.getByRole("tab", { name: "공동 검증" });
   const joint = page.getByRole("tabpanel", { name: "공동 검증" });
-  const link = page.getByRole("button", { name: "이 단계의 공동 검증" });
-  const back = page.getByRole("button", { name: "이 단계로 돌아가기" });
+  const local = tests.getByRole("region", { name: "이 단계의 테스트" });
+  const shared = tests.getByRole("region", { name: "공동 검증", exact: true });
   for (const [index, phase] of phases.entries()) {
     const folder = folders.nth(index);
     await folder.locator("summary").click();
@@ -1136,30 +1325,42 @@ test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마
       assert.ok(content.includes(text));
     }
     assert.ok(!content.includes(phase.changes[0].id) && !content.includes(phases[1 - index].summary));
+    assert.equal(await work.getByRole("button", { name: /공동 검증/ }).count(), 0);
     await page.getByRole("tab", { name: "테스트 계획" }).click();
     await tests.getByText(phase.tests[0].expected, { exact: true }).waitFor();
     assert.equal(await tests.getByText(phases[1 - index].tests[0].expected).count(), 0);
-    if (index === 1) await page.getByRole("tab", { name: "작업 계획" }).click();
-    await link.press("Enter");
-    assert.equal((await read()).scope, "task");
-    assert.deepEqual(await joint.locator("details[open]").evaluateAll(groups => groups.map(item => item.dataset.group)),
-      selected.jointChecks.map(check => check.id));
-    await back.press("Enter");
+    assert.deepEqual(await local.getByRole("article").getByRole("heading").allTextContents(), phase.tests.map(test => test.name));
+    assert.deepEqual(await shared.getByRole("heading", { level: 4 }).allTextContents(), selected.jointChecks.map(check => check.title));
+    assert.deepEqual(await shared.getByRole("article").getByRole("heading").allTextContents(),
+      selected.jointChecks.flatMap(check => check.tests.map(test => test.name)));
+    assert.equal(await shared.getByText(group.tests[0].expected, { exact: true }).count(), 1);
+    assert.equal(await shared.getByText("photo-app, photo-server", { exact: true }).count(), 1);
+    assert.equal(await tests.getByRole("button", { name: /공동 검증/ }).count(), 0);
     assert.deepEqual(await read(), selected);
-    assert.ok(await (index === 1 ? work : tests).isVisible());
-    assert.ok(await link.evaluate(button => button === document.activeElement));
   }
   const common = join(tasks, created.key, "worldmap-task.json");
-  await link.click();
+  const selected = await read();
   await atomicSave(common, JSON.stringify({ ...task, jointChecks: [{ ...group, phaseIds: ["missing"] }] }));
   await page.getByText(/마지막 유효 미리보기를 표시합니다.*missing/).waitFor();
-  assert.ok(await joint.getByText(group.tests[0].expected, { exact: true }).isVisible());
+  assert.ok(await shared.getByText(group.tests[0].expected, { exact: true }).isVisible());
+  assert.ok(await local.getByText(phases[1].tests[0].expected, { exact: true }).isVisible());
   await atomicSave(common, JSON.stringify({ ...task, jointChecks: [{ ...group, phaseIds: ["stop"] }] }));
-  await page.getByText(/검증 연결이 바뀌었습니다/).waitFor();
-  assert.equal(await joint.locator("details[open]").count(), 0);
-  await back.click();
+  await shared.waitFor({ state: "hidden" });
   assert.equal((await read()).phaseId, "reject");
-  assert.equal(await link.count(), 0);
+  assert.equal((await read()).repositoryId, selected.repositoryId);
+  assert.ok(await tests.isVisible());
+  assert.ok(await local.isVisible());
+  const stage = join(tasks, created.key, task.phases[1].file);
+  await atomicSave(stage, JSON.stringify({ ...phases[1], tests: [] }));
+  await tests.getByText("이 단계에 등록된 테스트 계획이 없습니다.").waitFor();
+  await atomicSave(common, JSON.stringify(task));
+  await shared.getByText(group.tests[0].expected, { exact: true }).waitFor();
+  assert.equal(await local.count(), 0);
+  assert.equal(await tests.getByText("이 단계에 등록된 테스트 계획이 없습니다.").isVisible(), false);
+  assert.equal(await shared.getByRole("article").count(), 1);
+  assert.deepEqual((await read()).jointChecks, selected.jointChecks);
+  await page.setViewportSize({ width: 390, height: 820 });
+  assert.ok(await tests.evaluate(panel => panel.scrollWidth <= panel.clientWidth));
 });
 
 test("기존 공동 단계는 양쪽 목록에 제목만 표시하고 등록 해제된 저장소의 계획도 보존한다", { timeout: 30_000 }, async t => {
