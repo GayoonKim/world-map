@@ -1,4 +1,4 @@
-import { commonPlan, flowInput, phasePlan } from "./mcp-contract.js";
+import { commonPlan, flowInput, phasePlan, registerPlanDescription } from "./mcp-contract.js";
 
 type ToolInput = Record<string, unknown>;
 type Tool = {
@@ -45,7 +45,7 @@ export function connectTaskTools(graphFetch: (path: string, init?: RequestInit) 
     { type: "object", additionalProperties: false }, true, tools.readPull);
   register("show_code_flow", "코드 흐름 질문에 답할 때 원문에서 확인한 함수 위치와 연결을 현재 World Map 탭의 전체 코드 지도에 표시합니다. 관련 폴더, 파일, 함수만 펼쳐 보는 요청에는 hierarchy 배치를 사용하세요.",
     flowInput, false, async input => tools.showFlow(input));
-  register("create_task_plan", "합의한 설계의 새 세부 구현 계획을 작성해 달라는 요청에 답할 때 사용합니다. 공통 계획과 하위 단계 전체를 이 World Map 탭의 진행 중 작업에 저장합니다.", {
+  register("create_task_plan", registerPlanDescription, {
     type: "object", required: ["task", "phases"], additionalProperties: false,
     properties: { task: commonPlan, phases: { type: "array", minItems: 1, items: phasePlan } },
   }, false, async input => {

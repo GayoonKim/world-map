@@ -12,6 +12,7 @@ export const validIssueId = (value: unknown): value is string =>
   typeof value === "string" && /^[a-z][a-z0-9]*(?:-[a-z0-9]+)*$/.test(value) && value.length <= 80;
 type PhaseRef = { id: string; title: string; file: string; dependsOn: string[] };
 export interface TaskPlan {
+  schemaVersion: 2 | 3;
   id: string;
   title: string;
   workspaces: Workspace[];
@@ -26,8 +27,9 @@ export interface TaskReview {
   problem?: string;
   change: string;
   intent?: string;
-  approach: PlanApproach;
-  examples: string[];
+  insight?: string;
+  approach?: PlanApproach;
+  examples?: string[];
   analogy?: string;
   acceptance: string[];
   tests?: PlannedTest[];
@@ -69,6 +71,8 @@ export interface PhasePlan {
   id: string;
   summary: string;
   workspaces?: string[];
+  insight?: string;
+  acceptance?: string[];
   approach?: PlanApproach;
   changes: Change[];
   tests?: PlannedTest[];
@@ -104,12 +108,12 @@ export interface TaskItem {
 }
 
 export interface TaskList { tasks: TaskItem[]; revision: number; error?: string }
-export type PhasePreview = PhaseScope & {
-  summary: string; approach?: PlanApproach;
+export type PhasePreview = PhaseScope & Pick<PhasePlan, "summary" | "approach" | "insight" | "acceptance"> & {
   changes: { id: string; reason: string }[]; tests?: PlannedTest[];
 };
 
 export interface TaskPreview {
+  schemaVersion?: TaskPlan["schemaVersion"];
   review?: TaskReview;
   phases?: PhasePreview[];
   jointChecks?: JointCheck[];
@@ -222,14 +226,19 @@ function parsePlanApproach(value: unknown, field: string): PlanApproach {
   };
 }
 
-function parseReview(value: unknown): TaskReview {
+function parseReview(value: unknown, version: TaskPlan["schemaVersion"]): TaskReview {
   const review = object(value, "작업 설명");
+  const legacy = version === 2;
+  if (legacy && review.insight !== undefined) {
+    throw new Error("개발자 관점을 사용하려면 공통 계획과 세부 계획을 schemaVersion 3에 맞춰 작성해 주세요.");
+  }
   return {
-    problem: optionalText(review.problem, "해결할 문제"),
+    problem: legacy ? optionalText(review.problem, "해결할 문제") : text(review.problem, "해결할 문제"),
     change: text(review.change, "변경 내용"),
     intent: optionalText(review.intent, "작업 의도"),
-    approach: parsePlanApproach(review.approach, "구현 방식과 이유"),
-    examples: reviewTextList(review.examples, "사용 예시"),
+    insight: legacy ? undefined : text(review.insight, "개발자 관점"),
+    approach: !legacy && review.approach === undefined ? undefined : parsePlanApproach(review.approach, "구현 방식과 이유"),
+    examples: !legacy && review.examples === undefined ? undefined : reviewTextList(review.examples, "사용 예시"),
     analogy: optionalText(review.analogy, "비유"),
     acceptance: reviewTextList(review.acceptance, "완료 기준"),
     tests: parsePlannedTests(review.tests),
@@ -238,8 +247,9 @@ function parseReview(value: unknown): TaskReview {
 
 export function parseTaskPlan(value: unknown): TaskPlan {
   const data = object(value, "공통 계획");
-  if (data.schemaVersion !== 2) {
-    throw new Error("공통 계획은 설명형 schemaVersion 2로 작성해 주세요.");
+  const { schemaVersion } = data;
+  if (schemaVersion !== 2 && schemaVersion !== 3) {
+    throw new Error("공통 계획은 설명형 schemaVersion 2 또는 3으로 작성해 주세요.");
   }
   const workspaces = list(data.workspaces, "작업 공간", (value, at) => {
     const item = object(value, at);
@@ -296,13 +306,17 @@ export function parseTaskPlan(value: unknown): TaskPlan {
   if (delivery !== undefined && delivery !== "shared" && delivery !== "separate") {
     throw new Error("PR 제출 단위를 shared 또는 separate로 지정해 주세요.");
   }
-  return { id: text(data.id, "작업 ID"), title: text(data.title, "작업 이름"),
-    workspaces, implementation, delivery, phases, jointChecks, review: parseReview(data.review) };
+  return { schemaVersion, id: text(data.id, "작업 ID"), title: text(data.title, "작업 이름"),
+    workspaces, implementation, delivery, phases, jointChecks, review: parseReview(data.review, schemaVersion) };
 }
 
-export function parsePhasePlan(value: unknown, id: string): PhasePlan {
+export function parsePhasePlan(value: unknown, id: string, version: TaskPlan["schemaVersion"] = 2): PhasePlan {
   const data = object(value, "세부 계획");
   if (data.id !== id) throw new Error(`세부 계획 ID가 공통 계획의 ${id}와 일치해야 합니다.`);
+  const legacy = version === 2;
+  if (legacy && (data.insight !== undefined || data.acceptance !== undefined)) {
+    throw new Error(`세부 계획 ${id}의 개발자 관점과 완료 기준은 공통 계획의 schemaVersion 3에서 사용해 주세요.`);
+  }
   const changes = list(data.changes, "변경", (value, at) => {
     const item = object(value, at);
     const pullRequests = item.pullRequests === undefined ? undefined : list(item.pullRequests, `${at}.pullRequests`, (value, at) => {
@@ -329,17 +343,24 @@ export function parsePhasePlan(value: unknown, id: string): PhasePlan {
       });
     return { id: text(item.id, `${at}.id`), reason: text(item.reason, `${at}.reason`), pullRequests, issueDecisions };
   });
+  if (!legacy && !changes.length) throw new Error(`세부 계획 ${id}에 변경 내용을 하나 이상 적어 주세요.`);
   const workspaces = data.workspaces === undefined ? undefined : list(data.workspaces, "세부 계획의 작업 공간", text);
   if (workspaces && (!workspaces.length || new Set(workspaces).size !== workspaces.length)) {
     throw new Error("세부 계획의 작업 공간을 하나 이상 지정하고 중복을 제거해 주세요.");
   }
   return { id, summary: text(data.summary, "세부 계획 설명"), workspaces,
+    insight: legacy ? undefined : text(data.insight, `세부 계획 ${id}의 개발자 관점`),
+    acceptance: legacy ? undefined : reviewTextList(data.acceptance, `세부 계획 ${id}의 완료 기준`),
     approach: data.approach === undefined ? undefined : parsePlanApproach(data.approach, "세부 계획의 구현 상세"),
     changes, tests: parsePlannedTests(data.tests) };
 }
 
 export function phaseScope(plan: TaskPlan, phase: PhasePlan): PhaseScope {
   const ref = plan.phases.find(({ id }) => id === phase.id)!;
+  if (plan.schemaVersion === 3 && new Set(plan.workspaces.map(space => space.repositoryId)).size > 1 &&
+      phase.workspaces?.length !== 1) {
+    throw new Error(`세부 계획 ${phase.id}에 담당 작업 공간을 하나만 지정해 주세요.`);
+  }
   const spaces = plan.workspaces.filter(space => !phase.workspaces || phase.workspaces.includes(space.id));
   if (phase.workspaces && spaces.length !== phase.workspaces.length) {
     const missing = phase.workspaces.find(id => !spaces.some(space => space.id === id));

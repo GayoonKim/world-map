@@ -20,11 +20,12 @@ const approach = { type: "object", required: ["technology", "method", "reason"],
 const tests = { type: "array", items: { type: "object", required: ["name", "steps", "expected"], properties: {
   name: identifier, steps: identifier, expected: identifier, basis: identifier,
 } } };
+export const registerPlanDescription = "사용자가 World Map 등록을 요청한 경우에만 합의한 공통 계획과 전체 단계 계획을 저장합니다. 새 계획은 schemaVersion 3으로 작성하고 공통 계획과 각 단계에 개발자 관점과 완료 기준을 적습니다.";
 export const commonPlan = {
   type: "object",
   required: ["schemaVersion", "id", "title", "workspaces", "phases", "review"],
   properties: {
-    schemaVersion: { type: "integer", const: 2 },
+    schemaVersion: { type: "integer", enum: [2, 3], description: "새 계획은 3을 사용합니다. 2는 기존 설명형 계획입니다." },
     id: { ...identifier, description: "계획의 고정 작업 ID. 같은 요청을 재시도할 때 유지합니다." },
     title: identifier,
     workspaces: { type: "array", items: { type: "object", required: ["id", "repositoryId", "path"], properties: {
@@ -42,10 +43,13 @@ export const commonPlan = {
       id: identifier, title: identifier, phaseIds: { ...strings, minItems: 1, uniqueItems: true },
       tests: { ...tests, minItems: 1 },
     } } },
-    review: { type: "object", required: ["change", "approach", "examples", "acceptance"], properties: {
-      problem: identifier, intent: identifier, change: identifier,
-      approach, tests,
-      examples: { ...strings, minItems: 1 }, acceptance: { ...strings, minItems: 1 },
+    review: { type: "object", required: ["change", "acceptance"], properties: {
+      problem: { ...identifier, description: "버전 3에서 필수인 해결할 문제와 근거" },
+      intent: identifier, change: identifier,
+      insight: { ...identifier, description: "버전 3에서 필수인 개발자 관점입니다. 결과를 바꾸는 조건이나 예외를 설명합니다." },
+      approach: { ...approach, description: "버전 2에서는 필수입니다. 버전 3에서는 필요한 기술 제약이 있을 때만 작성합니다." }, tests,
+      examples: { ...strings, minItems: 1, description: "버전 2에서는 필수이며 버전 3에서는 선택입니다." },
+      acceptance: { ...strings, minItems: 1 },
     } },
   },
 };
@@ -56,7 +60,9 @@ export const phasePlan = {
     id: identifier,
     summary: { ...identifier, description: "이 단계에서 사용자가 겪는 상황과 달라지는 결과" },
     workspaces: { ...strings, description: "여러 저장소가 참여하면 담당 작업 공간 ID를 하나만 지정합니다." },
-    approach: { ...approach, description: "여러 저장소가 참여하면 단계별 구현 방식과 선택 이유를 작성합니다." },
+    insight: { ...identifier, description: "버전 3에서는 이 단계에서 결과를 바꾸는 조건이나 예외를 적습니다." },
+    acceptance: { ...strings, minItems: 1, description: "버전 3에서는 이 단계의 완료 기준을 하나 이상 적습니다." },
+    approach: { ...approach, description: "여러 저장소가 참여하는 버전 2에서만 필수입니다." },
     changes: { type: "array", items: { type: "object", required: ["id", "reason"], properties: {
       id: identifier, reason: { ...identifier, description: "사용자가 확인할 수 있는 동작과 결과" },
     } } },
@@ -133,7 +139,7 @@ export const worldMapTools = [
     object({ ...connection, taskId: id, phaseId: id, pr: object(pr) }, ["connectionId", "taskId", "phaseId"]), true),
   tool("read_selected_pr", "탭에서 강조한 PR이나 선택한 작업에 이미 연결한 PR의 검토와 승인에 필요한 최신 식별값을 읽습니다.",
     object({ ...connection, pr: object(pr) }, ["connectionId"]), true),
-  tool("create_task_plan", "사용자가 합의한 설계의 세부 계획 작성을 요청하면 공통 계획과 전체 단계 계획을 저장합니다.",
+  tool("create_task_plan", registerPlanDescription,
     object({ ...selection, task: commonPlan, phases: { type: "array", minItems: 1, items: phasePlan } })),
   tool("show_code_flow", "원문에서 확인한 코드 위치와 연결을 이 World Map 탭의 지도에 표시합니다. 관련 폴더, 파일, 함수만 펼쳐 보는 요청에는 hierarchy 배치를 사용하세요. 저장소별 publication을 먼저 읽어 주세요.",
     object({ ...selection, ...request, publications: { type: "object", minProperties: 1, additionalProperties: id }, flow: flowInput })),

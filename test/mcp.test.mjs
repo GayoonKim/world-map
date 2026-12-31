@@ -124,6 +124,70 @@ const draft = (base, repository = repositoryName) => ({
     ] }],
 });
 
+test("Codex 등록과 이름 및 선택 조회에서 버전 3의 모든 완료 기준을 유지한다", { timeout: 35_000 }, async t => {
+  const f = await fixture(t);
+  const client = new Client({ name: "world-map-mcp-integration", version: "1" });
+  await client.connect(new StdioClientTransport({ command: process.execPath, args: [command, "mcp", "--project", f.project] }));
+  t.after(() => client.close());
+  const tool = (await client.listTools()).tools.find(item => item.name === "create_task_plan");
+  assert.match(tool.description, /등록을 요청한 경우에만/);
+  assert.deepEqual(tool.inputSchema.properties.task.properties.schemaVersion.enum, [2, 3]);
+  const call = async (name, args) => (await client.callTool({ name, arguments: args })).structuredContent;
+  const open = { requestId: uuid() };
+  const launch = await call("open_world_map", open);
+  const browser = await chromium.launch({ channel: "chrome" });
+  t.after(() => browser.close());
+  const page = await browser.newPage();
+  await page.goto(launch.url);
+  await until(() => call("open_world_map", open), result => result.status === "connected", "탭 연결");
+  const connection = { connectionId: launch.connectionId };
+  const read = () => call("read_selected_task", connection);
+  const { task, phases } = draft(f.base);
+  task.schemaVersion = 3;
+  const acceptance = ["사진 선택", "전송", "응답 확인", "앨범 표시", "재전송 확인"];
+  task.review = { problem: "사진 전송이 끝났는지 알기 어렵습니다.", change: "앨범에서 결과를 확인합니다.",
+    insight: "응답을 받은 뒤에도 앨범에 표시되는지 확인합니다.", acceptance };
+  phases[0].changes = [{ id: "upload", reason: "업로드가 끝나면 응답을 표시합니다." }];
+  phases[1].changes = [{ id: "album", reason: "앨범에 사진을 표시합니다." }];
+  for (const phase of phases) {
+    phase.insight = "사진이 중복 표시되지 않아야 합니다.";
+    phase.acceptance = acceptance.slice(0, 4);
+  }
+  const register = (selectionRevision, data) => call("create_task_plan", { ...connection, selectionRevision, ...data });
+  const { selectionRevision } = await read();
+  const invalid = await register(selectionRevision, { task, phases: [{ ...phases[0], insight: " " }, phases[1]] });
+  assert.match(invalid.error, /개발자 관점/);
+  assert.equal((await call("read_task", { ...connection, taskId: task.id })).status, "not_found");
+  const created = await register(selectionRevision, { task, phases });
+  assert.equal(created.created, true);
+  const full = await call("read_task", { ...connection, title: task.title });
+  await page.getByRole("tab", { name: "진행 중 작업" }).click();
+  const folder = page.locator("details.task-folder").filter({ hasText: task.title });
+  const summary = folder.locator(":scope > summary");
+  await summary.waitFor();
+  if (await summary.getAttribute("aria-current") !== "true") await summary.click();
+  const selected = await until(read, result => result.selected?.task?.id === task.id, "등록한 작업 선택");
+  assert.equal(full.schemaVersion, 3);
+  assert.equal(selected.selected.schemaVersion, 3);
+  assert.equal(selected.selected.planVersion, full.planVersion);
+  assert.deepEqual(selected.selected.review, task.review);
+  assert.deepEqual(full.phases.map(p => p.acceptance), phases.map(p => p.acceptance));
+  assert.deepEqual(selected.selected.phases.map(p => p.insight), phases.map(p => p.insight));
+  assert.equal((await register(selected.selectionRevision, { task, phases })).created, false);
+  const toggle = page.getByRole("button", { name: "나머지 기준 2개 보기" });
+  await toggle.click();
+  assert.deepEqual(await read(), selected);
+  await page.getByRole("button", { name: task.phases[0].title }).click();
+  const stage = await until(read, result => result.selected?.phaseId === phases[0].id, "세부 계획 선택");
+  assert.deepEqual(stage.selected.phase.acceptance, phases[0].acceptance);
+  assert.equal(stage.selected.planVersion, full.phases[0].planVersion);
+  assert.deepEqual(JSON.parse(await readFile(join(created.taskFolder, "worldmap-task.json"))), task);
+  assert.deepEqual(JSON.parse(await readFile(created.phaseFiles[0].path)), phases[0]);
+  const outdated = await register(selectionRevision, { task: { ...task, id: "stale" }, phases });
+  assert.match(outdated.error, /선택/);
+  assert.equal((await call("read_task", { ...connection, taskId: "stale" })).status, "not_found");
+});
+
 test("공통 단계의 저장소 위치를 연결한 탭에 복원하고 승인 대상과 분리한다", { timeout: 90_000 }, async t => {
   const f = await fixture(t);
   await f.stop();
@@ -1326,6 +1390,16 @@ test("Codex 로컬 완료와 보존 취소는 Git과 계획을 보존하고 진�
     task.title = "로컬 종료 " + id;
     task.delivery = "shared";
     if (kind === "report" || kind === "empty") { delete task.implementation; task.workspaces = []; }
+    if (kind === "report") {
+      task.schemaVersion = 3;
+      task.review = { problem: "검색 결과 확인이 필요합니다.", change: "사진 검색을 점검합니다.", insight: "검색어에 따라 결과가 다릅니다.",
+        acceptance: ["검색어 입력", "일치 결과", "미일치 결과", "검색 기록 확인"] };
+      phases[0].changes = [{ id: "query", reason: "검색어를 확인합니다." }];
+      for (const phase of phases) {
+        phase.insight = "검색 결과를 비교합니다.";
+        phase.acceptance = ["검색 확인"];
+      }
+    }
     if (kind !== "pr") phases[1].changes = [{ id: "photo", reason: "로컬 확인" }];
     const folder = join(root, id);
     await mkdir(folder);
@@ -1397,6 +1471,11 @@ test("Codex 로컬 완료와 보존 취소는 Git과 계획을 보존하고 진�
   assert.equal(stale.isError, true);
   assert.match(stale.structuredContent.error, /계획이 바뀌었습니다/);
   const reportPlan = await read(report.task.id);
+  for (const acceptance of [evidence.acceptance.slice(0, 3), [...evidence.acceptance].reverse()]) {
+    const incomplete = await result(await ok("complete_local_task", { ...input(reportPlan), result: { ...evidence, acceptance } }));
+    assert.equal(incomplete.status, "failed");
+    assert.match(incomplete.error, /완료 기준/);
+  }
   const bad = await result(await ok("complete_local_task", { ...input(reportPlan), result: { ...evidence,
     report: { ...evidence.report, sha256: "0".repeat(64) } } }));
   assert.equal(bad.status, "failed");

@@ -121,6 +121,7 @@ type TaskLookup =
   | { status: "not_found" }
   | { status: "ambiguous"; candidates: Omit<TaskMatch, "key">[] }
   | { status: "found"; task: { key: string; id: string; title: string; folder: string };
+      schemaVersion: TaskPlan["schemaVersion"];
       planVersion?: string; closureVersion?: string; delivery: "shared" | "separate"; review: TaskPlan["review"];
       workspaces: TaskPlan["workspaces"]; implementation: TaskPlan["implementation"];
       phases: (PhasePlan & PhaseScope & { dependsOn: string[]; planVersion?: string })[];
@@ -299,7 +300,7 @@ export async function createTaskPlan(root: string, task: unknown, phases: unknow
     for (const { id, file } of plan.phases) {
       phaseOrder(plan, id);
       const input = phaseInputs.get(id);
-      const phase = parsePhasePlan(input, id);
+      const phase = parsePhasePlan(input, id, plan.schemaVersion);
       phaseScope(plan, phase);
       parsedPhases.push(phase);
       files.set(file, input);
@@ -333,10 +334,12 @@ export async function createTaskPlan(root: string, task: unknown, phases: unknow
   });
   if (occupied) return existing(key);
 
-  if (new Set(plan.workspaces.map(space => space.repositoryId)).size > 1) {
+  if (plan.schemaVersion === 2 && new Set(plan.workspaces.map(space => space.repositoryId)).size > 1) {
     for (const phase of parsedPhases) {
       if (phase.workspaces?.length !== 1) throw new RequestError(400, `세부 계획 ${phase.id}에 담당 작업 공간을 하나만 지정해 주세요.`);
-      if (!phase.approach) throw new RequestError(400, `세부 계획 ${phase.id}에 구현 방식과 선택 이유를 적어 주세요.`);
+      if (!phase.approach) {
+        throw new RequestError(400, `세부 계획 ${phase.id}에 구현 방식과 선택 이유를 적어 주세요.`);
+      }
     }
   }
 
@@ -394,7 +397,7 @@ async function readTask(root: string, key: string, before?: TaskEntry): Promise<
       const value = await readJson(root, join(folder, file), source => {
         legacyDigest.update(JSON.stringify([file, source]));
       });
-      const parsed = parsePhasePlan(value, id);
+      const parsed = parsePhasePlan(value, id, plan.schemaVersion);
       orders.set(id, phaseOrder(plan, id));
       scopes.push(phaseScope(plan, parsed));
       phases.set(id, parsed);
@@ -771,6 +774,7 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
           tests: phase.tests ?? (plan.phases.length === 1 ? plan.review.tests : undefined) };
       });
       return { status: "found", task: { key: hit.key, id: plan.id, title: plan.title, folder },
+        schemaVersion: plan.schemaVersion,
         planVersion: entry.planVersion, closureVersion: entry.completionVersion, delivery: plan.delivery ?? "shared", review: plan.review,
         workspaces: plan.workspaces, implementation: plan.implementation, phases, jointChecks: plan.jointChecks, linkedPulls: references(entry) };
     },
@@ -833,10 +837,11 @@ export async function openTaskCatalogAt(root: string, changed: () => void, appro
         const phases: PhasePreview[] = entry.item.phases.map(scope => {
           const phase = phaseSequence(plan, entry.phases, scope.id).at(-1)!;
           const tests = phase.tests ?? (plan.phases.length === 1 ? plan.review.tests : undefined);
-          return { ...scope, summary: phase.summary, approach: phase.approach,
+          return { ...scope, summary: phase.summary, approach: phase.approach, insight: phase.insight, acceptance: phase.acceptance,
             changes: phase.changes.map(({ id, reason }) => ({ id, reason })), tests };
         });
-        return { review: plan.review, phases, jointChecks: plan.jointChecks, pullReviews, pullReviewError, planVersion: entry.planVersion };
+        return { schemaVersion: plan.schemaVersion, review: plan.review, phases, jointChecks: plan.jointChecks,
+          pullReviews, pullReviewError, planVersion: entry.planVersion };
       } catch (error) {
         return { error: (error as Error).message, pullReviews, pullReviewError };
       }
