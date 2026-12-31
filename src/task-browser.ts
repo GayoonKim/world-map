@@ -156,8 +156,8 @@ export function showTaskPreviews(
   const jointTab = get<HTMLButtonElement>("task-joint-tab");
   const jointGroups = get("task-joint-groups");
   const jointReturn = get<HTMLButtonElement>("task-joint-return");
-  const jointLinks = [get<HTMLButtonElement>("task-plan-joint"), get<HTMLButtonElement>("task-tests-joint")];
-  let origin: { phaseId: string; repositoryId: string; tab: HTMLButtonElement; groupIds: string[] } | undefined;
+  const jointLink = get<HTMLButtonElement>("task-tests-joint");
+  let origin: { phaseId: string; repositoryId: string; groupIds: string[] } | undefined;
   const tabs = [planTab, jointTab, testsTab, prTab];
   let activeTab = planTab;
   let renderedPullReviews = "";
@@ -358,7 +358,13 @@ export function showTaskPreviews(
     if (phase?.approach) showApproach(phaseDetails, phase.approach);
     setTabHidden(testsTab, selectedPhase === undefined);
     setTabHidden(jointTab, selectedPhase !== undefined || (!task.hasJointChecks && !origin));
-    for (const link of jointLinks) link.hidden = !scope?.hasJointChecks;
+    const checks = phase && preview ? selectedChecks(preview, phase.id) ?? [] : [];
+    jointLink.hidden = !checks.length;
+    const phaseIds = new Set(checks.flatMap(group => group.phaseIds));
+    const repositories = new Set(task.phases.filter(item => phaseIds.has(item.id)).flatMap(item => item.repositoryIds));
+    const participants = get("task-joint-participants");
+    participants.hidden = repositories.size < 2;
+    participants.textContent = Array.from(repositories, id => repositoryNames.get(id) ?? id).join(", ");
     showJointChecks(preview?.jointChecks ?? []);
     showTests(phase);
     showPullReviews(task, preview?.pullReviews ?? [], preview?.pullReviewError);
@@ -461,7 +467,7 @@ export function showTaskPreviews(
       notice.textContent = "공동 검증 연결을 확인할 수 없습니다. 현재 작업 계획을 다시 열어 주세요.";
       return;
     }
-    origin = { phaseId: selectedPhase, repositoryId: selectedRepository, tab: activeTab, groupIds: groups.map(group => group.id) };
+    origin = { phaseId: selectedPhase, repositoryId: selectedRepository, groupIds: groups.map(group => group.id) };
     open(selected);
     showTab(jointTab);
     let first: HTMLElement | undefined;
@@ -473,14 +479,13 @@ export function showTaskPreviews(
     first?.scrollIntoView({ block: "nearest" });
   }
 
-  for (const link of jointLinks) link.addEventListener("click", openJointChecks);
+  jointLink.addEventListener("click", openJointChecks);
   jointReturn.addEventListener("click", () => {
     if (!selected || !origin) return;
-    const { phaseId, repositoryId, tab } = origin;
+    const { phaseId, repositoryId } = origin;
     selectTask(selected, phaseId, repositoryId);
-    if (selectedPhase) showTab(tab);
-    const link = jointLinks.find(item => !item.hidden && !item.closest("[hidden]"));
-    (link ?? activeTab).focus();
+    if (selectedPhase) showTab(testsTab);
+    (jointLink.hidden ? activeTab : jointLink).focus();
   });
 
   function reviewLink(label: string, url: string, showArrow = true): HTMLAnchorElement {

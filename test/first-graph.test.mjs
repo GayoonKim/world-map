@@ -1230,11 +1230,15 @@ test("새 작업 계획에서 저장소별 역할과 단계의 완료 기준을 
       await toggle.press("Space");
       assert.deepEqual(await visible(), phase.acceptance.slice(0, 3));
     }
-    if (i === 1) await page.getByRole("tab", { name: "테스트 계획" }).click();
-    await page.getByRole("button", { name: "이 단계의 공동 검증" }).click();
+    assert.equal(await work.getByRole("button", { name: /공동 검증/ }).count(), 0);
+    await page.getByRole("tab", { name: "테스트 계획" }).click();
+    const link = page.getByRole("button", { name: /공동 검증 보기/ });
+    assert.match(await link.innerText(), /photo-app, photo-server/);
+    await link.click();
     await page.getByRole("button", { name: "이 단계로 돌아가기" }).click();
     assert.deepEqual(await read(), selected);
-    assert.ok(await page.getByRole("tabpanel", { name: i ? "테스트 계획" : "작업 계획" }).isVisible());
+    assert.ok(await page.getByRole("tabpanel", { name: "테스트 계획" }).isVisible());
+    assert.ok(await link.evaluate(button => button === document.activeElement));
   }
   await page.getByRole("tab", { name: "작업 계획" }).click();
   await toggle.click();
@@ -1293,7 +1297,7 @@ test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마
   const tests = page.getByRole("tabpanel", { name: "테스트 계획" });
   const jointTab = page.getByRole("tab", { name: "공동 검증" });
   const joint = page.getByRole("tabpanel", { name: "공동 검증" });
-  const link = page.getByRole("button", { name: "이 단계의 공동 검증" });
+  const link = page.getByRole("button", { name: /공동 검증 보기/ });
   const back = page.getByRole("button", { name: "이 단계로 돌아가기" });
   for (const [index, phase] of phases.entries()) {
     const folder = folders.nth(index);
@@ -1318,17 +1322,18 @@ test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마
       assert.ok(content.includes(text));
     }
     assert.ok(!content.includes(phase.changes[0].id) && !content.includes(phases[1 - index].summary));
+    assert.equal(await work.getByRole("button", { name: /공동 검증/ }).count(), 0);
     await page.getByRole("tab", { name: "테스트 계획" }).click();
     await tests.getByText(phase.tests[0].expected, { exact: true }).waitFor();
     assert.equal(await tests.getByText(phases[1 - index].tests[0].expected).count(), 0);
-    if (index === 1) await page.getByRole("tab", { name: "작업 계획" }).click();
+    assert.equal(await tests.getByRole("button", { name: /공동 검증 보기/ }).count(), 1);
     await link.press("Enter");
     assert.equal((await read()).scope, "task");
     assert.deepEqual(await joint.locator("details[open]").evaluateAll(groups => groups.map(item => item.dataset.group)),
       selected.jointChecks.map(check => check.id));
     await back.press("Enter");
     assert.deepEqual(await read(), selected);
-    assert.ok(await (index === 1 ? work : tests).isVisible());
+    assert.ok(await tests.isVisible());
     assert.ok(await link.evaluate(button => button === document.activeElement));
   }
   const common = join(tasks, created.key, "worldmap-task.json");
@@ -1342,6 +1347,8 @@ test("두 저장소의 계획과 공동 검증을 오가며 출발 위치와 마
   await back.click();
   assert.equal((await read()).phaseId, "reject");
   assert.equal(await link.count(), 0);
+  assert.ok(await tests.isVisible());
+  assert.ok(await page.getByRole("tab", { name: "테스트 계획" }).evaluate(tab => tab === document.activeElement));
 });
 
 test("기존 공동 단계는 양쪽 목록에 제목만 표시하고 등록 해제된 저장소의 계획도 보존한다", { timeout: 30_000 }, async t => {

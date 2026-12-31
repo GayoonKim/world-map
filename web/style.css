@@ -504,6 +504,9 @@ button:disabled { opacity: .65; cursor: default; }
 }
 .task-joint-link:hover { background: var(--surface); }
 #task-tests-joint, #task-joint-return { margin-block: 0 12px; }
+#task-tests-joint { text-align: start; text-decoration: none; }
+#task-tests-joint > span:first-child { text-decoration: underline; text-underline-offset: 4px; }
+#task-joint-participants { display: block; color: #c2cacf; font-weight: 500; overflow-wrap: anywhere; }
 #task-joint-groups { display: grid; gap: 10px; }
 #task-joint-groups details { min-width: 0; border: 1px solid var(--border); border-radius: 8px; }
 #task-joint-groups summary {
