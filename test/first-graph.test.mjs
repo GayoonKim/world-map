@@ -1544,12 +1544,19 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await page.locator("#show-base-map").click();
     await title("사진 전송과 재전송").waitFor();
     const selected = page.locator('#map-nodes [aria-pressed="true"]');
+    const expectOverview = async () => {
+      await caption.waitFor({ state: "hidden" });
+      assert.equal(await source.isVisible(), false);
+      assert.equal(await page.locator("#map-folder-path").isVisible(), false);
+      assert.equal(await selected.count(), 0);
+      assert.deepEqual(await page.locator("#map-nodes h2").allTextContents(), ["photo-client", "photo-backend", "other-code"]);
+      assert.deepEqual(await labels(), ["Other.swift", "src", "src", "transport"]);
+    };
     assert.equal(await selected.innerText(), "receivePhoto");
     assert.equal(await source.isVisible(), false);
 
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
-    await caption.waitFor({ state: "hidden" });
-    assert.deepEqual(await labels(), ["Other.swift", "src", "src", "transport"]);
+    await expectOverview();
     await page.getByRole("region", { name: "photo-client", exact: true })
       .getByRole("button", { name: "src", exact: true }).click();
     await expectSource("photo.ts", /photo-client \/ src\/photo\.ts:1/, "attachPhoto");
@@ -1565,11 +1572,11 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await title(flowName).waitFor();
     assert.equal(await page.getByRole("button", { name: "앞으로 가기" }).isDisabled(), true);
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
-    await caption.waitFor({ state: "hidden" });
+    await expectOverview();
+    await page.getByRole("button", { name: "뒤로 가기" }).click();
     assert.equal(await selected.innerText(), "photo.ts");
     await page.getByRole("button", { name: "앞으로 가기" }).click();
-    await page.getByRole("button", { name: "앞으로 가기" }).click();
-    assert.equal(await selected.innerText(), "Other.swift");
+    await expectOverview();
     assert.equal((await showFlow()).isError, false);
     await title(flowName).waitFor();
     await expectSource("receivePhoto", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
@@ -1613,8 +1620,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
       assert.deepEqual(await labels(), ["upload", "upload.ts"]);
       assert.deepEqual(await relations.allTextContents(), []);
       await page.getByRole("button", { name: "전체 지도 보기" }).click();
-      await caption.waitFor({ state: "hidden" });
-      assert.deepEqual(await labels(), ["photo.ts", "routes.ts"]);
+      await expectOverview();
     }
 
     const backendAttach = { ...attach, repository: "photo-backend" };
@@ -1629,8 +1635,8 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
 
     const exitFlow = page.getByRole("button", { name: "전체 지도 보기", exact: true });
     await exitFlow.click();
+    await expectOverview();
     await page.setViewportSize({ width: 1280, height: 850 });
-    await page.locator("#map-folder-path").getByRole("button", { name: "전체 지도", exact: true }).click();
     await expectSource("Other.swift", /other-code \/ Other\.swift:1/, "struct Other");
     await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
     await page.locator('summary[data-search-repository="photo-client"]').click();
@@ -1646,9 +1652,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await marker("src").click();
     await marker("photo.ts").click();
     await exitFlow.click();
-    assert.equal(await selected.innerText(), "attachPhoto");
-    await exitFlow.click();
-    assert.equal(await selected.innerText(), "Other.swift");
+    await expectOverview();
     t.diagnostic(`Chrome ${browser.version()}에서 앱과 서버의 원문, 흐름 지도 복귀, 1280px 및 520px에서 폴더와 파일 확장을 확인했습니다.`);
   });
 
@@ -3291,12 +3295,13 @@ test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원�
   assert.equal(await pathBar.isVisible(), false);
   await close.click();
   await map.getByRole("button", { name: "전체 지도 보기", exact: true }).click();
-  assert.equal(await currentPath.textContent(), "UseCases");
+  assert.equal(await pathBar.isVisible(), false);
+  assert.equal(await map.locator('[aria-pressed="true"]').count(), 0);
+  assert.deepEqual(await map.getByRole("heading").allTextContents(), ["Example", "Other"]);
   await search.fill("");
   await search.press("Escape");
   assert.equal(await page.locator("#map-search-results").isVisible(), false);
 
-  await pathBar.getByRole("button", { name: "전체 지도", exact: true }).click();
   await marker("App/Archive").click();
   await marker("App/Archive/Chat").click();
   await marker("App/Archive/Chat/Archived.swift", "file").click();
