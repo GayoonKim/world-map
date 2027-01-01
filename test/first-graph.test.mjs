@@ -1590,10 +1590,13 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await page.locator("#map-nodes").getByRole("button", { name: "routes.ts" }).waitFor();
     assert.equal(await caption.isVisible(), false);
     const hierarchyName = "사진 선택부터 전송까지";
-    const showHierarchy = () => call("show_code_flow", {
+    const showHierarchy = (fileReference = false) => call("show_code_flow", {
       title: hierarchyName, layout: "hierarchy", start: attach,
       segments: [{ kind: "call", from: attach, to: send, label: "지도에서 숨길 연결 설명" }],
-      references: [{ repository: "photo-client", path: "transport/upload.ts", symbol: "upload", line: 1 }],
+      references: [
+        { repository: "photo-client", path: "transport/upload.ts", symbol: "upload", line: 1 },
+        ...(fileReference ? [{ repository: "photo-client", path: "src/photo.ts" }] : []),
+      ],
     });
     const marker = name => page.locator("#map-nodes").getByRole("button", { name, exact: true });
     for (const width of [1280, 520]) {
@@ -1667,6 +1670,41 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     assert.equal(await backendFiles.getByText("src", { exact: true }).isVisible(), true);
     await page.locator("#map-folder-path button").first().click();
     await expectOverview();
+    await explorer.locator('summary[aria-label="photo-client 목록"]').click();
+    const clientFiles = explorer.getByRole("button", { name: "photo-client", exact: true }).locator("..");
+    await clientFiles.locator('summary[aria-label="src 목록"]').click();
+    await backendFiles.locator('summary[aria-label="src 목록"]').click();
+    const clientFile = clientFiles.getByRole("button", { name: "photo.ts", exact: true });
+    const closeSource = page.getByRole("button", { name: "코드 창 닫기" });
+    for (const show of [() => showHierarchy(true), showHierarchy, showFlow]) {
+      assert.equal((await show()).isError, false);
+      await clientFile.click();
+      await page.locator("#node-source-code").getByText("unrelated", { exact: true }).waitFor();
+      assert.equal(await caption.isVisible(), true);
+      assert.equal(await searchScope.innerText(), "photo-client");
+      assert.equal(await page.locator("#node-source-code").textContent(), clientSource);
+      await closeSource.click();
+      assert.equal(await caption.isVisible(), true);
+      assert.ok((await labels()).includes("sendPhoto"));
+      assert.ok((await relations.allTextContents()).some(row => row.includes("attachPhoto → photo-client / sendPhoto")));
+      await exitFlow.click();
+      await expectOverview();
+    }
+    for (const [list, name, repository] of [[clientFiles, "unused.ts", "photo-client"], [backendFiles, "photo.ts", "photo-backend"]]) {
+      assert.equal((await showHierarchy()).isError, false);
+      await list.getByRole("button", { name, exact: true }).click();
+      await page.locator("#node-source-code .token.keyword").first().waitFor();
+      assert.equal(await caption.isVisible(), false);
+      assert.equal(await searchScope.innerText(), repository);
+      assert.equal(await page.locator("#map-nodes").getAttribute("data-spatial-folder"), "");
+      assert.equal(await selected.innerText(), name);
+      assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "src");
+      assert.deepEqual(await page.locator("#map-nodes .map-cluster").evaluateAll(items => items.map(item => item.dataset.repository)), [repository]);
+      await closeSource.press("Escape");
+      assert.equal(await selected.count(), 0);
+      assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "src");
+      await page.locator("#map-folder-path button").first().click();
+    }
     const initialSidebar = await sidebarState();
     await expectSource("Other.swift", /other-code \/ Other\.swift:1/, "struct Other");
     await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
@@ -3318,10 +3356,15 @@ test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원�
   assert.equal(await page.locator("#map-search-scope").innerText(), "Example");
   assert.equal(await explorer.getByRole("button", { name: "UploadPolicy.swift", exact: true }).isVisible(), true);
   await explorer.getByTitle("App/Features/Chat/Domain/UseCases", { exact: true }).press("Enter");
+  await pathBar.getByRole("button", { name: "전체 지도", exact: true }).click();
   await explorer.getByRole("button", { name: "UploadPolicy.swift", exact: true }).click();
   await code.locator(".token.keyword").first().waitFor();
   assert.equal(await code.textContent(), source);
+  assert.equal(await currentPath.textContent(), "UseCases");
+  assert.equal(await file.getAttribute("aria-pressed"), "true");
   await close.click();
+  assert.equal(await currentPath.textContent(), "UseCases");
+  assert.equal(await file.getAttribute("aria-pressed"), "false");
   await search.fill("UploadPolicy");
   await search.press("Enter");
   await page.locator("#map-search-results button").filter({ hasText: /^UploadPolicy\.swift/ }).click();
@@ -3550,6 +3593,9 @@ test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에�
   await close.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   assert.ok(await file.evaluate(node => node === document.activeElement));
+  assert.equal(await map.locator("#map-folder-path [aria-current]").innerText(), "사진 예제");
+  assert.equal(await photos.getAttribute("aria-pressed"), "false");
+  await map.locator("#map-folder-path button").first().click();
   await map.getByRole("button", { name: "초기화", exact: true }).click();
   const beforeOpen = await camera();
   await photos.click();
