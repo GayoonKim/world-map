@@ -1,7 +1,7 @@
 import { trackedFileId, type CodeNode, type Graph, type GroupView, type PublishedSource, type RepositorySearch, type RepositoryState } from "./graph.js";
 import { fileTree } from "./file-tree-browser.js";
 import { parseFlowResult, type FlowDelivery } from "./flow-input.js";
-import { focusFlowOverview, resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
+import { flowIncludesFile, focusFlowOverview, resolveFlowGraph, type ResolvedFlowGraph } from "./flow-graph.js";
 import { renderSourceCode, showSourceWindow } from "./source-window-browser.js";
 import { showTaskPreviews, type ReviewSourceTarget } from "./task-browser.js";
 import { connectTaskTools } from "./task-mcp-browser.js";
@@ -146,7 +146,7 @@ const searchSpinner = get("map-search-spinner");
 const searchMessage = get("map-search-message");
 const searchResults = get("map-search-results");
 const nodeSource = get("node-source");
-const sourceWindow = showSourceWindow(nodeSource);
+const sourceWindow = showSourceWindow(nodeSource, keepExplorerFileVisible);
 const sourceBody = get("node-source-body");
 const sourceSpinner = get("node-source-spinner");
 const sourceMessage = get("node-source-message");
@@ -159,22 +159,29 @@ let sourceNumber = 0;
 type SourceLocation = { head: string; line: number };
 type SourceSelection = {
   repository: string; node: string; context: CodeNode; trigger?: HTMLButtonElement | SVGPathElement; requestedPublication?: string;
-  review?: SourceLocation; evidence?: MapCallEvidence;
+  review?: SourceLocation; evidence?: MapCallEvidence; fromExplorer?: boolean;
 };
 let sourceSelection: SourceSelection | undefined;
-const worldMap = showWorldMap((selection, trigger, restored) => {
+const worldMap = showWorldMap((selection, trigger, reason) => {
   const focused = get("world-map").dataset.hasMapFocus === "true";
   clearMap.hidden = !selection && !focused && !activeFlow;
   clearMap.textContent = focused || activeFlow ? "전체 지도 보기" : "선택 해제";
-  if (selection && (trigger || restored && selection.restoreSource)) {
-    openNodeSource(selection.repository, selection.evidence?.node ?? selection.node, trigger, undefined,
-      selection.evidence, selection.node);
+  if (reason === "refresh" && activeFlow && sourceSelection?.fromExplorer) return;
+  if (selection && (trigger || reason === "history" && selection.restoreSource)) {
+    openNodeSource(selection.repository, selection.evidence?.node ?? selection.node, trigger,
+      { evidence: selection.evidence, context: selection.node });
   }
   else if (sourceSelection && (!selection || sourceSelection.repository !== selection.repository ||
       sourceSelection.context.id !== selection.node.id || sourceSelection.evidence !== selection.evidence)) {
     closeNodeSource(nodeSource.contains(document.activeElement));
   }
-});
+}, keepExplorerFileVisible);
+
+function keepExplorerFileVisible(): void {
+  if (sourceSelection?.fromExplorer) {
+    worldMap.keepFileVisible(sourceSelection.repository, sourceSelection.node, nodeSource.getBoundingClientRect());
+  }
+}
 
 async function graphFetch(path: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
@@ -228,14 +235,14 @@ function closeNodeSource(restoreFocus: boolean): void {
   sourceMessage.textContent = "";
   clearNodeSourceText();
   if (restoreFocus) {
-    if (previous.trigger?.isConnected) previous.trigger.focus({ preventScroll: true });
+    if (previous.trigger?.isConnected && previous.trigger.getClientRects().length) previous.trigger.focus({ preventScroll: true });
     else worldMap.focusNode(previous.repository, previous.context.id);
   }
 }
 
-function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement | SVGPathElement, review?: SourceLocation,
-  evidence?: MapCallEvidence, context = node): void {
-  const target: SourceSelection = { repository, node: node.id, context, trigger, review, evidence };
+function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement | SVGPathElement,
+  options: Pick<SourceSelection, "review" | "evidence" | "fromExplorer"> & { context?: CodeNode } = {}): void {
+  const target: SourceSelection = { repository, node: node.id, context: node, trigger, ...options };
   const { label, path, line } = node;
   sourceNumber++;
   sourceSelection = target;
@@ -315,12 +322,18 @@ async function refreshNodeSource(): Promise<void> {
   }
 }
 
-closeSourceButton.addEventListener("click", () => closeNodeSource(true));
+function dismissNodeSource(): void {
+  const clearFile = sourceSelection?.fromExplorer && !activeFlow;
+  closeNodeSource(true);
+  if (clearFile) worldMap.clear({ resetCamera: true });
+}
+
+closeSourceButton.addEventListener("click", dismissNodeSource);
 document.addEventListener("keydown", event => {
   if (event.key === "Escape" && sourceSelection &&
       !get("base-map").hidden) {
     event.preventDefault();
-    closeNodeSource(true);
+    dismissNodeSource();
   }
 });
 
@@ -350,7 +363,7 @@ async function openRelatedCode(task: TaskItem, review: ReviewSourceTarget, trigg
   if (!file || !revealMapNode(destination.repository, file.id)) {
     throw new Error("지도의 공개본이 바뀌었습니다. 다시 시도하거나 GitHub에서 변경 파일을 확인해 주세요.");
   }
-  openNodeSource(destination.repository, file, trigger, destination);
+  openNodeSource(destination.repository, file, trigger, { review: destination });
 }
 
 function resetSearch(): void {
@@ -463,19 +476,32 @@ function showAnalysis(repository: RepositoryState | null, hasGraph: boolean): vo
   notice.hidden = message === "";
 }
 
-function renderFileTree(graph: Graph, addFolder: (name: string, path: string) => HTMLDetailsElement,
-  openFile: (file: CodeNode, trigger: HTMLButtonElement) => void): DocumentFragment {
+function openExplorerFile(repository: string, path: string, trigger: HTMLButtonElement): void {
+  const file = view.repositories.find(item => item.repository.id === repository)?.graph?.nodes
+    .find(node => node.kind === "file" && node.path === path);
+  if (!file) return;
+  if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
+  setSearchRepository(repository);
+  if (activeFlow && !flowIncludesFile(activeFlow.graph, repository, path)) leaveFlow();
+  if (worldMap.reveal(repository, file.id, "explorer")) openNodeSource(repository, file, trigger, { fromExplorer: true });
+}
+
+function openExplorerFolder(repository: string, path: string): void {
+  const entry = view.repositories.find(item => item.repository.id === repository);
+  if (!entry || (path && (!entry.graph || !fileTree(entry.graph).has(path)))) return;
+  if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
+  setSearchRepository(repository);
+  if (activeFlow) leaveFlow();
+  if (entry.graph) worldMap.openFolder({ repository, path });
+}
+
+function renderFileTree(repository: string, graph: Graph,
+  addFolder: (name: string, path: string, children: DocumentFragment) => HTMLLIElement): DocumentFragment {
   const root = fileTree(graph).get("")!;
   function render(folder: typeof root): DocumentFragment {
     const entries = document.createDocumentFragment();
     for (const child of folder.folders.values()) {
-      const entry = document.createElement("li");
-      const details = addFolder(child.name, child.path);
-      const children = document.createElement("ul");
-      children.append(render(child));
-      details.append(children);
-      entry.append(details);
-      entries.append(entry);
+      entries.append(addFolder(child.name, child.path, render(child)));
     }
     for (const file of folder.files) {
       const entry = document.createElement("li");
@@ -485,7 +511,10 @@ function renderFileTree(graph: Graph, addFolder: (name: string, path: string) =>
       label.textContent = file.path.split("/").at(-1)!;
       label.title = file.path;
       label.setAttribute("aria-haspopup", "dialog");
-      label.addEventListener("click", () => openFile(file, label));
+      label.addEventListener("click", () => openExplorerFile(repository, file.path, label));
+      if (sourceSelection?.fromExplorer && sourceSelection.repository === repository && sourceSelection.context.path === file.path) {
+        sourceSelection.trigger = label;
+      }
       entry.append(label);
       entries.append(entry);
     }
@@ -502,40 +531,37 @@ function drawExplorers(names: Map<string, string>): void {
   const fingerprint = JSON.stringify(repos.map(({ repository, paths }) => [repository.id, names.get(repository.id), paths]));
   if (fingerprint === renderedFiles) return;
   const previous = new Map(Array.from(list.querySelectorAll<HTMLDetailsElement>("details"), folder => [folder.dataset.path, folder.open]));
-  const focused = list.contains(document.activeElement)
-    ? document.activeElement?.closest<HTMLDetailsElement>("details")?.dataset.path : undefined;
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusedPath = focused?.closest(".explorer-folder")?.querySelector("details")?.dataset.path;
+  const focusedControl = focused?.matches(".explorer-folder-name") ? ":scope > .explorer-folder-name" : "summary";
   renderedFiles = fingerprint;
   list.replaceChildren(...repos.map(({ repository, graph, paths }) => {
-    const addFolder = (name: string, path: string) => {
+    const addFolder = (name: string, path: string, children: DocumentFragment) => {
+      const item = document.createElement("li");
+      item.className = "explorer-folder";
       const folder = document.createElement("details");
       folder.dataset.path = JSON.stringify([repository.id, path]);
       folder.open = previous.get(folder.dataset.path) ?? false;
-      const heading = document.createElement("summary");
+      const toggle = document.createElement("summary");
+      toggle.setAttribute("aria-label", `${name} 목록`);
+      const heading = document.createElement("button");
+      heading.type = "button";
+      heading.className = "explorer-folder-name";
       heading.textContent = name;
       heading.title = path || repository.path;
-      folder.append(heading);
-      return folder;
-    };
-    const item = document.createElement("li");
-    const folder = addFolder(names.get(repository.id)!, "");
-    const heading = folder.querySelector("summary")!;
-    heading.dataset.searchRepository = repository.id;
-    heading.addEventListener("click", () => {
-      setSearchRepository(repository.id);
-      if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
-    });
-    if (graph && paths.length) {
+      if (!path) heading.dataset.searchRepository = repository.id;
+      heading.addEventListener("click", () => openExplorerFolder(repository.id, path));
       const files = document.createElement("ul");
-      files.append(renderFileTree(graph, addFolder, (file, trigger) => {
-        if (revealMapNode(repository.id, file.id)) openNodeSource(repository.id, file, trigger);
-      }));
-      folder.append(files);
-    }
-    item.append(folder);
-    return item;
+      files.append(children);
+      folder.append(toggle, files);
+      item.append(folder, heading);
+      return item;
+    };
+    const children = graph && paths.length ? renderFileTree(repository.id, graph, addFolder) : document.createDocumentFragment();
+    return addFolder(names.get(repository.id)!, "", children);
   }));
-  if (focused) Array.from(list.querySelectorAll<HTMLDetailsElement>("details"))
-    .find(folder => folder.dataset.path === focused)?.querySelector("summary")?.focus({ preventScroll: true });
+  if (focusedPath) Array.from(list.querySelectorAll<HTMLDetailsElement>("details"))
+    .find(folder => folder.dataset.path === focusedPath)?.parentElement?.querySelector<HTMLElement>(focusedControl)?.focus({ preventScroll: true });
 }
 
 function currentRepository(): GroupView["repositories"][number] | undefined {
@@ -564,8 +590,12 @@ function showView(): void {
       const graph = activeFlow.followUpDelivery
         ? focusFlowOverview(base, resolveFlowGraph(view, activeFlow.followUpDelivery)) ?? base
         : base;
-      if (graph.nodes.length) activeFlow = { ...activeFlow, graph, publications };
-      else {
+      if (graph.nodes.length) {
+        activeFlow = { ...activeFlow, graph, publications };
+        if (sourceSelection?.fromExplorer && !flowIncludesFile(graph, sourceSelection.repository, sourceSelection.context.path)) {
+          closeNodeSource(nodeSource.contains(document.activeElement));
+        }
+      } else {
         activeFlow = undefined;
         closeNodeSource(false);
       }
@@ -612,9 +642,9 @@ async function refresh(): Promise<void> {
 }
 
 clearMap.addEventListener("click", () => {
-  if (activeFlow) {
-    leaveFlow();
-    get("map-stage").focus({ preventScroll: true });
+  if (activeFlow || graphSection.dataset.hasMapFocus === "true") {
+    if (activeFlow) leaveFlow();
+    worldMap.openFolder();
   } else worldMap.clear();
 });
 

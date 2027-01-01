@@ -1544,12 +1544,19 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await page.locator("#show-base-map").click();
     await title("사진 전송과 재전송").waitFor();
     const selected = page.locator('#map-nodes [aria-pressed="true"]');
+    const expectOverview = async () => {
+      await caption.waitFor({ state: "hidden" });
+      assert.equal(await source.isVisible(), false);
+      assert.equal(await page.locator("#map-folder-path").isVisible(), false);
+      assert.equal(await selected.count(), 0);
+      assert.deepEqual(await page.locator("#map-nodes h2").allTextContents(), ["photo-client", "photo-backend", "other-code"]);
+      assert.deepEqual(await labels(), ["Other.swift", "src", "src", "transport"]);
+    };
     assert.equal(await selected.innerText(), "receivePhoto");
     assert.equal(await source.isVisible(), false);
 
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
-    await caption.waitFor({ state: "hidden" });
-    assert.deepEqual(await labels(), ["Other.swift", "src", "src", "transport"]);
+    await expectOverview();
     await page.getByRole("region", { name: "photo-client", exact: true })
       .getByRole("button", { name: "src", exact: true }).click();
     await expectSource("photo.ts", /photo-client \/ src\/photo\.ts:1/, "attachPhoto");
@@ -1565,17 +1572,25 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await title(flowName).waitFor();
     assert.equal(await page.getByRole("button", { name: "앞으로 가기" }).isDisabled(), true);
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
-    await caption.waitFor({ state: "hidden" });
+    await expectOverview();
+    await page.getByRole("button", { name: "뒤로 가기" }).click();
     assert.equal(await selected.innerText(), "photo.ts");
     await page.getByRole("button", { name: "앞으로 가기" }).click();
-    await page.getByRole("button", { name: "앞으로 가기" }).click();
-    assert.equal(await selected.innerText(), "Other.swift");
+    await expectOverview();
     assert.equal((await showFlow()).isError, false);
     await title(flowName).waitFor();
     await expectSource("receivePhoto", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
+    await page.keyboard.press("Escape");
+    const tree = page.locator('[data-search-repository="photo-client"]').locator("..");
+    await page.getByRole("tab", { name: "파일 탐색기" }).click();
+    await tree.locator('summary[aria-label="photo-client 목록"]').click();
+    await tree.locator('summary[aria-label="src 목록"]').click();
+    await tree.getByRole("button", { name: "photo.ts", exact: true }).click();
+    await source.locator("#node-source-code").getByText("unrelated", { exact: true }).waitFor();
     await writeFile(backendFile, backendSource.replaceAll("receivePhoto", "receiveNew"));
     await page.locator("#map-flow-boundary").waitFor();
-    assert.equal(await source.isVisible(), false);
+    assert.equal(await source.isVisible(), true);
+    assert.equal(await source.locator("#node-source-code").textContent(), clientSource);
     assert.deepEqual(await labels(), ["attachPhoto", "handleFailure", "retryPhoto", "sendPhoto"]);
     await page.reload();
     await page.getByRole("region", { name: "photo-backend", exact: true })
@@ -1583,10 +1598,13 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await page.locator("#map-nodes").getByRole("button", { name: "routes.ts" }).waitFor();
     assert.equal(await caption.isVisible(), false);
     const hierarchyName = "사진 선택부터 전송까지";
-    const showHierarchy = () => call("show_code_flow", {
+    const showHierarchy = (fileReference = false) => call("show_code_flow", {
       title: hierarchyName, layout: "hierarchy", start: attach,
       segments: [{ kind: "call", from: attach, to: send, label: "지도에서 숨길 연결 설명" }],
-      references: [{ repository: "photo-client", path: "transport/upload.ts", symbol: "upload", line: 1 }],
+      references: [
+        { repository: "photo-client", path: "transport/upload.ts", symbol: "upload", line: 1 },
+        ...(fileReference ? [{ repository: "photo-client", path: "src/photo.ts" }] : []),
+      ],
     });
     const marker = name => page.locator("#map-nodes").getByRole("button", { name, exact: true });
     for (const width of [1280, 520]) {
@@ -1613,8 +1631,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
       assert.deepEqual(await labels(), ["upload", "upload.ts"]);
       assert.deepEqual(await relations.allTextContents(), []);
       await page.getByRole("button", { name: "전체 지도 보기" }).click();
-      await caption.waitFor({ state: "hidden" });
-      assert.deepEqual(await labels(), ["photo.ts", "routes.ts"]);
+      await expectOverview();
     }
 
     const backendAttach = { ...attach, repository: "photo-backend" };
@@ -1629,14 +1646,89 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
 
     const exitFlow = page.getByRole("button", { name: "전체 지도 보기", exact: true });
     await exitFlow.click();
+    await expectOverview();
     await page.setViewportSize({ width: 1280, height: 850 });
-    await page.locator("#map-folder-path").getByRole("button", { name: "전체 지도", exact: true }).click();
+    const explorer = page.getByRole("tabpanel", { name: "파일 탐색기" });
+    const backendName = explorer.getByRole("button", { name: "photo-backend", exact: true });
+    const backendToggle = explorer.locator('summary[aria-label="photo-backend 목록"]');
+    const backendFiles = backendName.locator("..");
+    const searchScope = page.locator("#map-search-scope");
+    const sidebarState = () => page.locator("#sidebar").evaluate(node => ({
+      scroll: node.scrollTop,
+      open: Array.from(node.querySelectorAll("#directory-list details[open]"), item => item.dataset.path),
+    }));
+    await explorer.getByRole("button", { name: "photo-client", exact: true }).click();
+    assert.equal((await showHierarchy()).isError, false);
+    await backendToggle.click();
+    await backendToggle.press("Space");
+    assert.equal(await backendFiles.getByText("src", { exact: true }).isVisible(), false);
+    await backendToggle.press("Enter");
+    assert.equal(await backendFiles.getByText("src", { exact: true }).isVisible(), true);
+    assert.equal(await searchScope.innerText(), "photo-client");
+    assert.equal(await caption.isVisible(), true);
+    await backendFiles.getByRole("button", { name: "src", exact: true }).click();
+    assert.equal(await caption.isVisible(), false);
+    assert.equal(await searchScope.innerText(), "photo-backend");
+    assert.deepEqual(await labels(), ["photo.ts", "routes.ts"]);
+    assert.equal((await showHierarchy()).isError, false);
+    await backendName.press("Enter");
+    assert.equal(await caption.isVisible(), false);
+    assert.deepEqual(await labels(), ["src"]);
+    assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "photo-backend");
+    assert.equal(await backendFiles.getByText("src", { exact: true }).isVisible(), true);
+    await page.locator("#map-folder-path button").first().click();
+    await expectOverview();
+    await explorer.locator('summary[aria-label="photo-client 목록"]').click();
+    const clientFiles = explorer.getByRole("button", { name: "photo-client", exact: true }).locator("..");
+    await clientFiles.locator('summary[aria-label="src 목록"]').click();
+    await backendFiles.locator('summary[aria-label="src 목록"]').click();
+    const clientFile = clientFiles.getByRole("button", { name: "photo.ts", exact: true });
+    const closeSource = page.getByRole("button", { name: "코드 창 닫기" });
+    for (const show of [() => showHierarchy(true), showHierarchy, showFlow]) {
+      assert.equal((await show()).isError, false);
+      if (show === showFlow) {
+        await marker("sendPhoto").click();
+        await closeSource.press("Escape");
+        assert.equal(await selected.innerText(), "sendPhoto");
+      }
+      await clientFile.click();
+      await page.locator("#node-source-code").getByText("unrelated", { exact: true }).waitFor();
+      assert.equal(await caption.isVisible(), true);
+      assert.equal(await searchScope.innerText(), "photo-client");
+      assert.equal(await page.locator("#node-source-code").textContent(), clientSource);
+      await closeSource.click();
+      assert.equal(await caption.isVisible(), true);
+      if (show === showFlow) assert.equal(await selected.innerText(), "sendPhoto");
+      assert.ok((await labels()).includes("sendPhoto"));
+      assert.ok((await relations.allTextContents()).some(row => row.includes("attachPhoto → photo-client / sendPhoto")));
+      await exitFlow.click();
+      await expectOverview();
+    }
+    for (const [list, name, repository] of [[clientFiles, "unused.ts", "photo-client"], [backendFiles, "photo.ts", "photo-backend"]]) {
+      assert.equal((await showHierarchy()).isError, false);
+      await list.getByRole("button", { name, exact: true }).click();
+      await page.locator("#node-source-code .token.keyword").first().waitFor();
+      assert.equal(await caption.isVisible(), false);
+      assert.equal(await searchScope.innerText(), repository);
+      assert.equal(await page.locator("#map-nodes").getAttribute("data-spatial-folder"), "");
+      assert.equal(await selected.innerText(), name);
+      assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "src");
+      assert.deepEqual(await page.locator("#map-nodes .map-cluster").evaluateAll(items => items.map(item => item.dataset.repository)), [repository]);
+      await closeSource.press("Escape");
+      assert.equal(await selected.count(), 0);
+      assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "src");
+      await page.locator("#map-folder-path button").first().click();
+    }
+    const initialSidebar = await sidebarState();
     await expectSource("Other.swift", /other-code \/ Other\.swift:1/, "struct Other");
     await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
-    await page.locator('summary[data-search-repository="photo-client"]').click();
+    assert.deepEqual(await sidebarState(), initialSidebar);
+    await page.locator('[data-search-repository="photo-client"]').click();
     const search = page.getByRole("searchbox", { name: "기능 검색" });
     await search.fill("attachPhoto");
+    const request = page.waitForRequest(req => new URL(req.url()).pathname === "/api/search");
     await search.press("Enter");
+    assert.equal(new URL((await request).url()).searchParams.get("repository"), "photo-client");
     await page.locator("#map-search-results button").filter({ hasText: /^attachPhoto/ }).click();
     await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
     await search.fill("");
@@ -1646,9 +1738,27 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await marker("src").click();
     await marker("photo.ts").click();
     await exitFlow.click();
-    assert.equal(await selected.innerText(), "attachPhoto");
-    await exitFlow.click();
-    assert.equal(await selected.innerText(), "Other.swift");
+    await expectOverview();
+    const clientName = explorer.getByRole("button", { name: "photo-client", exact: true });
+    await clientName.focus();
+    await writeFile(join(client, "src", "added.ts"), "export function added() {}\n");
+    await clientFiles.getByRole("button", { name: "added.ts", exact: true }).waitFor();
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "photo-client");
+    const published = page.waitForResponse(async response => response.url().endsWith("/api/group") && response.ok() &&
+      (await response.json()).repositories.some(entry => entry.repository.id === "photo-backend" &&
+        entry.graph?.nodes.some(node => node.label === "receivePhoto")));
+    await atomicSave(backendFile, backendSource);
+    await published;
+    assert.equal((await showFlow()).isError, false);
+    await marker("receivePhoto").waitFor();
+    await backendFiles.getByRole("button", { name: "routes.ts", exact: true }).click();
+    await page.locator("#node-source-code").getByText("receivePhoto", { exact: true }).first().waitFor();
+    await atomicSave(backendFile, backendSource.replaceAll("receivePhoto", "receiveNew"));
+    await page.locator("#map-flow-boundary").waitFor();
+    await source.waitFor({ state: "hidden" });
+    assert.equal(await caption.isVisible(), true);
+    assert.ok((await labels()).includes("sendPhoto"));
     t.diagnostic(`Chrome ${browser.version()}에서 앱과 서버의 원문, 흐름 지도 복귀, 1280px 및 520px에서 폴더와 파일 확장을 확인했습니다.`);
   });
 
@@ -2744,9 +2854,9 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   await photoRoute.waitFor({ state: "attached" });
   verify(await group(), "/photos", true);
   assert.deepEqual(await map.getByRole("heading").allTextContents(), ["사진 웹", "미디어 서버"]);
-  const folders = page.locator("#directory-list > li > details > summary");
+  const folders = page.locator("#directory-list > li > button");
   assert.deepEqual(await folders.allTextContents(), ["사진 웹", "미디어 서버"]);
-  await folders.filter({ hasText: "미디어 서버" }).click();
+  await page.locator('#directory-list summary[aria-label="미디어 서버 목록"]').click();
   assert.ok(await page.locator("#directory-list").getByText("server.ts", { exact: true }).isVisible());
 
   await atomicSave(route, source + "app.get(");
@@ -2784,7 +2894,7 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
     return { padding, fontSize, fontWeight, borderTopWidth, backgroundColor, icon };
   });
   await page.locator("#files-tab").hover();
-  const fileFolderStyle = await rowStyle(page.locator("#directory-list summary").filter({ hasText: "미디어 서버" }));
+  const fileFolderStyle = await rowStyle(folders.filter({ hasText: "미디어 서버" }));
   const fileRowStyle = await rowStyle(page.locator("#directory-list").getByText("server.ts", { exact: true }));
   await showTasks(page);
   const phaseFolders = taskFolders(page, task.title);
@@ -3272,12 +3382,29 @@ test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원�
   const explorer = page.getByRole("tabpanel", { name: "파일 탐색기" });
   for (const path of [join(root, "Example"), "App", "App/Features", "App/Features/Chat", "App/Features/Chat/Domain",
     "App/Features/Chat/Domain/UseCases"]) {
-    await explorer.locator("summary").and(explorer.getByTitle(path, { exact: true })).click();
+    await explorer.getByTitle(path, { exact: true }).locator("..").locator(":scope > details > summary").click();
   }
+  assert.equal(await search.isEnabled(), false);
+  await explorer.getByTitle("App/Features/Chat", { exact: true }).click();
+  assert.equal(await currentPath.textContent(), "Chat");
+  assert.equal(await page.locator("#map-search-scope").innerText(), "Example");
+  assert.equal(await explorer.getByRole("button", { name: "UploadPolicy.swift", exact: true }).isVisible(), true);
+  await explorer.getByTitle("App/Features/Chat/Domain/UseCases", { exact: true }).press("Enter");
+  await pathBar.getByRole("button", { name: "전체 지도", exact: true }).click();
   await explorer.getByRole("button", { name: "UploadPolicy.swift", exact: true }).click();
   await code.locator(".token.keyword").first().waitFor();
   assert.equal(await code.textContent(), source);
+  assert.equal(await currentPath.textContent(), "UseCases");
+  assert.equal(await file.getAttribute("aria-pressed"), "true");
   await close.click();
+  assert.equal(await currentPath.textContent(), "UseCases");
+  assert.equal(await file.getAttribute("aria-pressed"), "false");
+  await explorer.getByRole("button", { name: "E.swift", exact: true }).press("Enter");
+  await code.getByText("E", { exact: true }).waitFor();
+  assert.equal(await currentPath.textContent(), "Example");
+  await page.keyboard.press("Escape");
+  assert.equal(await currentPath.textContent(), "Example");
+  assert.equal(await map.locator('[aria-pressed="true"]').count(), 0);
   await search.fill("UploadPolicy");
   await search.press("Enter");
   await page.locator("#map-search-results button").filter({ hasText: /^UploadPolicy\.swift/ }).click();
@@ -3291,12 +3418,13 @@ test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원�
   assert.equal(await pathBar.isVisible(), false);
   await close.click();
   await map.getByRole("button", { name: "전체 지도 보기", exact: true }).click();
-  assert.equal(await currentPath.textContent(), "UseCases");
+  assert.equal(await pathBar.isVisible(), false);
+  assert.equal(await map.locator('[aria-pressed="true"]').count(), 0);
+  assert.deepEqual(await map.getByRole("heading").allTextContents(), ["Example", "Other"]);
   await search.fill("");
   await search.press("Escape");
   assert.equal(await page.locator("#map-search-results").isVisible(), false);
 
-  await pathBar.getByRole("button", { name: "전체 지도", exact: true }).click();
   await marker("App/Archive").click();
   await marker("App/Archive/Chat").click();
   await marker("App/Archive/Chat/Archived.swift", "file").click();
@@ -3439,6 +3567,195 @@ test("지도 방문 이력이 폴더와 코드 선택, 카메라를 복원한다
   assert.equal(await current.textContent(), "Domain");
 });
 
+test("탐색기에서 연 파일이 원문 창에 가려질 때만 지도를 옮기고 닫으면 폴더를 복원한다", { timeout: 35_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "photo-client");
+  const names = ["album", "cache", "camera", "chat", "compress", "draft", "history", "message", "network",
+    "permissions", "photo", "profile", "retry", "storage", "upload"];
+  await mkdir(join(repository, "src"), { recursive: true });
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  await Promise.all(names.map(name => writeFile(join(repository, "src", name + ".ts"),
+    `export function ${name}() { return "${name}"; }\n`)));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 770 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(5_000);
+  await page.goto(server.url);
+  const explorer = page.locator("#directory-list");
+  const map = page.locator("#map-nodes");
+  const source = page.locator("#node-source");
+  const screenshot = async name => {
+    const directory = process.env.WORLDMAP_EXPLORER_QA_DIR;
+    if (directory) await page.screenshot({ path: join(directory, name + ".png") });
+  };
+  await explorer.locator('summary[aria-label="photo-client 목록"]').click();
+  await explorer.locator('summary[aria-label="src 목록"]').click();
+  await explorer.getByRole("button", { name: "src", exact: true }).click();
+  await map.locator('[data-kind="file"]').last().waitFor();
+  const camera = () => map.evaluate(node => getComputedStyle(node).transform);
+  const initial = await camera();
+  const positions = await map.locator('[data-kind="file"]').evaluateAll(items => items.map(item => {
+    const dot = item.querySelector(".map-dot").getBoundingClientRect();
+    const label = item.querySelector(".map-label").getBoundingClientRect();
+    return { name: item.dataset.path.split("/").at(-1), left: Math.min(dot.left, label.left), dot: dot.left };
+  }));
+  const edge = (await page.locator("#map-stage").boundingBox()).x + 8 + 480;
+  const hidden = positions.find(item => item.name === "profile.ts" && item.dot < edge);
+  const visible = positions.find(item => item.left > edge + 20);
+  const nameOnly = positions.find(item => item.left < item.dot && item.left > edge - 160 + 4 && item.dot < edge);
+  assert.ok(hidden && visible && nameOnly, JSON.stringify({ edge, positions }));
+  const read = async item => {
+    await explorer.getByRole("button", { name: item.name, exact: true }).click();
+    await source.locator("#node-source-code").getByText(item.name.slice(0, -3), { exact: true }).waitFor();
+    const marker = map.locator('[aria-pressed="true"]');
+    assert.equal(await marker.getAttribute("data-path"), "src/" + item.name);
+    return marker.evaluate(node => {
+      const dot = node.querySelector(".map-dot").getBoundingClientRect();
+      const label = node.querySelector(".map-label").getBoundingClientRect();
+      const window = document.querySelector("#node-source").getBoundingClientRect();
+      return { left: Math.min(dot.left, label.left), right: Math.max(dot.right, label.right), edge: window.right };
+    });
+  };
+  const close = async (escape = false) => {
+    if (escape) await page.keyboard.press("Escape");
+    else await page.getByRole("button", { name: "코드 창 닫기" }).click();
+    assert.equal(await source.isVisible(), false);
+    assert.equal(await map.locator('[aria-pressed="true"]').count(), 0);
+    assert.equal(await camera(), initial);
+    assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "src");
+  };
+  const resize = page.locator("#resize-node-source");
+  const drag = async dx => {
+    const handle = await resize.boundingBox();
+    await page.mouse.move(handle.x + handle.width / 2, handle.y + 32);
+    await page.mouse.down();
+    await page.mouse.move(handle.x + handle.width / 2 + dx, handle.y + 32);
+    await page.mouse.up();
+  };
+  await screenshot("folder");
+  const clear = await read(visible);
+  assert.ok(clear.left >= clear.edge);
+  assert.equal(await camera(), initial);
+  await screenshot("visible");
+  await close();
+  const covered = await read(hidden);
+  await screenshot("covered");
+  await close();
+  await screenshot("closed");
+  await read(visible);
+  await drag(-160);
+  await close();
+  const clearName = await read(nameOnly);
+  assert.ok(clearName.left >= clearName.edge);
+  assert.equal(await camera(), initial);
+  const target = Math.round((nameOnly.dot + nameOnly.left) / 2);
+  await drag(target - clearName.edge);
+  await screenshot("name-only");
+  const shifted = await map.locator('[aria-pressed="true"] .map-label').boundingBox();
+  assert.equal(Math.round((await source.boundingBox()).width + clearName.edge - 320), target);
+  await close(true);
+  assert.ok(shifted.x >= target && shifted.x - target <= 8);
+  assert.ok(covered.left >= covered.edge && covered.left - covered.edge <= 8);
+  assert.ok(covered.right <= 1440);
+
+  const leftmost = positions.reduce((a, b) => a.left < b.left ? a : b);
+  const rightmost = positions.reduce((a, b) => a.left > b.left ? a : b);
+  const switchFiles = async (action, dy) => {
+    await read(leftmost);
+    await action();
+    const replaced = await read(rightmost);
+    assert.ok(replaced.left >= replaced.edge && replaced.right <= 1440, JSON.stringify(replaced));
+    assert.equal(await map.evaluate(node => new DOMMatrix(getComputedStyle(node).transform).f), dy);
+    await close();
+  };
+  await switchFiles(async () => {}, 0);
+  await switchFiles(() => page.locator("#map-stage").press("ArrowDown"), -50);
+  await switchFiles(async () => {
+    await page.mouse.move(1130, 600);
+    await page.mouse.down();
+    await page.mouse.move(1130, 560, { steps: 4 });
+    await page.mouse.up();
+  }, -40);
+  await switchFiles(async () => {
+    await page.keyboard.press("Escape");
+    await page.locator("#map-back").click();
+  }, 0);
+  await read(leftmost);
+  await page.mouse.move(992, 470);
+  await page.mouse.wheel(0, -36);
+  await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector("#map-nodes")).transform).a > 1);
+  const zoomed = await read(rightmost);
+  assert.ok(zoomed.left >= zoomed.edge && zoomed.right <= 1440, JSON.stringify(zoomed));
+  await close();
+  await read(leftmost);
+  await page.setViewportSize({ width: 1180, height: 770 });
+  await page.waitForFunction(() => {
+    const label = document.querySelector('#map-nodes [aria-pressed="true"] .map-label');
+    return document.querySelector("#map-stage").getBoundingClientRect().right === 1180 &&
+      label.getBoundingClientRect().left >= document.querySelector("#node-source").getBoundingClientRect().right;
+  });
+  await page.setViewportSize({ width: 1440, height: 770 });
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const next = await map.locator('[data-kind="file"]').evaluateAll(items => {
+    const right = item => item.querySelector(".map-dot").getBoundingClientRect().right;
+    const target = items.reduce((a, b) => right(a) > right(b) ? a : b);
+    return { name: target.dataset.path.split("/").at(-1) };
+  });
+  const afterResize = await read(next);
+  assert.ok(afterResize.left >= afterResize.edge && afterResize.right <= 1440, JSON.stringify(afterResize));
+  await close();
+
+  let captured, release;
+  const started = new Promise(resolve => { captured = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/node-source?*", async route => {
+    const response = await route.fetch();
+    captured();
+    await resume;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await explorer.getByRole("button", { name: hidden.name, exact: true }).click();
+    await started;
+    await read(visible);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+  assert.match(await source.locator("#node-source-code").textContent(), new RegExp(visible.name.slice(0, -3)));
+  await writeFile(join(repository, "src", "added.ts"), "export function added() {}\n");
+  await explorer.getByRole("button", { name: "added.ts", exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), visible.name);
+  await read(visible);
+  await rm(join(repository, "src", visible.name));
+  await source.waitFor({ state: "hidden" });
+  assert.equal(await map.locator('[aria-pressed="true"]').count(), 0);
+  assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "src");
+
+  await page.setViewportSize({ width: 1440, height: 480 });
+  const sidebar = page.locator("#sidebar");
+  const state = () => sidebar.evaluate(node => ({
+    scroll: node.scrollTop,
+    open: Array.from(node.querySelectorAll("details[open]"), item => item.dataset.path),
+  }));
+  await sidebar.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  const before = await state();
+  assert.ok(before.scroll > 0);
+  await page.locator("#map-folder-path button").first().click();
+  assert.deepEqual(await state(), before);
+  await map.locator('[data-kind="folder"][data-path="src"]').press("Enter");
+  assert.deepEqual(await state(), before);
+  await map.locator('[data-path="src/profile.ts"]').press("Enter");
+  await source.locator("#node-source-code").getByText("profile", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await map.locator('[aria-pressed="true"]').getAttribute("data-path"), "src/profile.ts");
+  assert.deepEqual(await state(), before);
+});
+
 test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에서도 닫을 수 있다", { timeout: 35_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const examples = new Map();
@@ -3481,7 +3798,7 @@ test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에�
 
   await album.waitFor();
   const explorer = page.getByRole("tabpanel", { name: "파일 탐색기" });
-  await explorer.getByText("사진 예제", { exact: true }).click();
+  await explorer.locator('summary[aria-label="사진 예제 목록"]').click();
   const file = explorer.getByRole("button", { name: "Photos.swift", exact: true });
   const mapBounds = await stage.boundingBox();
   await file.click();
@@ -3505,6 +3822,9 @@ test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에�
   await close.press("Escape");
   await dialog.waitFor({ state: "hidden" });
   assert.ok(await file.evaluate(node => node === document.activeElement));
+  assert.equal(await map.locator("#map-folder-path [aria-current]").innerText(), "사진 예제");
+  assert.equal(await photos.getAttribute("aria-pressed"), "false");
+  await map.locator("#map-folder-path button").first().click();
   await map.getByRole("button", { name: "초기화", exact: true }).click();
   const beforeOpen = await camera();
   await photos.click();
@@ -3765,7 +4085,7 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
   const callerFile = explorer.getByText(basename(callerPath), { exact: true });
   assert.equal(await callerFile.isVisible(), false);
   for (const name of dirname(callerPath).split("/")) {
-    await explorer.locator("summary").getByText(name, { exact: true }).click();
+    await explorer.locator(`summary[aria-label="${name} 목록"]`).click();
   }
   assert.equal(await callerFile.getAttribute("title"), callerPath);
   await callerFile.waitFor();
@@ -4924,6 +5244,7 @@ test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱�
   });
   await page.goto(server.url);
   await page.locator("[data-search-repository]").filter({ hasText: /^frontend$/ }).click();
+  await page.locator('#directory-list summary[aria-label="frontend 목록"]').click();
   const dialog = page.getByRole("dialog", { name: "코드 원문" });
   const code = dialog.locator("#node-source-code");
   const files = page.locator("#directory-list");

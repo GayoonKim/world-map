@@ -14,6 +14,7 @@ export function showFloatingWindow(pane: HTMLElement, options: {
   dock: "left";
   initialWidth: number;
   minimumWidth: number;
+  onFit?: () => void;
 } | {
   dock?: undefined;
   header: HTMLElement;
@@ -49,6 +50,7 @@ export function showFloatingWindow(pane: HTMLElement, options: {
     if (!area) return;
     const { x, y, width, height } = frame(area);
     Object.assign(pane.style, { left: `${x}px`, top: `${y}px`, width: `${width}px`, height: `${height}px` });
+    if (options.dock) options.onFit?.();
   }
 
   function adjust(operation: Operation, area: Bounds, from: Frame, dx: number, dy: number): void {
@@ -114,7 +116,7 @@ export function showFloatingWindow(pane: HTMLElement, options: {
   return { fit, cancelDrag };
 }
 
-export function showSourceWindow(pane: HTMLElement) {
+export function showSourceWindow(pane: HTMLElement, onFit: () => void) {
   const mapViewport = pane.parentElement!;
   let viewport = mapViewport;
   const scrollArea = pane.closest(".map")!;
@@ -128,6 +130,7 @@ export function showSourceWindow(pane: HTMLElement) {
     resize: document.getElementById("resize-node-source")!,
     close: document.getElementById("close-node-source")!,
     dock: "left",
+    onFit,
     initialWidth: 480,
     minimumWidth: 320,
     bounds() {

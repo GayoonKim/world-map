@@ -1,5 +1,5 @@
 import type { CodeNode, CodeRelation, GroupView } from "./graph.js";
-import type { FlowConnection, ResolvedFlowGraph } from "./flow-graph.js";
+import { flowIncludesFile, type FlowConnection, type ResolvedFlowGraph } from "./flow-graph.js";
 import { buildFileTree, fileTree } from "./file-tree-browser.js";
 import { overlapping, spreadMapItems, type MapArea, type MapPlacement } from "./map-spacing.js";
 
@@ -43,6 +43,7 @@ interface SpatialMarker {
 
 interface Camera extends Point {
   scale: number;
+  sourceOffset?: number;
 }
 
 type RepositoryOverview = "wide" | "narrow";
@@ -219,7 +220,8 @@ function mapLabel(text: string): HTMLSpanElement {
   return label;
 }
 
-export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrigger, restored?: boolean) => void) {
+export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrigger, reason?: "history" | "refresh") => void,
+  onResize: () => void) {
   const map = get("world-map");
   const stage = get("map-stage");
   const layer = get("map-nodes");
@@ -356,6 +358,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       x: snapshot.x + (overview.width - stage.clientWidth) / 2,
       y: snapshot.y + (overview.height - stage.clientHeight) / 2,
       scale: snapshot.scale,
+      sourceOffset: snapshot.sourceOffset,
     };
   }
 
@@ -459,7 +462,12 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const ratio = scale / current.scale;
     const origin = anchor ?? (repositoryOverview && !spatialMarkers.length ?
       { x: -stage.clientWidth / 2, y: -stage.clientHeight / 2 } : { x: 0, y: 0 });
-    camera = { x: origin.x + (current.x - origin.x) * ratio, y: origin.y + (current.y - origin.y) * ratio, scale };
+    camera = {
+      x: origin.x + (current.x - origin.x) * ratio,
+      y: origin.y + (current.y - origin.y) * ratio,
+      scale,
+      sourceOffset: (current.sourceOffset ?? 0) * ratio,
+    };
     applyCamera();
   }
 
@@ -708,6 +716,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         (repositoryOverview && (repositoryOverviewSize.width !== stage.clientWidth ||
           repositoryOverviewSize.height !== stage.clientHeight))) render();
     else applyCamera();
+    onResize();
   });
   sceneSize.observe(stage);
   zoomIn.addEventListener("click", () => zoom(1.3));
@@ -748,7 +757,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       if (!offset) return;
       movement = undefined;
       const current = currentCamera();
-      camera = { x: current.x + offset.x, y: current.y + offset.y, scale: current.scale };
+      camera = { ...current, x: current.x + offset.x, y: current.y + offset.y };
       applyCamera();
     }
     event.preventDefault();
@@ -763,7 +772,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
   });
   stage.addEventListener("pointermove", (event) => {
     if (!drag || drag.pointer !== event.pointerId) return;
-    camera = { x: drag.camera.x + event.clientX - drag.x, y: drag.camera.y + event.clientY - drag.y, scale: drag.camera.scale };
+    camera = { ...drag.camera, x: drag.camera.x + event.clientX - drag.x, y: drag.camera.y + event.clientY - drag.y };
     applyCamera();
   });
   stage.addEventListener("lostpointercapture", (event) => {
@@ -784,7 +793,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       button.bottom > bottom ? bottom - button.bottom - 12 : 0;
     if (!offsetX && !offsetY) return;
     const current = currentCamera();
-    camera = { x: current.x + offsetX, y: current.y + offsetY, scale: current.scale };
+    camera = { ...current, x: current.x + offsetX, y: current.y + offsetY };
     applyCamera();
   });
 
@@ -870,7 +879,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     camera = from;
     render();
     animateCamera(from, keepSelectionInFrame(unchanged ? restoreCamera(visit.camera) : undefined));
-    onSelect(selection, undefined, true);
+    onSelect(selection, undefined, "history");
     updateHistoryControls();
   }
 
@@ -1477,6 +1486,22 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
   }
 
   return {
+    openFolder,
+    keepFileVisible(repository: string, id: string, pane: DOMRect): void {
+      if (selection?.repository !== repository || selection.node.id !== id) return;
+      const marker = points.get(pointKey(repository, id));
+      if (!marker) return;
+      const dot = marker.querySelector(".map-dot")!.getBoundingClientRect();
+      const label = marker.querySelector(".map-label")!.getBoundingClientRect();
+      if (!overlapping(pane, dot) && !overlapping(pane, label)) return;
+      // 선택 테두리까지 원문 창 오른쪽에 보이도록 가려진 거리만큼만 옮긴다.
+      const dx = pane.right - Math.min(dot.left, label.left) + 5;
+      if (Math.max(dot.right, label.right) + dx > stage.getBoundingClientRect().right) return;
+      const current = currentCamera();
+      movement = undefined;
+      camera = { ...current, x: current.x + dx, sourceOffset: (current.sourceOffset ?? 0) + dx };
+      applyCamera();
+    },
     focusNode(repository: string, id: string): void {
       const point = points.get(pointKey(repository, id));
       const bounds = stage.getBoundingClientRect();
@@ -1485,26 +1510,41 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         target.top >= bounds.top && target.bottom <= bounds.bottom;
       (visible ? point : stage).focus({ preventScroll: true });
     },
-    reveal(repository: string, id: string, trigger?: HTMLButtonElement): boolean {
+    reveal(repository: string, id: string, origin: "explorer" | "focus" = "focus"): boolean {
       const node = entry(repository)?.graph?.nodes.find(item => item.id === id);
       if (!node) return false;
+      if (origin === "explorer" && flow && flow.layout !== "hierarchy" &&
+          !(flow.presentation ?? flow).nodes.some(item => item.repository === repository && item.node.id === id)) {
+        // 함수만 표시하는 흐름에서 파일 원문을 열어도 현재 함수 선택을 유지한다.
+        return true;
+      }
       const from = currentCamera();
       saveVisit();
-      if (!flow) {
+      // 화면 크기가 바뀌어도 이전 원문 창 때문에 이동한 거리만 되돌린다.
+      if (origin === "explorer" && camera?.sourceOffset) {
+        camera = { x: camera.x - camera.sourceOffset, y: camera.y, scale: camera.scale };
+      }
+      if (origin === "explorer" && !flow) {
+        beforeFocus = undefined;
+        movement = undefined;
+        const path = parentPath(node.path);
+        if (folder?.repository !== repository || folder.path !== path) camera = undefined;
+        folder = { repository, path };
+      } else if (!flow) {
         rememberFocus();
         movement = undefined;
         camera = from;
       }
       pulseStart = undefined;
       if (flow?.layout === "hierarchy") folder = { repository, path: parentPath(node.path) };
-      selection = { repository, node, restoreSource: Boolean(trigger) };
+      selection = { repository, node };
       render();
-      onSelect(selection, trigger);
-      if (!flow) moveToFocus(from);
+      onSelect(selection);
+      if (!flow && origin === "focus") moveToFocus(from);
       recordVisit();
       return true;
     },
-    clear(): void {
+    clear({ resetCamera = false } = {}): void {
       if (!selection && !beforeFocus) return;
       saveVisit();
       pulseStart = undefined;
@@ -1513,6 +1553,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       beforeFocus = undefined;
       ({ folder, selection } = locationFor({ folder, selection: prior?.selection }));
       if (prior) camera = restoreCamera(prior.camera ?? (prior.repositories === repositoryLayoutKey() ? undefined : prior.automatic));
+      else if (resetCamera) camera = undefined;
       render();
       if (prior) {
         const { x, y, scale } = currentCamera();
@@ -1571,8 +1612,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         const node = entry(selection?.repository)?.graph?.nodes.find(item => item.id === selection?.node.id);
         const shown = (flow.presentation ?? flow).nodes.some(item =>
           item.repository === selection?.repository && item.node.id === node?.id);
-        const scopedFile = selection && node?.kind === "file" && flowTrees.get(selection.repository)
-          ?.get(parentPath(node.path))?.files.some(file => file.id === node.id);
+        const scopedFile = selection && node?.kind === "file" && flowIncludesFile(flow, selection.repository, node.path);
         if (selection && node && (shown || scopedFile)) selection.node = node;
         else selection = undefined;
       } else {
@@ -1590,7 +1630,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         applyCamera();
       }
       updateHistoryControls();
-      if (flowChanged || selection !== previousSelection) onSelect(selection);
+      if (flowChanged || selection !== previousSelection) onSelect(selection, undefined, "refresh");
     },
   };
 }

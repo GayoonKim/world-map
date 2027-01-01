@@ -45,6 +45,11 @@ export interface ResolvedFlowGraph {
   presentation?: { nodes: FlowNode[]; connections: FlowConnection[]; summarized: boolean };
 }
 
+export function flowIncludesFile(flow: ResolvedFlowGraph, repository: string, path: string): boolean {
+  return flow.nodes.some(item => item.repository === repository && item.node.path === path &&
+    (item.node.kind === "file" || item.node.kind === "function"));
+}
+
 type RepositoryView = GroupView["repositories"][number];
 type RepositoryIndex = {
   nodes: Map<string, CodeNode>;
