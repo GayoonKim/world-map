@@ -1,5 +1,5 @@
 import type { CodeNode, CodeRelation, GroupView } from "./graph.js";
-import type { FlowConnection, ResolvedFlowGraph } from "./flow-graph.js";
+import { flowIncludesFile, type FlowConnection, type ResolvedFlowGraph } from "./flow-graph.js";
 import { buildFileTree, fileTree } from "./file-tree-browser.js";
 import { overlapping, spreadMapItems, type MapArea, type MapPlacement } from "./map-spacing.js";
 
@@ -1486,22 +1486,28 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         target.top >= bounds.top && target.bottom <= bounds.bottom;
       (visible ? point : stage).focus({ preventScroll: true });
     },
-    reveal(repository: string, id: string, trigger?: HTMLButtonElement): boolean {
+    reveal(repository: string, id: string, origin: "explorer" | "focus" = "focus"): boolean {
       const node = entry(repository)?.graph?.nodes.find(item => item.id === id);
       if (!node) return false;
       const from = currentCamera();
       saveVisit();
-      if (!flow) {
+      if (origin === "explorer" && !flow) {
+        beforeFocus = undefined;
+        movement = undefined;
+        const path = parentPath(node.path);
+        if (folder?.repository !== repository || folder.path !== path) camera = undefined;
+        folder = { repository, path };
+      } else if (!flow) {
         rememberFocus();
         movement = undefined;
         camera = from;
       }
       pulseStart = undefined;
       if (flow?.layout === "hierarchy") folder = { repository, path: parentPath(node.path) };
-      selection = { repository, node, restoreSource: Boolean(trigger) };
+      selection = { repository, node };
       render();
-      onSelect(selection, trigger);
-      if (!flow) moveToFocus(from);
+      onSelect(selection);
+      if (!flow && origin === "focus") moveToFocus(from);
       recordVisit();
       return true;
     },
@@ -1572,8 +1578,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         const node = entry(selection?.repository)?.graph?.nodes.find(item => item.id === selection?.node.id);
         const shown = (flow.presentation ?? flow).nodes.some(item =>
           item.repository === selection?.repository && item.node.id === node?.id);
-        const scopedFile = selection && node?.kind === "file" && flowTrees.get(selection.repository)
-          ?.get(parentPath(node.path))?.files.some(file => file.id === node.id);
+        const scopedFile = selection && node?.kind === "file" && flowIncludesFile(flow, selection.repository, node.path);
         if (selection && node && (shown || scopedFile)) selection.node = node;
         else selection = undefined;
       } else {
