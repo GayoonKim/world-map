@@ -3663,10 +3663,32 @@ test("탐색기에서 연 파일이 원문 창에 가려질 때만 지도를 옮
 
   const leftmost = positions.reduce((a, b) => a.left < b.left ? a : b);
   const rightmost = positions.reduce((a, b) => a.left > b.left ? a : b);
+  const switchFiles = async (action, dy) => {
+    await read(leftmost);
+    await action();
+    const replaced = await read(rightmost);
+    assert.ok(replaced.left >= replaced.edge && replaced.right <= 1440, JSON.stringify(replaced));
+    assert.equal(await map.evaluate(node => new DOMMatrix(getComputedStyle(node).transform).f), dy);
+    await close();
+  };
+  await switchFiles(async () => {}, 0);
+  await switchFiles(() => page.locator("#map-stage").press("ArrowDown"), -50);
+  await switchFiles(async () => {
+    await page.mouse.move(1130, 600);
+    await page.mouse.down();
+    await page.mouse.move(1130, 560, { steps: 4 });
+    await page.mouse.up();
+  }, -40);
+  await switchFiles(async () => {
+    await page.keyboard.press("Escape");
+    await page.locator("#map-back").click();
+  }, 0);
   await read(leftmost);
-  const replaced = await read(rightmost);
-  assert.ok(replaced.left >= replaced.edge && replaced.right <= 1440, JSON.stringify(replaced));
-  assert.equal(await camera(), initial);
+  await page.mouse.move(992, 470);
+  await page.mouse.wheel(0, -36);
+  await page.waitForFunction(() => new DOMMatrix(getComputedStyle(document.querySelector("#map-nodes")).transform).a > 1);
+  const zoomed = await read(rightmost);
+  assert.ok(zoomed.left >= zoomed.edge && zoomed.right <= 1440, JSON.stringify(zoomed));
   await close();
   await read(leftmost);
   await page.setViewportSize({ width: 1180, height: 770 });
