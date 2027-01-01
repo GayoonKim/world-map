@@ -1678,6 +1678,11 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     const closeSource = page.getByRole("button", { name: "코드 창 닫기" });
     for (const show of [() => showHierarchy(true), showHierarchy, showFlow]) {
       assert.equal((await show()).isError, false);
+      if (show === showFlow) {
+        await marker("sendPhoto").click();
+        await closeSource.press("Escape");
+        assert.equal(await selected.innerText(), "sendPhoto");
+      }
       await clientFile.click();
       await page.locator("#node-source-code").getByText("unrelated", { exact: true }).waitFor();
       assert.equal(await caption.isVisible(), true);
@@ -1685,6 +1690,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
       assert.equal(await page.locator("#node-source-code").textContent(), clientSource);
       await closeSource.click();
       assert.equal(await caption.isVisible(), true);
+      if (show === showFlow) assert.equal(await selected.innerText(), "sendPhoto");
       assert.ok((await labels()).includes("sendPhoto"));
       assert.ok((await relations.allTextContents()).some(row => row.includes("attachPhoto → photo-client / sendPhoto")));
       await exitFlow.click();
@@ -1725,6 +1731,12 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await marker("photo.ts").click();
     await exitFlow.click();
     await expectOverview();
+    const clientName = explorer.getByRole("button", { name: "photo-client", exact: true });
+    await clientName.focus();
+    await writeFile(join(client, "src", "added.ts"), "export function added() {}\n");
+    await clientFiles.getByRole("button", { name: "added.ts", exact: true }).waitFor();
+    await page.keyboard.press("Enter");
+    assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "photo-client");
     t.diagnostic(`Chrome ${browser.version()}에서 앱과 서버의 원문, 흐름 지도 복귀, 1280px 및 520px에서 폴더와 파일 확장을 확인했습니다.`);
   });
 
@@ -3627,6 +3639,22 @@ test("탐색기에서 연 파일이 원문 창에 가려질 때만 지도를 옮
   assert.ok(covered.left >= covered.edge && covered.left - covered.edge <= 8);
   assert.ok(covered.right <= 1440);
 
+  const leftmost = positions.reduce((a, b) => a.left < b.left ? a : b);
+  const rightmost = positions.reduce((a, b) => a.left > b.left ? a : b);
+  await read(leftmost);
+  const replaced = await read(rightmost);
+  assert.ok(replaced.left >= replaced.edge && replaced.right <= 1440, JSON.stringify(replaced));
+  assert.equal(await camera(), initial);
+  await close();
+  await read(leftmost);
+  await page.setViewportSize({ width: 1180, height: 770 });
+  await page.waitForFunction(() => {
+    const label = document.querySelector('#map-nodes [aria-pressed="true"] .map-label');
+    return label.getBoundingClientRect().left >= document.querySelector("#node-source").getBoundingClientRect().right;
+  });
+  await page.setViewportSize({ width: 1440, height: 770 });
+  await close();
+
   let captured, release;
   const started = new Promise(resolve => { captured = resolve; });
   const resume = new Promise(resolve => { release = resolve; });
@@ -3645,6 +3673,11 @@ test("탐색기에서 연 파일이 원문 창에 가려질 때만 지도를 옮
     await page.unrouteAll({ behavior: "wait" });
   }
   assert.match(await source.locator("#node-source-code").textContent(), new RegExp(visible.name.slice(0, -3)));
+  await writeFile(join(repository, "src", "added.ts"), "export function added() {}\n");
+  await explorer.getByRole("button", { name: "added.ts", exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await page.evaluate(() => document.activeElement.textContent), visible.name);
+  await read(visible);
   await rm(join(repository, "src", visible.name));
   await source.waitFor({ state: "hidden" });
   assert.equal(await map.locator('[aria-pressed="true"]').count(), 0);
