@@ -1478,6 +1478,21 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
 
   return {
     openFolder,
+    keepFileVisible(repository: string, id: string, pane: DOMRect): void {
+      if (selection?.repository !== repository || selection.node.id !== id) return;
+      const marker = points.get(pointKey(repository, id));
+      if (!marker) return;
+      const dot = marker.querySelector(".map-dot")!.getBoundingClientRect();
+      const label = marker.querySelector(".map-label")!.getBoundingClientRect();
+      if (!overlapping(pane, dot) && !overlapping(pane, label)) return;
+      // 선택 테두리까지 원문 창 오른쪽에 보이도록 가려진 거리만큼만 옮긴다.
+      const dx = pane.right - Math.min(dot.left, label.left) + 5;
+      if (Math.max(dot.right, label.right) + dx > stage.getBoundingClientRect().right) return;
+      const current = currentCamera();
+      movement = undefined;
+      camera = { ...current, x: current.x + dx };
+      applyCamera();
+    },
     focusNode(repository: string, id: string): void {
       const point = points.get(pointKey(repository, id));
       const bounds = stage.getBoundingClientRect();
@@ -1511,7 +1526,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       recordVisit();
       return true;
     },
-    clear(): void {
+    clear({ resetCamera = false } = {}): void {
       if (!selection && !beforeFocus) return;
       saveVisit();
       pulseStart = undefined;
@@ -1520,6 +1535,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       beforeFocus = undefined;
       ({ folder, selection } = locationFor({ folder, selection: prior?.selection }));
       if (prior) camera = restoreCamera(prior.camera ?? (prior.repositories === repositoryLayoutKey() ? undefined : prior.automatic));
+      else if (resetCamera) camera = undefined;
       render();
       if (prior) {
         const { x, y, scale } = currentCamera();

@@ -3365,6 +3365,12 @@ test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원�
   await close.click();
   assert.equal(await currentPath.textContent(), "UseCases");
   assert.equal(await file.getAttribute("aria-pressed"), "false");
+  await explorer.getByRole("button", { name: "E.swift", exact: true }).press("Enter");
+  await code.getByText("E", { exact: true }).waitFor();
+  assert.equal(await currentPath.textContent(), "Example");
+  await page.keyboard.press("Escape");
+  assert.equal(await currentPath.textContent(), "Example");
+  assert.equal(await map.locator('[aria-pressed="true"]').count(), 0);
   await search.fill("UploadPolicy");
   await search.press("Enter");
   await page.locator("#map-search-results button").filter({ hasText: /^UploadPolicy\.swift/ }).click();
@@ -3560,12 +3566,12 @@ test("탐색기에서 연 파일이 원문 창에 가려질 때만 지도를 옮
   const positions = await map.locator('[data-kind="file"]').evaluateAll(items => items.map(item => {
     const dot = item.querySelector(".map-dot").getBoundingClientRect();
     const label = item.querySelector(".map-label").getBoundingClientRect();
-    return { name: item.dataset.path.split("/").at(-1), left: Math.min(dot.left, label.left), dot: dot.left, right: label.right };
+    return { name: item.dataset.path.split("/").at(-1), left: Math.min(dot.left, label.left), dot: dot.left };
   }));
   const edge = (await page.locator("#map-stage").boundingBox()).x + 8 + 480;
   const hidden = positions.find(item => item.name === "profile.ts" && item.dot < edge);
   const visible = positions.find(item => item.left > edge + 20);
-  const nameOnly = positions.find(item => item.left < item.dot && item.left > edge - 160 + 4);
+  const nameOnly = positions.find(item => item.left < item.dot && item.left > edge - 160 + 4 && item.dot < edge);
   assert.ok(hidden && visible && nameOnly, JSON.stringify({ edge, positions }));
   const read = async item => {
     await explorer.getByRole("button", { name: item.name, exact: true }).click();
@@ -3615,10 +3621,53 @@ test("탐색기에서 연 파일이 원문 창에 가려질 때만 지도를 옮
   await drag(target - clearName.edge);
   await screenshot("name-only");
   const shifted = await map.locator('[aria-pressed="true"] .map-label').boundingBox();
+  assert.equal(Math.round((await source.boundingBox()).width + clearName.edge - 320), target);
   await close(true);
   assert.ok(shifted.x >= target && shifted.x - target <= 8);
   assert.ok(covered.left >= covered.edge && covered.left - covered.edge <= 8);
   assert.ok(covered.right <= 1440);
+
+  let captured, release;
+  const started = new Promise(resolve => { captured = resolve; });
+  const resume = new Promise(resolve => { release = resolve; });
+  await page.route("**/api/node-source?*", async route => {
+    const response = await route.fetch();
+    captured();
+    await resume;
+    await route.fulfill({ response });
+  }, { times: 1 });
+  try {
+    await explorer.getByRole("button", { name: hidden.name, exact: true }).click();
+    await started;
+    await read(visible);
+  } finally {
+    release();
+    await page.unrouteAll({ behavior: "wait" });
+  }
+  assert.match(await source.locator("#node-source-code").textContent(), new RegExp(visible.name.slice(0, -3)));
+  await rm(join(repository, "src", visible.name));
+  await source.waitFor({ state: "hidden" });
+  assert.equal(await map.locator('[aria-pressed="true"]').count(), 0);
+  assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "src");
+
+  await page.setViewportSize({ width: 1440, height: 480 });
+  const sidebar = page.locator("#sidebar");
+  const state = () => sidebar.evaluate(node => ({
+    scroll: node.scrollTop,
+    open: Array.from(node.querySelectorAll("details[open]"), item => item.dataset.path),
+  }));
+  await sidebar.evaluate(node => { node.scrollTop = node.scrollHeight; });
+  const before = await state();
+  assert.ok(before.scroll > 0);
+  await page.locator("#map-folder-path button").first().click();
+  assert.deepEqual(await state(), before);
+  await map.locator('[data-kind="folder"][data-path="src"]').press("Enter");
+  assert.deepEqual(await state(), before);
+  await map.locator('[data-path="src/profile.ts"]').press("Enter");
+  await source.locator("#node-source-code").getByText("profile", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await map.locator('[aria-pressed="true"]').getAttribute("data-path"), "src/profile.ts");
+  assert.deepEqual(await state(), before);
 });
 
 test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에서도 닫을 수 있다", { timeout: 35_000 }, async (t) => {

@@ -146,7 +146,11 @@ const searchSpinner = get("map-search-spinner");
 const searchMessage = get("map-search-message");
 const searchResults = get("map-search-results");
 const nodeSource = get("node-source");
-const sourceWindow = showSourceWindow(nodeSource);
+const sourceWindow = showSourceWindow(nodeSource, () => {
+  if (sourceSelection?.fromExplorer) {
+    worldMap.keepFileVisible(sourceSelection.repository, sourceSelection.node, nodeSource.getBoundingClientRect());
+  }
+});
 const sourceBody = get("node-source-body");
 const sourceSpinner = get("node-source-spinner");
 const sourceMessage = get("node-source-message");
@@ -318,7 +322,7 @@ async function refreshNodeSource(): Promise<void> {
 function dismissNodeSource(): void {
   const clearFile = sourceSelection?.fromExplorer && !activeFlow;
   closeNodeSource(true);
-  if (clearFile) worldMap.clear();
+  if (clearFile) worldMap.clear({ resetCamera: true });
 }
 
 closeSourceButton.addEventListener("click", dismissNodeSource);
