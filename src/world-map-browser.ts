@@ -358,6 +358,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       x: snapshot.x + (overview.width - stage.clientWidth) / 2,
       y: snapshot.y + (overview.height - stage.clientHeight) / 2,
       scale: snapshot.scale,
+      sourceOffset: snapshot.sourceOffset,
     };
   }
 
@@ -461,7 +462,12 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     const ratio = scale / current.scale;
     const origin = anchor ?? (repositoryOverview && !spatialMarkers.length ?
       { x: -stage.clientWidth / 2, y: -stage.clientHeight / 2 } : { x: 0, y: 0 });
-    camera = { x: origin.x + (current.x - origin.x) * ratio, y: origin.y + (current.y - origin.y) * ratio, scale };
+    camera = {
+      x: origin.x + (current.x - origin.x) * ratio,
+      y: origin.y + (current.y - origin.y) * ratio,
+      scale,
+      sourceOffset: (current.sourceOffset ?? 0) * ratio,
+    };
     applyCamera();
   }
 
@@ -751,7 +757,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       if (!offset) return;
       movement = undefined;
       const current = currentCamera();
-      camera = { x: current.x + offset.x, y: current.y + offset.y, scale: current.scale };
+      camera = { ...current, x: current.x + offset.x, y: current.y + offset.y };
       applyCamera();
     }
     event.preventDefault();
@@ -766,7 +772,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
   });
   stage.addEventListener("pointermove", (event) => {
     if (!drag || drag.pointer !== event.pointerId) return;
-    camera = { x: drag.camera.x + event.clientX - drag.x, y: drag.camera.y + event.clientY - drag.y, scale: drag.camera.scale };
+    camera = { ...drag.camera, x: drag.camera.x + event.clientX - drag.x, y: drag.camera.y + event.clientY - drag.y };
     applyCamera();
   });
   stage.addEventListener("lostpointercapture", (event) => {
@@ -787,7 +793,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       button.bottom > bottom ? bottom - button.bottom - 12 : 0;
     if (!offsetX && !offsetY) return;
     const current = currentCamera();
-    camera = { x: current.x + offsetX, y: current.y + offsetY, scale: current.scale };
+    camera = { ...current, x: current.x + offsetX, y: current.y + offsetY };
     applyCamera();
   });
 
