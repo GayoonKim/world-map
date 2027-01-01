@@ -3527,6 +3527,100 @@ test("지도 방문 이력이 폴더와 코드 선택, 카메라를 복원한다
   assert.equal(await current.textContent(), "Domain");
 });
 
+test("탐색기에서 연 파일이 원문 창에 가려질 때만 지도를 옮기고 닫으면 폴더를 복원한다", { timeout: 35_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "photo-client");
+  const names = ["album", "cache", "camera", "chat", "compress", "draft", "history", "message", "network",
+    "permissions", "photo", "profile", "retry", "storage", "upload"];
+  await mkdir(join(repository, "src"), { recursive: true });
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  await Promise.all(names.map(name => writeFile(join(repository, "src", name + ".ts"),
+    `export function ${name}() { return "${name}"; }\n`)));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 770 }, reducedMotion: "reduce" });
+  page.setDefaultTimeout(5_000);
+  await page.goto(server.url);
+  const explorer = page.locator("#directory-list");
+  const map = page.locator("#map-nodes");
+  const source = page.locator("#node-source");
+  const screenshot = async name => {
+    const directory = process.env.WORLDMAP_EXPLORER_QA_DIR;
+    if (directory) await page.screenshot({ path: join(directory, name + ".png") });
+  };
+  await explorer.locator('summary[aria-label="photo-client 목록"]').click();
+  await explorer.locator('summary[aria-label="src 목록"]').click();
+  await explorer.getByRole("button", { name: "src", exact: true }).click();
+  await map.locator('[data-kind="file"]').last().waitFor();
+  const camera = () => map.evaluate(node => getComputedStyle(node).transform);
+  const initial = await camera();
+  const positions = await map.locator('[data-kind="file"]').evaluateAll(items => items.map(item => {
+    const dot = item.querySelector(".map-dot").getBoundingClientRect();
+    const label = item.querySelector(".map-label").getBoundingClientRect();
+    return { name: item.dataset.path.split("/").at(-1), left: Math.min(dot.left, label.left), dot: dot.left, right: label.right };
+  }));
+  const edge = (await page.locator("#map-stage").boundingBox()).x + 8 + 480;
+  const hidden = positions.find(item => item.name === "profile.ts" && item.dot < edge);
+  const visible = positions.find(item => item.left > edge + 20);
+  const nameOnly = positions.find(item => item.left < item.dot && item.left > edge - 160 + 4);
+  assert.ok(hidden && visible && nameOnly, JSON.stringify({ edge, positions }));
+  const read = async item => {
+    await explorer.getByRole("button", { name: item.name, exact: true }).click();
+    await source.locator("#node-source-code").getByText(item.name.slice(0, -3), { exact: true }).waitFor();
+    const marker = map.locator('[aria-pressed="true"]');
+    assert.equal(await marker.getAttribute("data-path"), "src/" + item.name);
+    return marker.evaluate(node => {
+      const dot = node.querySelector(".map-dot").getBoundingClientRect();
+      const label = node.querySelector(".map-label").getBoundingClientRect();
+      const window = document.querySelector("#node-source").getBoundingClientRect();
+      return { left: Math.min(dot.left, label.left), right: Math.max(dot.right, label.right), edge: window.right };
+    });
+  };
+  const close = async (escape = false) => {
+    if (escape) await page.keyboard.press("Escape");
+    else await page.getByRole("button", { name: "코드 창 닫기" }).click();
+    assert.equal(await source.isVisible(), false);
+    assert.equal(await map.locator('[aria-pressed="true"]').count(), 0);
+    assert.equal(await camera(), initial);
+    assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "src");
+  };
+  const resize = page.locator("#resize-node-source");
+  const drag = async dx => {
+    const handle = await resize.boundingBox();
+    await page.mouse.move(handle.x + handle.width / 2, handle.y + 32);
+    await page.mouse.down();
+    await page.mouse.move(handle.x + handle.width / 2 + dx, handle.y + 32);
+    await page.mouse.up();
+  };
+  await screenshot("folder");
+  const clear = await read(visible);
+  assert.ok(clear.left >= clear.edge);
+  assert.equal(await camera(), initial);
+  await screenshot("visible");
+  await close();
+  const covered = await read(hidden);
+  await screenshot("covered");
+  await close();
+  await screenshot("closed");
+  await read(visible);
+  await drag(-160);
+  await close();
+  const clearName = await read(nameOnly);
+  assert.ok(clearName.left >= clearName.edge);
+  assert.equal(await camera(), initial);
+  const target = Math.round((nameOnly.dot + nameOnly.left) / 2);
+  await drag(target - clearName.edge);
+  await screenshot("name-only");
+  const shifted = await map.locator('[aria-pressed="true"] .map-label').boundingBox();
+  await close(true);
+  assert.ok(shifted.x >= target && shifted.x - target <= 8);
+  assert.ok(covered.left >= covered.edge && covered.left - covered.edge <= 8);
+  assert.ok(covered.right <= 1440);
+});
+
 test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에서도 닫을 수 있다", { timeout: 35_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const examples = new Map();
