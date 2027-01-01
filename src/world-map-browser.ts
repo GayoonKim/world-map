@@ -1477,6 +1477,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
   }
 
   return {
+    openFolder,
     focusNode(repository: string, id: string): void {
       const point = points.get(pointKey(repository, id));
       const bounds = stage.getBoundingClientRect();

@@ -463,19 +463,22 @@ function showAnalysis(repository: RepositoryState | null, hasGraph: boolean): vo
   notice.hidden = message === "";
 }
 
-function renderFileTree(graph: Graph, addFolder: (name: string, path: string) => HTMLDetailsElement,
+function openExplorerFolder(repository: string, path: string): void {
+  const entry = view.repositories.find(item => item.repository.id === repository);
+  if (!entry || (path && (!entry.graph || !fileTree(entry.graph).has(path)))) return;
+  if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
+  setSearchRepository(repository);
+  if (activeFlow) leaveFlow();
+  if (entry.graph) worldMap.openFolder({ repository, path });
+}
+
+function renderFileTree(graph: Graph, addFolder: (name: string, path: string, children: DocumentFragment) => HTMLLIElement,
   openFile: (file: CodeNode, trigger: HTMLButtonElement) => void): DocumentFragment {
   const root = fileTree(graph).get("")!;
   function render(folder: typeof root): DocumentFragment {
     const entries = document.createDocumentFragment();
     for (const child of folder.folders.values()) {
-      const entry = document.createElement("li");
-      const details = addFolder(child.name, child.path);
-      const children = document.createElement("ul");
-      children.append(render(child));
-      details.append(children);
-      entry.append(details);
-      entries.append(entry);
+      entries.append(addFolder(child.name, child.path, render(child)));
     }
     for (const file of folder.files) {
       const entry = document.createElement("li");
@@ -502,40 +505,40 @@ function drawExplorers(names: Map<string, string>): void {
   const fingerprint = JSON.stringify(repos.map(({ repository, paths }) => [repository.id, names.get(repository.id), paths]));
   if (fingerprint === renderedFiles) return;
   const previous = new Map(Array.from(list.querySelectorAll<HTMLDetailsElement>("details"), folder => [folder.dataset.path, folder.open]));
-  const focused = list.contains(document.activeElement)
-    ? document.activeElement?.closest<HTMLDetailsElement>("details")?.dataset.path : undefined;
+  const focused = list.contains(document.activeElement) ? document.activeElement : null;
+  const focusedPath = focused?.closest(".explorer-folder")?.querySelector("details")?.dataset.path;
+  const focusedControl = focused?.matches(".explorer-folder-name") ? ".explorer-folder-name" : "summary";
   renderedFiles = fingerprint;
   list.replaceChildren(...repos.map(({ repository, graph, paths }) => {
-    const addFolder = (name: string, path: string) => {
+    const addFolder = (name: string, path: string, children: DocumentFragment) => {
+      const item = document.createElement("li");
+      item.className = "explorer-folder";
       const folder = document.createElement("details");
       folder.dataset.path = JSON.stringify([repository.id, path]);
       folder.open = previous.get(folder.dataset.path) ?? false;
-      const heading = document.createElement("summary");
+      const toggle = document.createElement("summary");
+      toggle.setAttribute("aria-label", `${name} 목록`);
+      const heading = document.createElement("button");
+      heading.type = "button";
+      heading.className = "explorer-folder-name";
       heading.textContent = name;
       heading.title = path || repository.path;
-      folder.append(heading);
-      return folder;
-    };
-    const item = document.createElement("li");
-    const folder = addFolder(names.get(repository.id)!, "");
-    const heading = folder.querySelector("summary")!;
-    heading.dataset.searchRepository = repository.id;
-    heading.addEventListener("click", () => {
-      setSearchRepository(repository.id);
-      if (get("base-map").hidden) get<HTMLButtonElement>("show-base-map").click();
-    });
-    if (graph && paths.length) {
+      if (!path) heading.dataset.searchRepository = repository.id;
+      heading.addEventListener("click", () => openExplorerFolder(repository.id, path));
       const files = document.createElement("ul");
-      files.append(renderFileTree(graph, addFolder, (file, trigger) => {
-        if (revealMapNode(repository.id, file.id)) openNodeSource(repository.id, file, trigger);
-      }));
-      folder.append(files);
-    }
-    item.append(folder);
-    return item;
+      files.append(children);
+      folder.append(toggle, files);
+      item.append(folder, heading);
+      return item;
+    };
+    const children = graph && paths.length ? renderFileTree(graph, addFolder, (file, trigger) => {
+      setSearchRepository(repository.id);
+      if (revealMapNode(repository.id, file.id)) openNodeSource(repository.id, file, trigger);
+    }) : document.createDocumentFragment();
+    return addFolder(names.get(repository.id)!, "", children);
   }));
-  if (focused) Array.from(list.querySelectorAll<HTMLDetailsElement>("details"))
-    .find(folder => folder.dataset.path === focused)?.querySelector("summary")?.focus({ preventScroll: true });
+  if (focusedPath) Array.from(list.querySelectorAll<HTMLDetailsElement>("details"))
+    .find(folder => folder.dataset.path === focusedPath)?.parentElement?.querySelector<HTMLElement>(focusedControl)?.focus({ preventScroll: true });
 }
 
 function currentRepository(): GroupView["repositories"][number] | undefined {
@@ -612,9 +615,9 @@ async function refresh(): Promise<void> {
 }
 
 clearMap.addEventListener("click", () => {
-  if (activeFlow) {
-    leaveFlow();
-    get("map-stage").focus({ preventScroll: true });
+  if (activeFlow || graphSection.dataset.hasMapFocus === "true") {
+    if (activeFlow) leaveFlow();
+    worldMap.openFolder();
   } else worldMap.clear();
 });
 

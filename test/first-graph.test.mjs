@@ -1637,12 +1637,46 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await exitFlow.click();
     await expectOverview();
     await page.setViewportSize({ width: 1280, height: 850 });
+    const explorer = page.getByRole("tabpanel", { name: "파일 탐색기" });
+    const backendName = explorer.getByRole("button", { name: "photo-backend", exact: true });
+    const backendToggle = explorer.locator('summary[aria-label="photo-backend 목록"]');
+    const backendFiles = backendName.locator("..");
+    const searchScope = page.locator("#map-search-scope");
+    const sidebarState = () => page.locator("#sidebar").evaluate(node => ({
+      scroll: node.scrollTop,
+      open: Array.from(node.querySelectorAll("#directory-list details[open]"), item => item.dataset.path),
+    }));
+    await explorer.getByRole("button", { name: "photo-client", exact: true }).click();
+    assert.equal((await showHierarchy()).isError, false);
+    await backendToggle.click();
+    await backendToggle.press("Space");
+    assert.equal(await backendFiles.getByText("src", { exact: true }).isVisible(), false);
+    await backendToggle.press("Enter");
+    assert.equal(await backendFiles.getByText("src", { exact: true }).isVisible(), true);
+    assert.equal(await searchScope.innerText(), "photo-client");
+    assert.equal(await caption.isVisible(), true);
+    await backendFiles.getByRole("button", { name: "src", exact: true }).click();
+    assert.equal(await caption.isVisible(), false);
+    assert.equal(await searchScope.innerText(), "photo-backend");
+    assert.deepEqual(await labels(), ["photo.ts", "routes.ts"]);
+    assert.equal((await showHierarchy()).isError, false);
+    await backendName.press("Enter");
+    assert.equal(await caption.isVisible(), false);
+    assert.deepEqual(await labels(), ["src"]);
+    assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "photo-backend");
+    assert.equal(await backendFiles.getByText("src", { exact: true }).isVisible(), true);
+    await page.locator("#map-folder-path button").first().click();
+    await expectOverview();
+    const initialSidebar = await sidebarState();
     await expectSource("Other.swift", /other-code \/ Other\.swift:1/, "struct Other");
     await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
-    await page.locator('summary[data-search-repository="photo-client"]').click();
+    assert.deepEqual(await sidebarState(), initialSidebar);
+    await page.locator('[data-search-repository="photo-client"]').click();
     const search = page.getByRole("searchbox", { name: "기능 검색" });
     await search.fill("attachPhoto");
+    const request = page.waitForRequest(req => new URL(req.url()).pathname === "/api/search");
     await search.press("Enter");
+    assert.equal(new URL((await request).url()).searchParams.get("repository"), "photo-client");
     await page.locator("#map-search-results button").filter({ hasText: /^attachPhoto/ }).click();
     await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
     await search.fill("");
@@ -2748,9 +2782,9 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   await photoRoute.waitFor({ state: "attached" });
   verify(await group(), "/photos", true);
   assert.deepEqual(await map.getByRole("heading").allTextContents(), ["사진 웹", "미디어 서버"]);
-  const folders = page.locator("#directory-list > li > details > summary");
+  const folders = page.locator("#directory-list > li > button");
   assert.deepEqual(await folders.allTextContents(), ["사진 웹", "미디어 서버"]);
-  await folders.filter({ hasText: "미디어 서버" }).click();
+  await page.locator('#directory-list summary[aria-label="미디어 서버 목록"]').click();
   assert.ok(await page.locator("#directory-list").getByText("server.ts", { exact: true }).isVisible());
 
   await atomicSave(route, source + "app.get(");
@@ -2788,7 +2822,7 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
     return { padding, fontSize, fontWeight, borderTopWidth, backgroundColor, icon };
   });
   await page.locator("#files-tab").hover();
-  const fileFolderStyle = await rowStyle(page.locator("#directory-list summary").filter({ hasText: "미디어 서버" }));
+  const fileFolderStyle = await rowStyle(folders.filter({ hasText: "미디어 서버" }));
   const fileRowStyle = await rowStyle(page.locator("#directory-list").getByText("server.ts", { exact: true }));
   await showTasks(page);
   const phaseFolders = taskFolders(page, task.title);
@@ -3276,8 +3310,14 @@ test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원�
   const explorer = page.getByRole("tabpanel", { name: "파일 탐색기" });
   for (const path of [join(root, "Example"), "App", "App/Features", "App/Features/Chat", "App/Features/Chat/Domain",
     "App/Features/Chat/Domain/UseCases"]) {
-    await explorer.locator("summary").and(explorer.getByTitle(path, { exact: true })).click();
+    await explorer.getByTitle(path, { exact: true }).locator("..").locator(":scope > details > summary").click();
   }
+  assert.equal(await search.isEnabled(), false);
+  await explorer.getByTitle("App/Features/Chat", { exact: true }).click();
+  assert.equal(await currentPath.textContent(), "Chat");
+  assert.equal(await page.locator("#map-search-scope").innerText(), "Example");
+  assert.equal(await explorer.getByRole("button", { name: "UploadPolicy.swift", exact: true }).isVisible(), true);
+  await explorer.getByTitle("App/Features/Chat/Domain/UseCases", { exact: true }).press("Enter");
   await explorer.getByRole("button", { name: "UploadPolicy.swift", exact: true }).click();
   await code.locator(".token.keyword").first().waitFor();
   assert.equal(await code.textContent(), source);
@@ -3486,7 +3526,7 @@ test("지도 코드 창을 고정하고 너비를 조절하며 좁은 지도에�
 
   await album.waitFor();
   const explorer = page.getByRole("tabpanel", { name: "파일 탐색기" });
-  await explorer.getByText("사진 예제", { exact: true }).click();
+  await explorer.locator('summary[aria-label="사진 예제 목록"]').click();
   const file = explorer.getByRole("button", { name: "Photos.swift", exact: true });
   const mapBounds = await stage.boundingBox();
   await file.click();
@@ -3770,7 +3810,7 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
   const callerFile = explorer.getByText(basename(callerPath), { exact: true });
   assert.equal(await callerFile.isVisible(), false);
   for (const name of dirname(callerPath).split("/")) {
-    await explorer.locator("summary").getByText(name, { exact: true }).click();
+    await explorer.locator(`summary[aria-label="${name} 목록"]`).click();
   }
   assert.equal(await callerFile.getAttribute("title"), callerPath);
   await callerFile.waitFor();
@@ -4929,6 +4969,7 @@ test("범위 검증: TSX 파일과 직접 호출 탐색, 원문, 같은 탭 갱�
   });
   await page.goto(server.url);
   await page.locator("[data-search-repository]").filter({ hasText: /^frontend$/ }).click();
+  await page.locator('#directory-list summary[aria-label="frontend 목록"]').click();
   const dialog = page.getByRole("dialog", { name: "코드 원문" });
   const code = dialog.locator("#node-source-code");
   const files = page.locator("#directory-list");
