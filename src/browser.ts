@@ -146,11 +146,7 @@ const searchSpinner = get("map-search-spinner");
 const searchMessage = get("map-search-message");
 const searchResults = get("map-search-results");
 const nodeSource = get("node-source");
-const sourceWindow = showSourceWindow(nodeSource, () => {
-  if (sourceSelection?.fromExplorer) {
-    worldMap.keepFileVisible(sourceSelection.repository, sourceSelection.node, nodeSource.getBoundingClientRect());
-  }
-});
+const sourceWindow = showSourceWindow(nodeSource, keepExplorerFileVisible);
 const sourceBody = get("node-source-body");
 const sourceSpinner = get("node-source-spinner");
 const sourceMessage = get("node-source-message");
@@ -178,7 +174,13 @@ const worldMap = showWorldMap((selection, trigger, restored) => {
       sourceSelection.context.id !== selection.node.id || sourceSelection.evidence !== selection.evidence)) {
     closeNodeSource(nodeSource.contains(document.activeElement));
   }
-});
+}, keepExplorerFileVisible);
+
+function keepExplorerFileVisible(): void {
+  if (sourceSelection?.fromExplorer) {
+    worldMap.keepFileVisible(sourceSelection.repository, sourceSelection.node, nodeSource.getBoundingClientRect());
+  }
+}
 
 async function graphFetch(path: string, init?: RequestInit): Promise<Response> {
   const headers = new Headers(init?.headers);
@@ -232,7 +234,7 @@ function closeNodeSource(restoreFocus: boolean): void {
   sourceMessage.textContent = "";
   clearNodeSourceText();
   if (restoreFocus) {
-    if (previous.trigger?.isConnected) previous.trigger.focus({ preventScroll: true });
+    if (previous.trigger?.isConnected && previous.trigger.getClientRects().length) previous.trigger.focus({ preventScroll: true });
     else worldMap.focusNode(previous.repository, previous.context.id);
   }
 }
@@ -492,8 +494,8 @@ function openExplorerFolder(repository: string, path: string): void {
   if (entry.graph) worldMap.openFolder({ repository, path });
 }
 
-function renderFileTree(graph: Graph, addFolder: (name: string, path: string, children: DocumentFragment) => HTMLLIElement,
-  openFile: (file: CodeNode, trigger: HTMLButtonElement) => void): DocumentFragment {
+function renderFileTree(repository: string, graph: Graph,
+  addFolder: (name: string, path: string, children: DocumentFragment) => HTMLLIElement): DocumentFragment {
   const root = fileTree(graph).get("")!;
   function render(folder: typeof root): DocumentFragment {
     const entries = document.createDocumentFragment();
@@ -508,7 +510,10 @@ function renderFileTree(graph: Graph, addFolder: (name: string, path: string, ch
       label.textContent = file.path.split("/").at(-1)!;
       label.title = file.path;
       label.setAttribute("aria-haspopup", "dialog");
-      label.addEventListener("click", () => openFile(file, label));
+      label.addEventListener("click", () => openExplorerFile(repository, file.path, label));
+      if (sourceSelection?.fromExplorer && sourceSelection.repository === repository && sourceSelection.context.path === file.path) {
+        sourceSelection.trigger = label;
+      }
       entry.append(label);
       entries.append(entry);
     }
@@ -527,7 +532,7 @@ function drawExplorers(names: Map<string, string>): void {
   const previous = new Map(Array.from(list.querySelectorAll<HTMLDetailsElement>("details"), folder => [folder.dataset.path, folder.open]));
   const focused = list.contains(document.activeElement) ? document.activeElement : null;
   const focusedPath = focused?.closest(".explorer-folder")?.querySelector("details")?.dataset.path;
-  const focusedControl = focused?.matches(".explorer-folder-name") ? ".explorer-folder-name" : "summary";
+  const focusedControl = focused?.matches(".explorer-folder-name") ? ":scope > .explorer-folder-name" : "summary";
   renderedFiles = fingerprint;
   list.replaceChildren(...repos.map(({ repository, graph, paths }) => {
     const addFolder = (name: string, path: string, children: DocumentFragment) => {
@@ -551,8 +556,7 @@ function drawExplorers(names: Map<string, string>): void {
       item.append(folder, heading);
       return item;
     };
-    const children = graph && paths.length ? renderFileTree(graph, addFolder,
-      (file, trigger) => openExplorerFile(repository.id, file.path, trigger)) : document.createDocumentFragment();
+    const children = graph && paths.length ? renderFileTree(repository.id, graph, addFolder) : document.createDocumentFragment();
     return addFolder(names.get(repository.id)!, "", children);
   }));
   if (focusedPath) Array.from(list.querySelectorAll<HTMLDetailsElement>("details"))
