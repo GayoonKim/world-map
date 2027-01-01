@@ -162,11 +162,12 @@ type SourceSelection = {
   review?: SourceLocation; evidence?: MapCallEvidence; fromExplorer?: boolean;
 };
 let sourceSelection: SourceSelection | undefined;
-const worldMap = showWorldMap((selection, trigger, restored) => {
+const worldMap = showWorldMap((selection, trigger, reason) => {
   const focused = get("world-map").dataset.hasMapFocus === "true";
   clearMap.hidden = !selection && !focused && !activeFlow;
   clearMap.textContent = focused || activeFlow ? "전체 지도 보기" : "선택 해제";
-  if (selection && (trigger || restored && selection.restoreSource)) {
+  if (reason === "refresh" && activeFlow && sourceSelection?.fromExplorer) return;
+  if (selection && (trigger || reason === "history" && selection.restoreSource)) {
     openNodeSource(selection.repository, selection.evidence?.node ?? selection.node, trigger,
       { evidence: selection.evidence, context: selection.node });
   }
@@ -589,8 +590,12 @@ function showView(): void {
       const graph = activeFlow.followUpDelivery
         ? focusFlowOverview(base, resolveFlowGraph(view, activeFlow.followUpDelivery)) ?? base
         : base;
-      if (graph.nodes.length) activeFlow = { ...activeFlow, graph, publications };
-      else {
+      if (graph.nodes.length) {
+        activeFlow = { ...activeFlow, graph, publications };
+        if (sourceSelection?.fromExplorer && !flowIncludesFile(graph, sourceSelection.repository, sourceSelection.context.path)) {
+          closeNodeSource(nodeSource.contains(document.activeElement));
+        }
+      } else {
         activeFlow = undefined;
         closeNodeSource(false);
       }

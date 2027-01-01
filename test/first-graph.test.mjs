@@ -3676,11 +3676,13 @@ test("탐색기에서 연 파일이 원문 창에 가려질 때만 지도를 옮
       label.getBoundingClientRect().left >= document.querySelector("#node-source").getBoundingClientRect().right;
   });
   await page.setViewportSize({ width: 1440, height: 770 });
-  await page.waitForFunction(() => {
-    const label = document.querySelector('#map-nodes [aria-pressed="true"] .map-label');
-    return label.getBoundingClientRect().left > document.querySelector("#node-source").getBoundingClientRect().right + 10;
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const next = await map.locator('[data-kind="file"]').evaluateAll(items => {
+    const right = item => item.querySelector(".map-dot").getBoundingClientRect().right;
+    const target = items.reduce((a, b) => right(a) > right(b) ? a : b);
+    return { name: target.dataset.path.split("/").at(-1) };
   });
-  const afterResize = await read(hidden);
+  const afterResize = await read(next);
   assert.ok(afterResize.left >= afterResize.edge && afterResize.right <= 1440, JSON.stringify(afterResize));
   await close();
 

@@ -43,6 +43,7 @@ interface SpatialMarker {
 
 interface Camera extends Point {
   scale: number;
+  sourceOffset?: number;
 }
 
 type RepositoryOverview = "wide" | "narrow";
@@ -219,7 +220,7 @@ function mapLabel(text: string): HTMLSpanElement {
   return label;
 }
 
-export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrigger, restored?: boolean) => void,
+export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrigger, reason?: "history" | "refresh") => void,
   onResize: () => void) {
   const map = get("world-map");
   const stage = get("map-stage");
@@ -272,8 +273,6 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
   let spatialLayout: { key: string; positions: Map<string, MapPlacement> } | undefined;
   let frame = 0;
   let camera: Camera | undefined;
-  // 원문을 교체할 때 사용자 조작으로 바뀐 카메라는 유지하고 직전 창의 보정만 되돌린다.
-  let sourcePan: { before?: Camera; adjusted: Camera } | undefined;
   let movement: { from: Camera; to?: Camera; start: number } | undefined;
   let drag: { pointer: number; x: number; y: number; camera: Camera } | undefined;
 
@@ -874,7 +873,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
     camera = from;
     render();
     animateCamera(from, keepSelectionInFrame(unchanged ? restoreCamera(visit.camera) : undefined));
-    onSelect(selection, undefined, true);
+    onSelect(selection, undefined, "history");
     updateHistoryControls();
   }
 
@@ -1494,9 +1493,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       if (Math.max(dot.right, label.right) + dx > stage.getBoundingClientRect().right) return;
       const current = currentCamera();
       movement = undefined;
-      const before = sourcePan && camera === sourcePan.adjusted ? sourcePan.before : camera;
-      camera = { ...current, x: current.x + dx };
-      sourcePan = { before, adjusted: camera };
+      camera = { ...current, x: current.x + dx, sourceOffset: (current.sourceOffset ?? 0) + dx };
       applyCamera();
     },
     focusNode(repository: string, id: string): void {
@@ -1517,8 +1514,10 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       }
       const from = currentCamera();
       saveVisit();
-      if (origin === "explorer" && sourcePan && camera === sourcePan.adjusted) camera = sourcePan.before;
-      sourcePan = undefined;
+      // 화면 크기가 바뀌어도 이전 원문 창 때문에 이동한 거리만 되돌린다.
+      if (origin === "explorer" && camera?.sourceOffset) {
+        camera = { x: camera.x - camera.sourceOffset, y: camera.y, scale: camera.scale };
+      }
       if (origin === "explorer" && !flow) {
         beforeFocus = undefined;
         movement = undefined;
@@ -1549,7 +1548,6 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
       ({ folder, selection } = locationFor({ folder, selection: prior?.selection }));
       if (prior) camera = restoreCamera(prior.camera ?? (prior.repositories === repositoryLayoutKey() ? undefined : prior.automatic));
       else if (resetCamera) camera = undefined;
-      sourcePan = undefined;
       render();
       if (prior) {
         const { x, y, scale } = currentCamera();
@@ -1626,7 +1624,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: MapTrig
         applyCamera();
       }
       updateHistoryControls();
-      if (flowChanged || selection !== previousSelection) onSelect(selection);
+      if (flowChanged || selection !== previousSelection) onSelect(selection, undefined, "refresh");
     },
   };
 }
