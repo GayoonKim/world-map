@@ -1580,9 +1580,17 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     assert.equal((await showFlow()).isError, false);
     await title(flowName).waitFor();
     await expectSource("receivePhoto", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
+    await page.keyboard.press("Escape");
+    const tree = page.locator('[data-search-repository="photo-client"]').locator("..");
+    await page.getByRole("tab", { name: "파일 탐색기" }).click();
+    await tree.locator('summary[aria-label="photo-client 목록"]').click();
+    await tree.locator('summary[aria-label="src 목록"]').click();
+    await tree.getByRole("button", { name: "photo.ts", exact: true }).click();
+    await source.locator("#node-source-code").getByText("unrelated", { exact: true }).waitFor();
     await writeFile(backendFile, backendSource.replaceAll("receivePhoto", "receiveNew"));
     await page.locator("#map-flow-boundary").waitFor();
-    assert.equal(await source.isVisible(), false);
+    assert.equal(await source.isVisible(), true);
+    assert.equal(await source.locator("#node-source-code").textContent(), clientSource);
     assert.deepEqual(await labels(), ["attachPhoto", "handleFailure", "retryPhoto", "sendPhoto"]);
     await page.reload();
     await page.getByRole("region", { name: "photo-backend", exact: true })
@@ -1737,6 +1745,20 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     await clientFiles.getByRole("button", { name: "added.ts", exact: true }).waitFor();
     await page.keyboard.press("Enter");
     assert.equal(await page.locator("#map-folder-path [aria-current]").innerText(), "photo-client");
+    const published = page.waitForResponse(async response => response.url().endsWith("/api/group") && response.ok() &&
+      (await response.json()).repositories.some(entry => entry.repository.id === "photo-backend" &&
+        entry.graph?.nodes.some(node => node.label === "receivePhoto")));
+    await atomicSave(backendFile, backendSource);
+    await published;
+    assert.equal((await showFlow()).isError, false);
+    await marker("receivePhoto").waitFor();
+    await backendFiles.getByRole("button", { name: "routes.ts", exact: true }).click();
+    await page.locator("#node-source-code").getByText("receivePhoto", { exact: true }).first().waitFor();
+    await atomicSave(backendFile, backendSource.replaceAll("receivePhoto", "receiveNew"));
+    await page.locator("#map-flow-boundary").waitFor();
+    await source.waitFor({ state: "hidden" });
+    assert.equal(await caption.isVisible(), true);
+    assert.ok((await labels()).includes("sendPhoto"));
     t.diagnostic(`Chrome ${browser.version()}에서 앱과 서버의 원문, 흐름 지도 복귀, 1280px 및 520px에서 폴더와 파일 확장을 확인했습니다.`);
   });
 
@@ -3650,9 +3672,16 @@ test("탐색기에서 연 파일이 원문 창에 가려질 때만 지도를 옮
   await page.setViewportSize({ width: 1180, height: 770 });
   await page.waitForFunction(() => {
     const label = document.querySelector('#map-nodes [aria-pressed="true"] .map-label');
-    return label.getBoundingClientRect().left >= document.querySelector("#node-source").getBoundingClientRect().right;
+    return document.querySelector("#map-stage").getBoundingClientRect().right === 1180 &&
+      label.getBoundingClientRect().left >= document.querySelector("#node-source").getBoundingClientRect().right;
   });
   await page.setViewportSize({ width: 1440, height: 770 });
+  await page.waitForFunction(() => {
+    const label = document.querySelector('#map-nodes [aria-pressed="true"] .map-label');
+    return label.getBoundingClientRect().left > document.querySelector("#node-source").getBoundingClientRect().right + 10;
+  });
+  const afterResize = await read(hidden);
+  assert.ok(afterResize.left >= afterResize.edge && afterResize.right <= 1440, JSON.stringify(afterResize));
   await close();
 
   let captured, release;
