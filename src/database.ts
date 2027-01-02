@@ -213,8 +213,9 @@ export async function writeGraph(
 
 const codeById = "MATCH (n:Code {id: $id}) RETURN n.id AS id, n.kind AS kind, n.label AS label, n.path AS path, n.line AS line";
 
-export async function readPublishedSource(path: string, id: string): Promise<{
+export async function readPublishedSource(path: string, id: string, includeFunctions = false): Promise<{
   node: CodeNode; digest: string; previousRulePaths: string[]; unresolvedSites?: UnresolvedCallSite[];
+  functions?: CodeNode[];
 } | undefined> {
   const db = new Database(path, undefined, undefined, true);
   const connection = new DatabaseConnection(db);
@@ -228,7 +229,15 @@ export async function readPublishedSource(path: string, id: string): Promise<{
     const [file] = await consume(await connection.execute(query, { path: node.path }), rows => rows.getAll());
     if (!file) return;
     const { digest, unresolvedSites } = JSON.parse(String(file.facts)) as Pick<SwiftFileFacts, "digest" | "unresolvedSites">;
-    return { node, digest, previousRulePaths: await analysisRulePaths(connection),
+    let functions: CodeNode[] | undefined;
+    if (includeFunctions && node.kind !== "function") {
+      const query = await connection.prepare(
+        "MATCH (n:Code {path: $path, kind: 'function'}) RETURN n.id AS id, n.label AS label, n.line AS line ORDER BY n.line DESC");
+      const rows = await consume(await connection.execute(query, { path: node.path }), result => result.getAll());
+      functions = rows.map(row => ({ id: String(row.id), label: String(row.label), path: node.path,
+        kind: "function", line: Number(row.line) }));
+    }
+    return { node, digest, functions, previousRulePaths: await analysisRulePaths(connection),
       unresolvedSites: node.kind === "function" ? unresolvedSites?.filter(site => site.caller === id) : undefined };
   } finally {
     await db.close();

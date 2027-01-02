@@ -1,10 +1,13 @@
 import { basename } from "node:path";
 import { createHash } from "node:crypto";
-import { assertCopyBasis, readPublishedSource, readGraph, readSourceSnapshot, readSwiftRulePaths, writeGraph, type SourceSnapshot } from "./database.js";
+import { assertCopyBasis, readGraph, readSourceSnapshot, readSwiftRulePaths, writeGraph, type SourceSnapshot } from "./database.js";
+import { readPublishedNode } from "./published-source.js";
+import { analyzeEvidence } from "./connections.js";
+import { lstat } from "node:fs/promises";
 import { prepareReplica } from "./replica.js";
-import { discoverSources, isAnalyzedSource, isScriptSource, isTypeScriptSource, readScopedSource, readSource } from "./sources.js";
-import { collectSwiftFacts, readSwiftDeclaration, resolveSwiftGraph, swiftAnalysisVersion } from "./swift.js";
-import type { AnalysisRequest, AnalysisResult, Graph, PublishedSource, UnresolvedCallSite } from "./graph.js";
+import { discoverSources, isAnalyzedSource, isScriptSource, isTypeScriptSource, readSource } from "./sources.js";
+import { collectSwiftFacts, resolveSwiftGraph, swiftAnalysisVersion } from "./swift.js";
+import type { AnalysisRequest, AnalysisResult, Graph, UnresolvedCallSite } from "./graph.js";
 
 const httpFileId = (path: string) => "http-file:" + path;
 
@@ -15,21 +18,6 @@ function resolveGraph(snapshot: SourceSnapshot): Graph & { unresolvedSites: Unre
     graph.nodes.push({ id: httpFileId(file.path), kind: "file", label: basename(file.path), path: file.path, line: 1 });
   }
   return graph;
-}
-
-async function readNodeSource(request: Extract<AnalysisRequest, { mode: "source" }>): Promise<
-  Omit<PublishedSource, "publication" | "node"> | "missing" | null
-> {
-  const published = await readPublishedSource(request.databasePath, request.target);
-  if (!published?.digest) return "missing";
-  const { node, digest, previousRulePaths } = published;
-  const { source } = await readScopedSource(request.sourcePath, node.path, previousRulePaths, request.rootIdentity);
-  if (createHash("sha256").update(source).digest("hex") !== digest) return null;
-  if (node.kind === "file") return { path: node.path, line: 1, text: source };
-  const declaration = isScriptSource(node.path)
-    ? (await import("./typescript.js")).readScriptDeclaration(source, node)
-    : await readSwiftDeclaration(source, node);
-  return declaration ? { path: node.path, ...declaration, unresolvedSites: published.unresolvedSites } : "missing";
 }
 
 async function assembleGraph(
@@ -79,7 +67,8 @@ process.once("message", async (request: AnalysisRequest) => {
   let result: AnalysisResult;
   try {
     if (request.mode === "source") {
-      const source = await readNodeSource(request);
+      const result = await readPublishedNode(request);
+      const source = result && result !== "missing" ? result.excerpt : result;
       process.send?.({ analysisId: request.analysisId, ok: true, source } satisfies AnalysisResult, () => process.disconnect?.());
       return;
     }
@@ -93,7 +82,16 @@ process.once("message", async (request: AnalysisRequest) => {
     if (!sources.files.size && request.mode === "initial" && !request.allowEmpty) {
       throw new Error("분석할 Swift 또는 JavaScript 및 TypeScript 파일이 없습니다.");
     }
-    const swift = await collectSwiftFacts(sourcePath, sources, update && previous ? { previous, changedPaths: update.changedPaths } : undefined);
+    const targets = new Set(request.evidence?.map(side => side.path));
+    const analyzed = new Map<string, string>();
+    const swift = await collectSwiftFacts(sourcePath, {
+      ...sources,
+      read: async path => {
+        const source = await readSource(sourcePath, sources.files.get(path)!);
+        if (targets.has(path)) analyzed.set(path, source);
+        return source;
+      },
+    }, update && previous ? { previous, changedPaths: update.changedPaths } : undefined);
     const http = [...sources.files.keys()].some(isScriptSource)
       ? await (await import("./http.js")).collectHttpFacts(sourcePath, sources.files, previous?.httpFiles, update?.changedPaths)
       : { files: [], parsedFiles: 0, changedSources: new Map<string, string>() };
@@ -119,7 +117,14 @@ process.once("message", async (request: AnalysisRequest) => {
       await writeGraph(databasePath, graph, published, previous && previousGraph && { graph: previousGraph, snapshot: previous });
       parsedFiles += additionalParsedFiles;
     }
-    result = { analysisId, ok: true, changed, parsedFiles, replication, ruleInputs: sources.ruleInputs };
+    // 원문이 다음 저장으로 바뀌기 전에 이 발행본에 대한 근거 판정만 전달한다.
+    for (const path of targets) {
+      const script = http.changedSources.get(path);
+      if (script !== undefined) analyzed.set(path, script);
+    }
+    const evidence = changed && request.evidence?.length ?
+      await analyzeEvidence(request.evidence, databasePath, sourcePath, await lstat(sourcePath), analyzed) : undefined;
+    result = { analysisId, ok: true, changed, parsedFiles, replication, evidence, ruleInputs: sources.ruleInputs };
   } catch (error) {
     result = {
       analysisId: request.analysisId, ok: false,

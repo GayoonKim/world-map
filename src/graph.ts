@@ -41,6 +41,16 @@ export interface HttpConnection {
 
 export const trackedFileId = (path: string): string => "tracked-file:" + path;
 
+export interface ManualConnection {
+  id: string;
+  from: { repository: string; node: string };
+  to: { repository: string; node: string };
+  http?: { method: string; path: string };
+}
+
+export type ConnectionEvidence = ManualConnection["from"] & { path: string; line: number; lines: number; digest: string };
+export type EvidenceResult = { evidence: ConnectionEvidence; line: number | null };
+
 export interface GroupView {
   repositories: {
     repository: RepositoryState;
@@ -49,6 +59,7 @@ export interface GroupView {
     trackedPaths?: string[];
   }[];
   connections: HttpConnection[];
+  manualConnections?: ManualConnection[];
 }
 
 export interface RepositorySearch {
@@ -102,7 +113,7 @@ interface SourceAnalysisRequest extends AnalysisTarget {
   rootIdentity: { dev: number; ino: number };
 }
 
-export type AnalysisRequest = SourceAnalysisRequest | (AnalysisTarget & (
+export type AnalysisRequest = SourceAnalysisRequest | (AnalysisTarget & { evidence?: ConnectionEvidence[] } & (
   | { mode: "initial"; allowEmpty?: boolean }
   | { mode: "recover"; baseDatabasePath: string }
   | { mode: "update"; baseDatabasePath: string; changedPaths: string[] }
@@ -116,6 +127,7 @@ export interface Replication {
 }
 
 export type AnalysisResult =
-  | { analysisId: string; ok: true; changed: boolean; parsedFiles: number; replication?: Replication; ruleInputs?: AnalysisRuleInput[] }
+  | { analysisId: string; ok: true; changed: boolean; parsedFiles: number; replication?: Replication;
+      ruleInputs?: AnalysisRuleInput[]; evidence?: EvidenceResult[] }
   | { analysisId: string; ok: true; source: (SourceExcerpt & Pick<PublishedSource, "unresolvedSites">) | "missing" | null }
   | { analysisId: string; ok: false; error: string };

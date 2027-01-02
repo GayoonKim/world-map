@@ -7,7 +7,7 @@ import { showTaskPreviews, type ReviewSourceTarget } from "./task-browser.js";
 import { connectTaskTools } from "./task-mcp-browser.js";
 import { connectMcpView } from "./mcp-browser.js";
 import type { TaskItem } from "./plan.js";
-import { showWorldMap, type MapCallEvidence } from "./world-map-browser.js";
+import { showWorldMap } from "./world-map-browser.js";
 
 const get = <T extends HTMLElement>(id: string) => document.getElementById(id) as T;
 
@@ -158,8 +158,8 @@ let searchNumber = 0;
 let sourceNumber = 0;
 type SourceLocation = { head: string; line: number };
 type SourceSelection = {
-  repository: string; node: string; context: CodeNode; trigger?: HTMLButtonElement | SVGPathElement; requestedPublication?: string;
-  review?: SourceLocation; evidence?: MapCallEvidence; fromExplorer?: boolean;
+  repository: string; node: string; context: CodeNode; trigger?: HTMLButtonElement; requestedPublication?: string;
+  review?: SourceLocation; fromExplorer?: boolean;
 };
 let sourceSelection: SourceSelection | undefined;
 const worldMap = showWorldMap((selection, trigger, reason) => {
@@ -168,11 +168,10 @@ const worldMap = showWorldMap((selection, trigger, reason) => {
   clearMap.textContent = focused || activeFlow ? "전체 지도 보기" : "선택 해제";
   if (reason === "refresh" && activeFlow && sourceSelection?.fromExplorer) return;
   if (selection && (trigger || reason === "history" && selection.restoreSource)) {
-    openNodeSource(selection.repository, selection.evidence?.node ?? selection.node, trigger,
-      { evidence: selection.evidence, context: selection.node });
+    openNodeSource(selection.repository, selection.node, trigger);
   }
   else if (sourceSelection && (!selection || sourceSelection.repository !== selection.repository ||
-      sourceSelection.context.id !== selection.node.id || sourceSelection.evidence !== selection.evidence)) {
+      sourceSelection.context.id !== selection.node.id)) {
     closeNodeSource(nodeSource.contains(document.activeElement));
   }
 }, keepExplorerFileVisible);
@@ -235,13 +234,14 @@ function closeNodeSource(restoreFocus: boolean): void {
   sourceMessage.textContent = "";
   clearNodeSourceText();
   if (restoreFocus) {
+    worldMap.sourceClosed(previous.repository, previous.node);
     if (previous.trigger?.isConnected && previous.trigger.getClientRects().length) previous.trigger.focus({ preventScroll: true });
     else worldMap.focusNode(previous.repository, previous.context.id);
   }
 }
 
-function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement | SVGPathElement,
-  options: Pick<SourceSelection, "review" | "evidence" | "fromExplorer"> & { context?: CodeNode } = {}): void {
+function openNodeSource(repository: string, node: CodeNode, trigger?: HTMLButtonElement,
+  options: Pick<SourceSelection, "review" | "fromExplorer"> = {}): void {
   const target: SourceSelection = { repository, node: node.id, context: node, trigger, ...options };
   const { label, path, line } = node;
   sourceNumber++;
@@ -268,7 +268,7 @@ async function refreshNodeSource(): Promise<void> {
   const publication = entry?.publication;
   const path = entry?.graph?.nodes.find(node => node.id === target.node)?.path ??
     entry?.trackedPaths?.find(path => trackedFileId(path) === target.node);
-  if (!entry?.graph || !path || !publication || (target.evidence && target.evidence.publication !== publication)) {
+  if (!entry?.graph || !path || !publication) {
     closeNodeSource(nodeSource.contains(document.activeElement));
     return;
   }
@@ -294,10 +294,7 @@ async function refreshNodeSource(): Promise<void> {
     const lineNumbers = get("node-source-lines");
     lineNumbers.textContent = Array.from({ length: count }, (_, index) => source.line + index).join("\n");
     let highlight: HTMLElement | undefined;
-    const reviewLine = target.review?.line ?? target.evidence?.line;
-    if (target.evidence && (target.evidence.line < source.line || target.evidence.line > last)) {
-      throw new Error("원문에서 호출 근거 줄을 찾을 수 없습니다. 지도에서 호출을 다시 선택해 주세요.");
-    }
+    const reviewLine = target.review?.line;
     if (reviewLine !== undefined && reviewLine >= source.line && reviewLine <= last) {
       highlight = document.createElement("mark");
       highlight.className = "node-source-review-line";
@@ -643,7 +640,15 @@ async function refresh(): Promise<void> {
 
 clearMap.addEventListener("click", () => {
   if (activeFlow || graphSection.dataset.hasMapFocus === "true") {
-    if (activeFlow) leaveFlow();
+    if (activeFlow) {
+      leaveFlow();
+      // 흐름 진입 전에 전체 지도를 보고 있었다면 복원된 카메라를 다시 맞추지 않는다.
+      if (worldMap.isFullMap()) {
+        worldMap.clear();
+        get("map-stage").focus({ preventScroll: true });
+        return;
+      }
+    }
     worldMap.openFolder();
   } else worldMap.clear();
 });

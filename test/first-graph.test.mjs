@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { matchHttp } from "../dist/group.js";
+import { RepositoryOverview } from "../dist/map-overview.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
 import { createTaskPlan, openTaskCatalogAt } from "../dist/tasks.js";
@@ -203,6 +204,16 @@ async function makeWorkspace(t) {
   const project = join(root, "project");
   await mkdir(project);
   return { root, project, after };
+}
+
+async function clickMovingFolder(page, folder) {
+  const dot = folder.locator(".map-dot");
+  await dot.waitFor();
+  const path = await folder.getAttribute("data-path");
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const bounds = await dot.boundingBox();
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await page.locator("#map-folder-path [aria-current]").getByText(basename(path), { exact: true }).waitFor();
 }
 
 async function makeFixture(t, repositoryName = "repo") {
@@ -550,7 +561,60 @@ test("Swift 확장과 클로저는 소유 타입이 확인된 호출만 연결�
   assert.ok((await readPublishedSource(db, replay.id)).unresolvedSites.some(site => site.label === "gateway.send" && site.line === 6));
 });
 
-test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시본을 대조한다", { timeout: 40_000 }, async t => {
+async function observeCallDrawing(page) {
+  await page.addInitScript(() => {
+    window.callCurves = [];
+    const { clearRect, moveTo, quadraticCurveTo, stroke } = CanvasRenderingContext2D.prototype;
+    let origin;
+    let curve;
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas.id === "map-edges") window.callCurves = [];
+      return clearRect.apply(this, args);
+    };
+    CanvasRenderingContext2D.prototype.moveTo = function (x, y) {
+      origin = { x, y };
+      curve = undefined;
+      return moveTo.call(this, x, y);
+    };
+    CanvasRenderingContext2D.prototype.quadraticCurveTo = function (cx, cy, endX, endY) {
+      curve = { ...origin, cx, cy, endX, endY };
+      return quadraticCurveTo.call(this, cx, cy, endX, endY);
+    };
+    CanvasRenderingContext2D.prototype.stroke = function (...args) {
+      if (this.canvas.id === "map-edges" && curve && ["#7898c7", "#b6d5ff", "#90e9d5"].includes(this.strokeStyle)) {
+        window.callCurves.push({ ...curve, dashed: this.getLineDash().length > 0 });
+      }
+      return stroke.apply(this, args);
+    };
+  });
+}
+
+async function checkReadOnlyLinks(page) {
+  const stage = page.locator("#map-stage");
+  const map = page.locator("#world-map");
+  assert.equal(await page.locator("#map-call-targets, .map-call-target, svg path[tabindex]").count(), 0);
+  assert.ok(await page.locator("#map-relations li").count());
+  const before = await map.locator('[aria-pressed="true"]').allTextContents();
+  const point = await stage.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    for (const curve of window.callCurves) {
+      for (const t of [.5, .4, .6, .3, .7]) {
+        const x = rect.left + (1 - t) ** 2 * curve.x + 2 * t * (1 - t) * curve.cx + t ** 2 * curve.endX;
+        const y = rect.top + (1 - t) ** 2 * curve.y + 2 * t * (1 - t) * curve.cy + t ** 2 * curve.endY;
+        if (document.elementFromPoint(x, y) === element) return { x, y };
+      }
+    }
+  });
+  assert.ok(point, "호출선에서 점이나 이름표와 겹치지 않는 위치를 찾는다.");
+  await page.mouse.click(point.x, point.y);
+  assert.equal(await page.locator("#node-source").isVisible(), false);
+  assert.deepEqual(await map.locator('[aria-pressed="true"]').allTextContents(), before);
+  await stage.focus();
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.matches("#map-nodes button")), true);
+}
+
+test("전체 지도에서 호출선은 관계만 표시하고 점으로 원문과 방문 이력을 확인한다", { timeout: 40_000 }, async t => {
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "Example");
   await mkdir(repository);
@@ -588,6 +652,7 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   after.unshift(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
   page.setDefaultTimeout(9_000);
+  await observeCallDrawing(page);
   await page.goto(server.url);
   const map = page.getByRole("region", { name: "코드 그래프" });
   const dialog = page.getByRole("dialog", { name: "코드 원문" });
@@ -595,28 +660,9 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   const location = dialog.locator("#node-source-location");
   const close = dialog.getByRole("button", { name: "코드 창 닫기" });
   const node = name => map.getByRole("button", { name, exact: true });
-  const edge = name => map.locator("#map-call-targets").getByRole("button", { name, exact: true });
-  const select = async name => {
+  const select = async (name, key = "Enter") => {
     if (await dialog.isVisible()) await close.click();
-    await node(name).press("Enter");
-  };
-  const clickEdge = async (name, fractions = [.5, .4, .6, .3, .7, .2, .8]) => {
-    if (await dialog.isVisible()) await close.click();
-    const line = edge(name);
-    await line.waitFor({ state: "visible" });
-    const hit = await line.evaluate((path, fractions) => {
-      const matrix = path.getScreenCTM();
-      const checked = [];
-      for (const fraction of fractions) {
-        const point = path.getPointAtLength(path.getTotalLength() * fraction).matrixTransform(matrix);
-        const target = document.elementFromPoint(point.x, point.y);
-        if (target === path) return { point: { x: point.x, y: point.y } };
-        checked.push([Math.round(point.x), Math.round(point.y), target?.closest("[aria-label], button")?.getAttribute("aria-label") ?? target?.textContent?.trim().slice(0, 60)]);
-      }
-      return { checked, path: path.getAttribute("d") };
-    }, fractions);
-    assert.ok(hit.point, name + " " + JSON.stringify(hit));
-    await page.mouse.click(hit.point.x, hit.point.y);
+    await node(name).press(key);
   };
 
   await node("Controllers").click();
@@ -625,31 +671,26 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   assert.equal(await dialog.locator("#node-source-navigation").count(), 0);
   await select("run()");
   await location.getByText(/Inheritance\.swift:14/).waitFor();
-  assert.equal(await edge(/deliver/).count(), 0);
-
   await select("Sender.swift");
   await node("confirm()").waitFor();
   await select("confirm()");
-  await clickEdge("콜백 confirm() → retry() 호출 근거 20행");
-  await mark.getByText("20", { exact: true }).waitFor();
-  assert.match(await dialog.locator("#node-source-code").textContent(), /self\?\.retry\(\)/);
-  await select("retry()");
+  await location.getByText(/Sender\.swift:/).waitFor();
+  assert.equal(await mark.count(), 0);
+  await close.click();
+  await page.waitForFunction(() => window.callCurves.some(curve => curve.dashed));
+  await checkReadOnlyLinks(page);
+  await select("retry()", "Space");
   await location.getByText(/Sender\.swift:21/).waitFor();
+  assert.equal(await mark.count(), 0);
+  await close.click();
+  assert.equal(await node("retry()").evaluate(element => element === document.activeElement), true);
   await node("뒤로 가기").click();
-  await mark.getByText("20", { exact: true }).waitFor();
+  assert.equal(await node("confirm()").getAttribute("aria-pressed"), "true");
   await node("앞으로 가기").click();
   assert.equal(await node("retry()").getAttribute("aria-pressed"), "true");
-  await dialog.waitFor({ state: "hidden" });
   await select("replay()");
+  await location.getByText(/Sender\+Media\.swift:2/).waitFor();
   await close.click();
-  await edge("replay() → probe() 호출 근거 4행").press("Enter");
-  await mark.getByText("4", { exact: true }).waitFor();
-  assert.match(await location.textContent(), /Sender\+Media\.swift:2/);
-  assert.equal(await mark.evaluate(node => {
-    const marked = node.getBoundingClientRect();
-    const body = node.closest("#node-source-body").getBoundingClientRect();
-    return marked.top >= body.top && marked.bottom <= body.bottom;
-  }), true);
 
   const changed = "\n" + sources.get("Controllers/Sender+Media.swift");
   let requestCaptured;
@@ -666,32 +707,25 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
     await route.fulfill({ response });
   });
   try {
-    await clickEdge("replay() → probe() 호출 근거 4행");
+    await node("replay()").press("Enter");
     await captured;
     await atomicSave(join(repository, "Controllers/Sender+Media.swift"), changed);
-    await dialog.waitFor({ state: "hidden" });
+    await location.getByText(/Sender\+Media\.swift:3/).waitFor();
   } finally {
     releaseResponse();
     await page.unrouteAll({ behavior: "wait" });
   }
-  assert.equal(await dialog.isVisible(), false);
-  await edge("replay() → probe() 호출 근거 5행").waitFor();
-  assert.equal(await edge("replay() → probe() 호출 근거 4행").count(), 0);
-  await clickEdge("replay() → probe() 호출 근거 5행");
-  await mark.getByText("5", { exact: true }).waitFor();
-  await close.click();
+  assert.match(await location.textContent(), /Sender\+Media\.swift:3/);
+  assert.equal(await mark.count(), 0);
   await select("Recursive.swift");
   await select("walk()");
-  for (const line of [7, 8, 9]) {
-    await clickEdge("walk() → walk() 호출 근거 " + line + "행");
-    await mark.getByText(String(line), { exact: true }).waitFor();
-  }
+  await close.click();
+  await page.waitForFunction(() => document.querySelectorAll("#map-relations li").length >= 3);
+  assert.equal(await map.locator("#map-relations li").filter({ hasText: "walk() → walk()" }).count(), 3);
   await select("Recursive.swift");
   await select("begin()");
-  assert.equal(await edge("begin() → ping() 호출 근거 3행").count(), 1);
-  await clickEdge("begin() → ping() 호출 근거 3행");
-  await mark.getByText("3", { exact: true }).waitFor();
   await close.click();
+  assert.equal(await map.locator("#map-relations li").filter({ hasText: "begin() → ping()" }).count(), 1);
   await select("Overlap.swift");
   await close.click();
   const graphNodes = map.locator("#map-nodes");
@@ -712,11 +746,8 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   await page.addStyleTag({ url: fixtureStyle });
   await map.getByRole("button", { name: "축소", exact: true }).click();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  for (const [from, to, line] of [["prepare", "bundle", 2], ["bundle", "stage", 3], ["stage", "store", 4]]) {
-    await clickEdge(from + "() → " + to + "() 호출 근거 " + line + "행", [.5]);
-    await mark.getByText(String(line), { exact: true }).waitFor();
-  }
-  await close.click();
+  await page.waitForFunction(() => window.callCurves.length >= 3);
+  await checkReadOnlyLinks(page);
   const selectedLabel = graphNodes.locator('[aria-pressed=true] .map-label');
   assert.equal(await selectedLabel.evaluate(label => getComputedStyle(label).boxShadow), "none");
   assert.equal(await page.getByRole("searchbox", { name: "기능 검색" }).inputValue(), "");
@@ -1495,6 +1526,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(8_000);
     const call = await trackPageTools(page);
+    await observeCallDrawing(page);
     const map = page.waitForResponse(async response => response.url().endsWith("/api/group") && response.ok() &&
       (await response.json()).repositories.filter(entry => entry.publication).length === 3);
     await page.goto(server.url);
@@ -1516,6 +1548,12 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     const failure = clientLocation("handleFailure", 8), retry = clientLocation("retryPhoto", 11);
     const receive = serverLocation("receivePhoto", 3);
     const flowName = "사진 전송과 재전송";
+    const mapScale = () => page.locator("#map-nodes").evaluate(el => new DOMMatrix(el.style.transform).a);
+    const initialScale = await mapScale();
+    await page.locator("#zoom-map-in").click();
+    await page.waitForFunction(scale => Math.abs(new DOMMatrix(document.querySelector("#map-nodes").style.transform).a -
+      scale * 1.3) < .00001, initialScale);
+    const overviewScale = await mapScale();
     const showFlow = () => call("show_code_flow", { title: flowName, start: attach, segments: [
       { kind: "call", from: attach, to: send },
       { kind: "request", from: send, to: receive, request: clientLocation("fetch", 6), route: serverLocation("app.post", 4) },
@@ -1535,8 +1573,12 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
       "photo-client / handleFailure → photo-client / retryPhoto (재전송)",
       "photo-client / retryPhoto → photo-client / sendPhoto (기존 전송 재사용)",
     ]);
+    await page.waitForFunction(() => window.callCurves.length > 0);
+    await checkReadOnlyLinks(page);
+    const flowScale = await page.locator("#map-nodes").evaluate(el => new DOMMatrix(el.style.transform).a);
     await expectSource("sendPhoto", /photo-client \/ src\/photo\.ts:4/, 'fetch("/images"');
     await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
+    assert.equal(await page.locator("#map-nodes").evaluate(el => new DOMMatrix(el.style.transform).a), flowScale);
     await expectSource("receivePhoto", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
     await showTasks(page);
     await openTask(page, task.title);
@@ -1555,8 +1597,15 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     assert.equal(await selected.innerText(), "receivePhoto");
     assert.equal(await source.isVisible(), false);
 
-    await page.getByRole("button", { name: "전체 지도 보기" }).click();
+    await page.getByRole("button", { name: "전체 지도 보기" }).press("Enter");
     await expectOverview();
+    await page.waitForTimeout(450);
+    assert.equal(await mapScale(), overviewScale);
+    const offset = () => page.locator("#map-nodes").evaluate(el => new DOMMatrix(el.style.transform).e);
+    const previousX = await offset();
+    await page.keyboard.press("ArrowRight");
+    assert.ok(Math.abs(await offset() - previousX + 50) < .001);
+    await page.locator("#reset-map-view").click();
     await page.getByRole("region", { name: "photo-client", exact: true })
       .getByRole("button", { name: "src", exact: true }).click();
     await expectSource("photo.ts", /photo-client \/ src\/photo\.ts:1/, "attachPhoto");
@@ -1762,6 +1811,30 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     t.diagnostic(`Chrome ${browser.version()}에서 앱과 서버의 원문, 흐름 지도 복귀, 1280px 및 520px에서 폴더와 파일 확장을 확인했습니다.`);
   });
 
+async function connectionApi(url) {
+  const headers = { "x-world-map-project": (await fetch(url)).headers.get("x-world-map-project") };
+  const api = async (body, status = 200) => {
+    const response = await fetch(url + "/api/connections", body ? {
+      method: "POST", headers: { ...headers, origin: url, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    } : { headers });
+    const result = await response.json();
+    assert.equal(response.status, status, JSON.stringify(result));
+    return result;
+  };
+  const endpoint = async (entry, label, fragment) => {
+    const node = entry.graph.nodes.find(node => node.label === label);
+    const query = new URLSearchParams({ repository: entry.repository.id, node: node.id, publication: entry.publication });
+    const source = await (await fetch(url + "/api/node-source?" + query)).json();
+    const lines = source.text.split("\n");
+    const offset = lines.findIndex(line => line.includes(fragment));
+    assert.ok(offset >= 0);
+    return { repository: entry.repository.id, node: node.id, path: node.path, publication: entry.publication,
+      line: source.line + offset, lines: 1, digest: createHash("sha256").update(lines[offset]).digest("hex") };
+  };
+  return { api, endpoint };
+}
+
 test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 중복 라우트는 연결하지 않는다",
   { timeout: 35_000 }, async t => {
     const { root, project, after } = await makeWorkspace(t);
@@ -1809,20 +1882,22 @@ test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 �
     const swiftLocation = (symbol, line) => ({ repository: app.id, path: "src/PhotoSender.swift", symbol, line });
     const attach = swiftLocation("attachPhoto(_:)", 3), send = swiftLocation("sendPhoto(_:)", 6);
     const receive = { repository: backend.id, path: "src/routes.ts", symbol: "receivePhoto", line: 3 };
-    const result = await call("show_code_flow", { title: "Swift 사진 첨부와 전송", start: attach, segments: [
+    const showFlow = () => call("show_code_flow", { title: "Swift 사진 첨부와 전송", start: attach, segments: [
       { kind: "call", from: attach, to: send },
       { kind: "request", from: send, to: receive, request: swiftLocation("URLSession.shared.upload", 11),
         route: { ...receive, symbol: "app.post", line: 4 } },
       { kind: "response", from: receive, to: swiftLocation("sendPhoto", 11), requestSegment: 1, label: "202 Accepted" },
     ] });
+    const result = await showFlow();
     assert.equal(result.isError, false);
     await page.getByRole("heading", { name: "Swift 사진 첨부와 전송" }).waitFor();
     const relations = page.locator("#map-relations li");
-    assert.deepEqual(await relations.allTextContents(), [
+    const expected = [
       "photo-swift / attachPhoto(_:) → photo-swift / sendPhoto(_:)",
       "photo-swift / sendPhoto(_:) → photo-backend / receivePhoto (POST /images)",
       "photo-backend / receivePhoto → photo-swift / sendPhoto(_:) (202 Accepted)",
-    ]);
+    ];
+    assert.deepEqual(await relations.allTextContents(), expected);
     const markers = page.locator("#map-nodes");
     await markers.getByRole("button", { name: "sendPhoto(_:)", exact: true }).click();
     const source = page.locator("#node-source");
@@ -1835,6 +1910,16 @@ test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 �
     await read(/photo-swift \/ src\/PhotoSender\.swift:6/, "URLSession.shared.upload");
     await markers.getByRole("button", { name: "receivePhoto", exact: true }).click();
     await read(/photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
+    await page.getByRole("button", { name: "전체 지도 보기" }).click();
+    const { api, endpoint } = await connectionApi(server.url);
+    const from = await endpoint(group.repositories[0], send.symbol, "URLSession.shared.upload");
+    const to = await endpoint(group.repositories[1], "routes.ts", "app.post");
+    await api({ id: "upload", revision: (await api()).revision, from, to, http: { method: "POST", path: "/images" } });
+    await relations.getByText("photo-swift sendPhoto(_:) → photo-backend routes.ts", { exact: true }).waitFor({ state: "attached" });
+    assert.equal(await relations.count(), 1);
+    assert.equal((await showFlow()).isError, false);
+    assert.deepEqual(await relations.allTextContents(), expected);
+    assert.equal(await page.locator("#map-flow-boundary").isVisible(), false);
     await writeFile(alternateFile, route);
     await page.locator("#map-flow-boundary").waitFor();
     assert.deepEqual(await relations.allTextContents(), [
@@ -2798,6 +2883,196 @@ test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 �
   t.diagnostic(JSON.stringify({ browser: browser.version(), navigations, source: "validate.js", before: "validatePrimary", after: "validateAlternate" }));
 });
 
+test("들여쓴 한 줄 함수는 발췌문과 파일 줄의 지문으로 연결하고 중복 근거는 거절한다", { timeout: 30_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const app = join(root, "app"), backend = join(root, "backend"), config = join(project, ".worldmap");
+  for (const dir of [app, backend, config]) await mkdir(dir);
+  const swift = "  func send() { consume() }";
+  const script = "\tfunction receive() { return 1; }";
+  const appFile = join(app, "Sender.swift");
+  await writeFile(appFile, ["struct Sender {", swift, "}"].join("\n"));
+  await writeFile(join(backend, "receiver.ts"), script);
+  await writeFile(join(config, "repository.json"), JSON.stringify({ repositories: [
+    { id: "app", path: app }, { id: "backend", path: backend },
+  ] }));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const { api, endpoint } = await connectionApi(server.url);
+  const group = async previous => {
+    const deadline = performance.now() + 10_000;
+    while (performance.now() < deadline) {
+      const view = await (await fetch(server.url + "/api/group")).json();
+      if (view.repositories.every(entry => entry.repository.status === "ready") &&
+          view.repositories[0].publication !== previous) return view;
+      await wait(60);
+    }
+    assert.fail("최신 지도 공개본을 기다리는 시간이 초과됐습니다.");
+  };
+  const [client, service] = (await group()).repositories;
+  const from = await endpoint(client, "send()", "consume");
+  const to = await endpoint(service, "receive", "return");
+  const request = { id: "send", from, to, revision: (await api()).revision };
+  const saved = await api(request);
+  const fullLine = (side, line) => ({ ...side, digest: createHash("sha256").update(line).digest("hex") });
+  await api({ ...request, revision: saved.revision, from: fullLine(from, swift), to: fullLine(to, script) });
+  assert.deepEqual((await group()).manualConnections.map(link => link.id), ["send"]);
+  const { revision } = await api();
+  await api({ ...request, revision, from: fullLine(from, swift.replace("consume", "other")) }, 409);
+  await api({ ...request, revision, from: { ...from, lines: 2 } }, 409);
+  await atomicSave(appFile, ["struct Sender {", swift, "}", "struct Duplicate {", "    " + swift.trim(), "}"].join("\n"));
+  const updated = await group(client.publication);
+  const review = await api();
+  assert.equal(review.connections[0].status, "review");
+  await api({ ...request, revision: review.revision, from: { ...from, publication: updated.repositories[0].publication } }, 409);
+});
+
+test("직접 확인한 연결은 원문이 달라지면 숨기고 양쪽 재등록으로만 복원한다", { timeout: 70_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const app = join(root, "PhotoApp"), serverRoot = join(root, "PhotoServer");
+  const config = join(project, ".worldmap");
+  for (const dir of [app, serverRoot, config]) await mkdir(dir);
+  const caller = 'export function send() {\n  return fetch("/photos", { method: "POST" });\n}\n';
+  const serverCode = 'import express from "express";\nconst app = express();\n' +
+    'app.post("/photos", handle);\n' +
+    'export function handle() {\n  return "accepted";\n}\n';
+  const target = join(serverRoot, "server.js");
+  await mkdir(join(app, "Upload"));
+  await writeFile(join(app, "Upload", "upload.js"), caller);
+  await writeFile(target, serverCode);
+  // 이름표가 숨겨져도 큰 지도에서 점 사이의 선을 확인한다.
+  await writeFile(join(app, "other.js"), Array.from({ length: 100 }, (_, index) => `function job${index}() {}\n`).join(""));
+  const repositories = [{ id: "app", path: app }, { id: "server", path: serverRoot }];
+  const registration = join(config, "repository.json");
+  await writeFile(registration, JSON.stringify({ repositories }));
+  const barriers = join(root, "barriers");
+  await mkdir(barriers);
+  let server = await startServer(project, { WORLDMAP_TEST_PUBLICATION_BARRIERS: barriers });
+  after.push(() => server?.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await observeCallDrawing(page);
+  await page.goto(server.url);
+  const rows = page.locator("#map-relations li");
+  const http = rows.getByText("PhotoApp → POST /photos → PhotoServer", { exact: true });
+  const group = async () => (await fetch(server.url + "/api/group")).json();
+  const { api, endpoint } = await connectionApi(server.url);
+  const ready = async (previous, count = 2) => {
+    const deadline = performance.now() + 12_000;
+    while (performance.now() < deadline) {
+      const view = await group();
+      if (view.repositories.length === count && view.repositories.every(item => item.repository.status === "ready") &&
+          (!previous || view.repositories[1].publication !== previous)) return view;
+      await wait(60);
+    }
+    assert.fail("최신 지도 공개본을 기다리는 시간이 초과됐습니다.");
+  };
+  let view = await ready();
+  const [client, backend] = view.repositories;
+  const from = await endpoint(client, "send", "fetch");
+  const to = await endpoint(backend, "server.js", "app.post");
+  const second = await endpoint(backend, "handle", "accepted");
+  const { revision } = await api();
+  const request = { revision, id: "upload", from, to, http: { method: "POST", path: "/photos" } };
+  await api({ ...request, to: { ...second, node: to.node }, http: undefined }, 409);
+  await api({ ...request, to: { ...to, path: "../server.js" } }, 400);
+  await api({ ...request, to: { ...to, digest: "0".repeat(64) } }, 409);
+  const saved = await api(request);
+  await api({ ...request, id: "duplicate", revision: saved.revision }, 409);
+  await api({ ...request, id: "another", to: second, http: undefined }, 409);
+  await api({ ...request, id: "receipt", to: second, http: undefined, revision: saved.revision });
+  await http.waitFor({ state: "detached" });
+  await page.waitForFunction(() => window.callCurves.length === 2);
+  assert.equal(await rows.count(), 2);
+  await checkReadOnlyLinks(page);
+  await writeFile(join(serverRoot, "other.js"), "function unrelated() {}\n");
+  const pending = await pendingPublication(barriers);
+  const during = await group();
+  assert.equal(during.repositories[1].publication, backend.publication);
+  assert.deepEqual(during.manualConnections.map(item => item.id), ["upload", "receipt"]);
+  const automatic = [{ from: "app", to: "server", method: "POST", path: "/photos", ambiguous: false }];
+  assert.deepEqual(during.connections, automatic);
+  await api({ ...request, revision: (await api()).revision }, 409);
+  await writeFile(join(barriers, pending.replace("ready-", "release-")), "");
+  view = await ready(backend.publication);
+  assert.deepEqual(view.manualConnections.map(item => item.id), ["upload", "receipt"]);
+  const previous = view.repositories[1].publication;
+  await atomicSave(target, "\n" + serverCode);
+  const moving = await pendingPublication(barriers, pending);
+  const movingView = await group();
+  assert.equal(movingView.repositories[1].publication, previous);
+  assert.deepEqual(movingView.manualConnections.map(item => item.id), ["upload", "receipt"]);
+  assert.deepEqual(movingView.connections, automatic);
+  await writeFile(join(barriers, moving.replace("ready-", "release-")), "");
+  view = await ready(previous);
+  assert.equal((await api()).connections[0].to.line, to.line + 1);
+  // 변경본이 실제로 공개되면 원복본이 먼저 디스크에 있어도 재확인 상태를 남겨야 한다.
+  await atomicSave(target, serverCode.replace("app.post", "app.put"));
+  const edited = await pendingPublication(barriers, pending, moving);
+  await atomicSave(target, serverCode);
+  await wait(400);
+  await writeFile(join(barriers, edited.replace("ready-", "release-")), "");
+  const restored = await pendingPublication(barriers, pending, moving, edited);
+  await writeFile(join(barriers, restored.replace("ready-", "release-")), "");
+  view = await ready(edited.slice("ready-".length));
+  assert.deepEqual(view.manualConnections.map(item => item.id), ["receipt"]);
+  assert.equal((await api()).connections[0].status, "review");
+  await api({ ...request, revision: (await api()).revision, from: await endpoint(view.repositories[0], "send", "fetch"),
+    to: await endpoint(view.repositories[1], "server.js", "app.post") });
+  await server.stop();
+  server = await startServer(project);
+  view = await ready();
+  assert.deepEqual((await api()).connections.map(item => item.status), ["confirmed", "confirmed"]);
+  assert.deepEqual(view.manualConnections.map(item => item.id), ["upload", "receipt"]);
+  const change = async value => {
+    const previous = view.repositories[1].publication;
+    await atomicSave(target, value);
+    view = await ready(previous);
+    return view.manualConnections.map(item => item.id);
+  };
+  assert.deepEqual(await change("\n\n" + serverCode), ["upload", "receipt"]);
+  assert.equal((await api()).connections[0].to.line, to.line + 2);
+  assert.deepEqual(await change(serverCode.replace("app.post", "app.put")), ["receipt"]);
+  assert.equal((await api()).connections[0].status, "review");
+  assert.deepEqual(await change(serverCode), ["receipt"]);
+  await http.waitFor({ state: "attached" });
+  await server.stop();
+  server = await startServer(project);
+  view = await ready();
+  assert.deepEqual(view.manualConnections.map(item => item.id), ["receipt"]);
+  const confirm = async (expected = ["upload", "receipt"]) => {
+    const [left, right] = view.repositories;
+    const current = { ...request, revision: (await api()).revision, from: await endpoint(left, "send", "fetch"),
+      to: await endpoint(right, "server.js", "app.post") };
+    await api({ ...current, from }, 409);
+    await api(current);
+    assert.deepEqual((await group()).manualConnections.map(item => item.id), expected);
+  };
+  await confirm();
+  assert.deepEqual(await change(serverCode.replace("app.post", 'app.post("/photos", handle);\napp.post')), ["receipt"]);
+  assert.deepEqual(await change(serverCode), ["receipt"]);
+  await confirm();
+  await unlink(target);
+  view = await ready(view.repositories[1].publication);
+  assert.deepEqual(view.manualConnections, []);
+  assert.ok((await api()).connections.every(item => item.status === "review"));
+  await writeFile(target, serverCode);
+  view = await ready(view.repositories[1].publication);
+  assert.deepEqual(view.manualConnections, []);
+  await confirm(["upload"]);
+  await writeFile(join(serverRoot, ".worldmapignore"), "server.js\n");
+  view = await ready(view.repositories[1].publication);
+  assert.deepEqual(view.manualConnections, []);
+  await atomicSave(join(serverRoot, ".worldmapignore"), "");
+  view = await ready(view.repositories[1].publication);
+  await confirm(["upload"]);
+  await server.stop();
+  await writeFile(registration, JSON.stringify({ repositories: [repositories[0]] }));
+  server = await startServer(project);
+  assert.deepEqual((await ready(undefined, 1)).manualConnections, []);
+  assert.deepEqual((await api()).connections.map(item => item.status), ["review", "review"]);
+});
+
 test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 때 같은 탭을 함께 갱신한다", { timeout: 55_000 }, async (t) => {
   const { root, project, after } = await makeWorkspace(t);
   const web = join(root, "사진 웹");
@@ -2921,6 +3196,245 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   await reopened.locator("#map-relations li").getByText("사진 웹 → POST /photos → 미디어 서버", { exact: true })
     .waitFor({ state: "attached" });
   t.diagnostic("저장소 일부 실패, HTTP 최초 표시, 라우트 변경과 복원 시 한 응답으로 반영, 재실행 후 그룹 등록 복원");
+});
+
+test("전체 지도는 갱신 중 기존 점의 기준 위치와 관계를 유지하고 추가된 파일만 배치한다", () => {
+  const file = (path) => ({ id: path, kind: "file", path, label: path, line: 1 });
+  const nodes = Array.from({ length: 150 }, (_, i) => file(`App/Feature${i}.ts`));
+  const graph = { nodes, relations: [{ from: nodes[0].id, to: nodes[1].id, kind: "calls" }] };
+  const entry = { repository: { id: "app" }, graph, trackedPaths: [nodes[0].path, "README.md"] };
+  const blank = new RepositoryOverview({ ...entry, graph: { nodes: [], relations: [] }, trackedPaths: [] });
+  const first = new RepositoryOverview(entry, blank);
+  assert.equal(first.markers.size, nodes.length + 1);
+  assert.equal(first.edges.length, 1);
+  const region = { x: 0, y: 0, width: 500, height: 480 };
+  const origin = { x: 0, y: 0 };
+  const camera = { ...origin, scale: 1 };
+  first.project(region, camera, origin, 0, false);
+  const marker = first.markers.get(nodes[0].id);
+  const initial = { ...marker.screen };
+  first.project(region, camera, origin, 3000, false);
+  assert.ok([...first.markers.values()].every(({ screen }) =>
+    screen.x >= 0 && screen.y >= 0 && screen.x <= region.width && screen.y <= region.height));
+  const settled = { ...marker.screen };
+  first.project(region, camera, origin, 4500, false);
+  assert.notDeepEqual(initial, settled);
+  assert.notDeepEqual(settled, marker.screen);
+  assert.ok(Math.hypot(settled.x - marker.screen.x, settled.y - marker.screen.y) < 12);
+  const next = new RepositoryOverview({ ...entry, graph: {
+    nodes: [...nodes.slice(2), file("App/Added.ts")], relations: [],
+  } }, first);
+  next.project(region, camera, origin, 4500, false);
+  assert.equal(next.markers.has(nodes[0].id), false);
+  assert.equal(next.edges.length, 0);
+  assert.ok(next.markers.has("App/Added.ts"));
+  for (const node of nodes.slice(2)) {
+    assert.deepEqual(next.markers.get(node.id).screen, first.markers.get(node.id).screen);
+  }
+  next.project(region, camera, origin, 5000, true);
+  const staticPoint = { ...next.markers.get(nodes[2].id).screen };
+  next.project(region, camera, origin, 8000, true);
+  assert.deepEqual(next.markers.get(nodes[2].id).screen, staticPoint);
+});
+
+test("움직이는 전체 지도에서 누른 순간의 점만 선택하고 끌기와 취소를 구분한다", { timeout: 30_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "sample");
+  await mkdir(join(repository, "App"), { recursive: true });
+  const codePath = join(repository, "App", "Code.ts");
+  const source = Array.from({ length: 128 },
+    (_, index) => `export function handler${index}() { return ${index} }`).join("\n");
+  await writeFile(codePath, source);
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "sample", path: repository }));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  page.setDefaultTimeout(7000);
+  await page.goto(server.url);
+  const stage = page.locator("#map-stage");
+  await page.locator("#map-nodes[data-live-overview]").waitFor();
+  await page.evaluate(async () => {
+    const { RepositoryOverview } = await import("/map-overview.js");
+    const project = RepositoryOverview.prototype.project;
+    RepositoryOverview.prototype.project = function (...args) {
+      project.apply(this, args);
+      window.currentMap = this;
+    };
+    const stage = document.querySelector("#map-stage");
+    stage.addEventListener("pointerdown", event => {
+      const bounds = stage.getBoundingClientRect();
+      const point = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+      const markers = [...window.currentMap.markers.values()];
+      const distance = marker => Math.hypot(marker.screen.x - point.x, marker.screen.y - point.y);
+      const nearest = markers.reduce((best, marker) => distance(marker) < distance(best) ? marker : best);
+      window.pressed = distance(nearest) < 6 ? nearest.node.id : undefined;
+      window.pointer = event.pointerId;
+    }, true);
+  });
+  await page.waitForFunction(() => window.currentMap);
+  const scale = () => page.locator("#map-nodes").evaluate(layer => new DOMMatrix(layer.style.transform).a);
+  const initialScale = await scale();
+  await page.locator("#map-nodes").evaluate(layer => {
+    window.zoomSteps = [];
+    new MutationObserver(() => {
+      const value = new DOMMatrix(layer.style.transform).a;
+      if (value !== window.zoomSteps.at(-1)) window.zoomSteps.push(value);
+    }).observe(layer, { attributes: true, attributeFilter: ["style"] });
+  });
+  await page.mouse.move(650, 350);
+  await page.mouse.wheel(0, -120);
+  const targetScale = initialScale * Math.exp(120 * .0015);
+  await page.waitForFunction(target =>
+    Math.abs(new DOMMatrix(document.querySelector("#map-nodes").style.transform).a - target) < .00001, targetScale);
+  const steps = await page.evaluate(() => window.zoomSteps);
+  assert.ok(steps.some(value => value > initialScale && value < targetScale - .00001),
+    "한 번의 휠 입력에도 시작 배율과 목표 배율 사이를 그려야 한다.");
+  assert.ok(steps.every((value, index) => index === 0 || value >= steps[index - 1]));
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  assert.equal(await scale(), initialScale);
+  const burst = await stage.evaluate(async element => {
+    const layer = element.querySelector("#map-nodes");
+    const rect = element.getBoundingClientRect();
+    const x = Math.round(rect.width * .38), y = Math.round(rect.height * .63);
+    const before = new DOMMatrix(layer.style.transform);
+    const scales = [];
+    for (let i = 0; i < 12; i++) {
+      element.dispatchEvent(new WheelEvent("wheel", { deltaY: -55, cancelable: true,
+        clientX: rect.left + x, clientY: rect.top + y }));
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      scales.push(new DOMMatrix(layer.style.transform).a);
+    }
+    return { before: { x: before.e, y: before.f }, x, y, scales };
+  });
+  assert.ok(burst.scales.filter((value, index) => index > 0 && value > burst.scales[index - 1]).length > 1);
+  const finalScale = Math.exp(12 * 55 * .0015);
+  await page.waitForFunction(target =>
+    Math.abs(new DOMMatrix(document.querySelector("#map-nodes").style.transform).a - target) < .00001, finalScale);
+  const end = await page.locator("#map-nodes").evaluate(layer => {
+    const matrix = new DOMMatrix(layer.style.transform);
+    return { x: matrix.e, y: matrix.f };
+  });
+  assert.ok(Math.abs(end.x - (burst.x + (burst.before.x - burst.x) * finalScale)) < .01);
+  assert.ok(Math.abs(end.y - (burst.y + (burst.before.y - burst.y) * finalScale)) < .01);
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  await page.locator('#map-nodes [data-kind="folder"][data-path="App"]').waitFor({ state: "visible" });
+  const press = async () => {
+    const target = await page.evaluate(() => {
+      const bounds = document.querySelector("#map-stage").getBoundingClientRect();
+      for (const { screen } of window.currentMap.markers.values()) {
+        const x = Math.round(screen.x + bounds.left), y = Math.round(screen.y + bounds.top);
+        if (document.elementFromPoint(x, y)?.id === "map-stage") return { x, y };
+      }
+    });
+    await page.mouse.move(target.x, target.y);
+    await page.mouse.down();
+    assert.ok(await page.evaluate(() => window.pressed));
+    return target;
+  };
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const first = await press();
+  await page.mouse.move(first.x + 18, first.y + 12);
+  await page.mouse.up();
+  const active = page.locator('#map-nodes [aria-pressed="true"]');
+  assert.equal(await active.count(), 0);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  await press();
+  await stage.evaluate(element => element.dispatchEvent(new PointerEvent("pointercancel", { pointerId: window.pointer })));
+  await page.mouse.up();
+  assert.equal(await active.count(), 0);
+  for (const settled of [false, true]) {
+    if (settled) await page.waitForFunction(() => performance.now() - window.currentMap.start > 3100);
+    await press();
+    const expected = await page.evaluate(() => window.pressed);
+    await wait(180);
+    await page.mouse.up();
+    await active.waitFor();
+    assert.deepEqual(JSON.parse(await active.getAttribute("data-point")), ["sample", expected]);
+    await page.getByRole("button", { name: "선택 해제" }).click();
+    await active.waitFor({ state: "detached" });
+  }
+  const markers = page.locator("#map-nodes");
+  const visibleNames = kind => markers.locator(`[data-kind="${kind}"] .map-label:visible`);
+  const zoomIn = page.getByRole("button", { name: "확대", exact: true });
+  const zoomOut = page.getByRole("button", { name: "축소", exact: true });
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const camera = () => markers.evaluate(el => el.style.transform);
+  const checkDismissed = async (point, before) => {
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(await active.count(), 0);
+    assert.equal(await page.getByRole("button", { name: "선택 해제" }).isVisible(), false);
+    assert.equal(await camera(), before);
+    assert.equal(await point.evaluate(el => el === document.activeElement), true);
+  };
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  await visibleNames("folder").first().waitFor();
+  assert.equal(await visibleNames("function").count(), 0);
+  for (let i = 0; i < 3; i++) await zoomIn.click();
+  await visibleNames("file").first().waitFor();
+  assert.equal(await visibleNames("function").count(), 0);
+  const file = markers.getByRole("button", { name: "Code.ts", exact: true });
+  await file.press("Enter");
+  await dialog.getByRole("heading", { name: "Code.ts", exact: true }).waitFor();
+  const fileCamera = await camera();
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  await checkDismissed(file, fileCamera);
+  for (let i = 0; i < 4; i++) await zoomIn.click();
+  await visibleNames("function").first().waitFor();
+  const names = await visibleNames("function").evaluateAll(items => items.map(item => item.textContent));
+  assert.ok(names.length > 1);
+  // 이름표가 덮은 점을 눌러도 해당 점의 원문을 열어야 한다.
+  const overlap = await page.evaluate(() => {
+    const stage = document.querySelector("#map-stage").getBoundingClientRect();
+    const labels = [...document.querySelectorAll('#map-nodes [data-kind="function"] .map-label')];
+    const label = labels[0];
+    const point = [...window.currentMap.markers.values()].find(marker => marker.node.kind === "function" &&
+      marker.node.id !== label.parentElement.dataset.node && marker.screen.x > 40 && marker.screen.y > 100 &&
+      marker.screen.x < stage.width - 40 && marker.screen.y < stage.height - 70);
+    const x = point.screen.x + stage.left, y = point.screen.y + stage.top;
+    const bounds = label.getBoundingClientRect();
+    label.parentElement.style.zIndex = "10";
+    label.style.transform = "translate(" + (x - bounds.left - bounds.width / 2) + "px, " +
+      (y - bounds.top - bounds.height / 2) + "px)";
+    const covering = document.elementFromPoint(x, y)?.closest("button")?.dataset.node;
+    return { x, y, expected: point.node.label, covering, label: label.parentElement.dataset.node };
+  });
+  assert.equal(overlap.covering, overlap.label);
+  await page.mouse.click(overlap.x, overlap.y);
+  await dialog.waitFor();
+  assert.equal(await dialog.getByRole("heading").textContent(), overlap.expected);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
+  const before = await camera();
+  const firstFunction = markers.getByRole("button", { name: names[0], exact: true });
+  await firstFunction.press("Enter");
+  await dialog.getByRole("heading", { name: names[0], exact: true }).waitFor();
+  await atomicSave(codePath, source.replaceAll("return ", "return 1000 + "));
+  await dialog.locator("#node-source-code").filter({ hasText: "1000" }).waitFor();
+  await page.keyboard.press("Escape");
+  await checkDismissed(firstFunction, before);
+  const secondFunction = markers.getByRole("button", { name: names[1], exact: true });
+  await secondFunction.press("Space");
+  await dialog.getByRole("heading", { name: names[1], exact: true }).waitFor();
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  await checkDismissed(secondFunction, before);
+  await page.getByRole("button", { name: "뒤로 가기", exact: true }).click();
+  assert.equal(await camera(), before);
+  assert.equal(await firstFunction.getAttribute("aria-pressed"), "true");
+  assert.equal(await dialog.isVisible(), false);
+  await page.getByRole("button", { name: "앞으로 가기", exact: true }).click();
+  assert.equal(await secondFunction.getAttribute("aria-pressed"), "true");
+  assert.equal(await dialog.isVisible(), false);
+  await page.getByRole("button", { name: "선택 해제" }).click();
+  for (let i = 0; i < 4; i++) await zoomOut.click();
+  await visibleNames("function").first().waitFor({ state: "detached" });
+  await visibleNames("file").first().waitFor();
+  for (let i = 0; i < 3; i++) await zoomOut.click();
+  await visibleNames("file").first().waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => window.currentMap.markers.size), 129);
 });
 
 test("전체 지도에서 저장소와 폴더를 묶고 폴더 안의 긴 파일 이름을 온전히 읽고 연다", { timeout: 35_000 }, async (t) => {
@@ -3235,7 +3749,7 @@ test("지도 원문 창에서 확장자별 핵심 구문의 색과 원문을 확
     if (dirname(path) !== currentFolder) {
       if (currentFolder) await map.getByRole("button", { name: "Source", exact: true }).click();
       currentFolder = dirname(path);
-      await map.locator(`[data-kind="folder"][data-path="${currentFolder}"]`).click();
+      await clickMovingFolder(page, map.locator(`[data-kind="folder"][data-path="${currentFolder}"]`));
     }
     await file(path).click();
     await code.getByText(text, { exact: true }).waitFor();
@@ -3269,7 +3783,7 @@ test("지도 원문 창에서 확장자별 핵심 구문의 색과 원문을 확
   }
 
   await map.getByRole("button", { name: "Source", exact: true }).click();
-  await map.locator('[data-kind="folder"][data-path="Source/Code"]').click();
+  await clickMovingFolder(page, map.locator('[data-kind="folder"][data-path="Source/Code"]'));
   const captured = Promise.withResolvers();
   const release = Promise.withResolvers();
   await page.route("**/api/node-source?*", async route => {
@@ -3436,6 +3950,112 @@ test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원�
   await marker("App/Features").waitFor();
 });
 
+test("폴더 지도에서 직속 항목이 움직이고 확대하면 하위 파일과 함수만 나타난다", { timeout: 35_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "Example");
+  const files = [
+    ["Chat/Root.ts", "import { upload } from './Domain/UseCases/Upload.js'; export function root() { return upload(); }"],
+    ["Chat/Domain/UseCases/Upload.ts", "export function upload() { return 42; }"],
+    ["ChatArchive/Archive.ts", "export function archive() { return 0; }"],
+  ];
+  await mkdir(repository);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  for (const [path, source] of files) {
+    await mkdir(dirname(join(repository, path)), { recursive: true });
+    await writeFile(join(repository, path), source);
+  }
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(7000);
+  await page.goto(server.url);
+  const map = page.locator("#map-nodes");
+  const path = page.locator("#map-folder-path [aria-current]");
+  const folder = map.locator('[data-kind="folder"][data-path="Chat"]');
+  const child = map.locator('[data-kind="folder"][data-path="Chat/Domain"]');
+  const file = map.locator('[data-kind="file"][data-path="Chat/Domain/UseCases/Upload.ts"]');
+  const fn = map.locator('[data-kind="function"][data-path="Chat/Domain/UseCases/Upload.ts"]');
+  const camera = () => map.evaluate(el => el.style.transform);
+  const direct = async () => {
+    assert.equal(await path.innerText(), "Chat");
+    assert.deepEqual(await map.locator("[data-path]").evaluateAll(nodes => nodes.map(node => node.dataset.path).sort()),
+      ["Chat/Domain", "Chat/Root.ts"]);
+  };
+  await folder.click();
+  await child.waitFor();
+  await direct();
+  await page.waitForFunction(() => document.querySelector("#map-nodes").hasAttribute("data-live-overview"));
+  await page.evaluate(async () => {
+    const { RepositoryOverview } = await import("/map-overview.js");
+    const draw = RepositoryOverview.prototype.draw;
+    RepositoryOverview.prototype.draw = function (...args) {
+      draw.apply(this, args);
+      if (this.folder === "Chat") window.folderRelations = this.groupEdges.length;
+    };
+  });
+  await page.waitForFunction(() => window.folderRelations !== undefined);
+  assert.equal(await page.evaluate(() => window.folderRelations), 1);
+  await page.waitForFunction(() => {
+    const dots = [...document.querySelectorAll("#map-nodes [data-direct-item]")];
+    const positions = dots.map(dot => dot.getBoundingClientRect());
+    window.initialDots ??= positions;
+    return positions.length === 2 && positions.every(({ x, y }, i) =>
+      Math.hypot(x - window.initialDots[i].x, y - window.initialDots[i].y) > 1);
+  });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.waitForFunction(() => document.querySelector("#map-nodes").style.transform === "translate(0px, 0px) scale(1)");
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  await map.locator('[data-path="Chat/Root.ts"]').press("Enter");
+  await dialog.getByRole("heading", { name: "Root.ts" }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await map.locator('[data-path="Chat/Root.ts"]').evaluate(el => el === document.activeElement), true);
+  const center = await child.locator(".map-dot").boundingBox();
+  await page.mouse.move(center.x + center.width / 2, center.y + center.height / 2);
+  await page.mouse.wheel(0, -530);
+  await file.waitFor();
+  assert.equal(await fn.count(), 0);
+  const fileCamera = await camera();
+  await file.press("Enter");
+  await dialog.getByText("export function upload() { return 42; }", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  const filePosition = await file.boundingBox();
+  await page.mouse.move(filePosition.x + filePosition.width / 2, filePosition.y + filePosition.height / 2);
+  await page.mouse.wheel(0, -630);
+  await fn.waitFor();
+  const before = await camera();
+  await fn.press("Enter");
+  await dialog.getByRole("heading", { name: "upload" }).waitFor();
+  assert.equal(await path.innerText(), "Chat");
+  assert.equal(await camera(), before);
+  await page.keyboard.press("Escape");
+  assert.equal(await fn.evaluate(el => el === document.activeElement), true);
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  await file.waitFor({ state: "detached" });
+  await direct();
+  await child.press("Enter");
+  await page.getByRole("button", { name: "뒤로 가기", exact: true }).click();
+  assert.equal(await camera(), before);
+  assert.equal(await fn.getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: "뒤로 가기", exact: true }).click();
+  assert.equal(await file.getAttribute("aria-pressed"), "true");
+  assert.equal(await camera(), fileCamera);
+  await page.getByRole("button", { name: "앞으로 가기", exact: true }).click();
+  assert.equal(await fn.getAttribute("aria-pressed"), "true");
+  assert.equal(await camera(), before);
+  await page.getByRole("button", { name: "선택 해제" }).click();
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  await file.waitFor({ state: "detached" });
+  await direct();
+  await page.locator("#map-folder-path").getByRole("button", { name: "전체 지도", exact: true }).click();
+  const explorer = page.locator("#directory-list");
+  await explorer.locator('summary[aria-label="Example 목록"]').click();
+  await explorer.locator('button.explorer-folder-name[title="Chat"]').click();
+  await direct();
+});
+
 test("지도 방문 이력이 폴더와 코드 선택, 카메라를 복원한다", { timeout: 40_000 }, async (t) => {
   const { project, repository, after } = await makeFixture(t, "Example");
   const chat = "App/Chat";
@@ -3493,10 +4113,11 @@ test("지도 방문 이력이 폴더와 코드 선택, 카메라를 복원한다
   assert.notEqual(chatCamera, overview);
   assert.equal(await current.textContent(), "Chat");
   const directPaths = await marks.locator("[data-path]").evaluateAll(nodes => nodes.map(node => node.dataset.path));
-  await marker(domain).click();
+  await clickMovingFolder(page, marker(domain));
   await settle();
   assert.equal(await current.textContent(), "Domain");
   await map.getByRole("button", { name: "확대", exact: true }).click();
+  await settle();
   const domainCamera = await camera();
   await marker(useCases).press("Enter");
   await settle();
@@ -4156,7 +4777,8 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
   });
   await page.mouse.move(wheelX, wheelY);
   await page.mouse.wheel(0, -110);
-  await page.waitForFunction(([node, scale]) => new DOMMatrix(getComputedStyle(node).transform).a > scale,
+  await page.waitForFunction(([node, scale]) =>
+    Math.abs(new DOMMatrix(getComputedStyle(node).transform).a - scale * Math.exp(110 * .0015)) < .00001,
     [await camera.elementHandle(), initialView.scale]);
   const zoomed = await cameraState();
   const ratio = zoomed.scale / initialView.scale;
