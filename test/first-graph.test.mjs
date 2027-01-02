@@ -2916,12 +2916,14 @@ test("들여쓴 한 줄 함수는 발췌문과 파일 줄의 지문으로 연결
   const fullLine = (side, line) => ({ ...side, digest: createHash("sha256").update(line).digest("hex") });
   await api({ ...request, revision: saved.revision, from: fullLine(from, swift), to: fullLine(to, script) });
   assert.deepEqual((await group()).manualConnections.map(link => link.id), ["send"]);
-  await api({ ...request, revision: (await api()).revision });
-  await api({ ...request, revision: (await api()).revision, from: fullLine(from, swift.replace("consume", "other")) }, 409);
-  await api({ ...request, revision: (await api()).revision, from: { ...from, lines: 2 } }, 409);
+  const { revision } = await api();
+  await api({ ...request, revision, from: fullLine(from, swift.replace("consume", "other")) }, 409);
+  await api({ ...request, revision, from: { ...from, lines: 2 } }, 409);
   await atomicSave(appFile, ["struct Sender {", swift, "}", "struct Duplicate {", "    " + swift.trim(), "}"].join("\n"));
-  await group(client.publication);
-  assert.equal((await api()).connections[0].status, "review");
+  const updated = await group(client.publication);
+  const review = await api();
+  assert.equal(review.connections[0].status, "review");
+  await api({ ...request, revision: review.revision, from: { ...from, publication: updated.repositories[0].publication } }, 409);
 });
 
 test("직접 확인한 연결은 원문이 달라지면 숨기고 양쪽 재등록으로만 복원한다", { timeout: 70_000 }, async t => {
@@ -2988,7 +2990,8 @@ test("직접 확인한 연결은 원문이 달라지면 숨기고 양쪽 재등�
   const during = await group();
   assert.equal(during.repositories[1].publication, backend.publication);
   assert.deepEqual(during.manualConnections.map(item => item.id), ["upload", "receipt"]);
-  assert.deepEqual(during.connections, []);
+  const automatic = [{ from: "app", to: "server", method: "POST", path: "/photos", ambiguous: false }];
+  assert.deepEqual(during.connections, automatic);
   await api({ ...request, revision: (await api()).revision }, 409);
   await writeFile(join(barriers, pending.replace("ready-", "release-")), "");
   view = await ready(backend.publication);
@@ -2999,7 +3002,7 @@ test("직접 확인한 연결은 원문이 달라지면 숨기고 양쪽 재등�
   const movingView = await group();
   assert.equal(movingView.repositories[1].publication, previous);
   assert.deepEqual(movingView.manualConnections.map(item => item.id), ["upload", "receipt"]);
-  assert.deepEqual(movingView.connections, []);
+  assert.deepEqual(movingView.connections, automatic);
   await writeFile(join(barriers, moving.replace("ready-", "release-")), "");
   view = await ready(previous);
   assert.equal((await api()).connections[0].to.line, to.line + 1);

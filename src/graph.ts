@@ -45,6 +45,7 @@ export interface ManualConnection {
   id: string;
   from: { repository: string; node: string };
   to: { repository: string; node: string };
+  http?: { method: string; path: string };
 }
 
 export type ConnectionEvidence = ManualConnection["from"] & { path: string; line: number; lines: number; digest: string };

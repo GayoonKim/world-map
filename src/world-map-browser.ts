@@ -966,7 +966,9 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     if (drag || event.button !== 0) return;
     const target = event.target instanceof Element ? event.target : undefined;
     const hit = overview.length ? pickOverview(event) : undefined;
-    if (target?.closest("button") && (!hit || target.closest(".map-label, .map-dot"))) return;
+    // 움직이는 점 위에 다른 이름표가 겹쳐도 누른 순간의 점을 먼저 선택한다.
+    if (target?.closest("button") && (!hit || target.closest(".map-dot") ||
+        (target.closest(".map-label") && !target.closest("[data-overview-label]")))) return;
     if (target?.closest("button") && hit) event.preventDefault();
     movement = undefined;
     drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, camera: currentCamera(),
@@ -1700,10 +1702,15 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       } else links.push(link);
     }
     manualLinks = [];
+    const shownRoutes = new Set<string>();
     for (const link of fullMap ? view.manualConnections ?? [] : []) {
       const from = clouds.get(link.from.repository)?.markers.get(link.from.node);
       const to = clouds.get(link.to.repository)?.markers.get(link.to.node);
       if (!from || !to) continue;
+      if (link.http) {
+        const { method, path } = link.http;
+        shownRoutes.add(JSON.stringify([link.from.repository, link.to.repository, method, path]));
+      }
       // 이름표를 생략해도 점의 화면 좌표는 매 프레임 갱신된다.
       const emphasis = [link.from, link.to].some(side =>
         selected?.repository === side.repository && selected.node.id === side.node);
@@ -1711,7 +1718,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       accessible.push(`${names.get(link.from.repository)} ${from.node.label} → ${names.get(link.to.repository)} ${to.node.label}`);
     }
     for (const connection of flow ? [] : view.connections) {
-      if (connection.ambiguous) continue;
+      const { from: source, to: target, method, path } = connection;
+      if (connection.ambiguous || shownRoutes.has(JSON.stringify([source, target, method, path]))) continue;
       const from = anchors.get(connection.from), to = anchors.get(connection.to);
       if (!from || !to) continue;
       accessible.push(`${names.get(connection.from)} → ${connection.method} ${connection.path} → ${names.get(connection.to)}`);

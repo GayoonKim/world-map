@@ -10,7 +10,7 @@ import { promisify } from "node:util";
 import { watch } from "chokidar";
 import { json, readJsonInput, RequestError } from "./local-http.js";
 import { readCodeSearch, readGraph } from "./database.js";
-import { ConnectionRegistry, visibleConnections, type ConnectionSource } from "./connections.js";
+import { ConnectionRegistry, manualReferences, type ConnectionSource } from "./connections.js";
 import { readPublishedNode } from "./published-source.js";
 import { trackedFileId, type AnalysisRequest, type AnalysisResult, type EvidenceResult, type GroupView, type HttpConnection, type HttpFact,
   type PublishedSource, type RepositorySearch, type RepositoryState } from "./graph.js";
@@ -878,7 +878,7 @@ async function readGroup(): Promise<GroupView> {
     if (currentConnections !== connections || items.length !== repositories.size ||
         items.some(item => repositories.get(item.repository.id)?.state !== item.repository) ||
         result && result.registry.revision !== manual.revision) continue;
-    return { repositories: items, ...visibleConnections(result?.active ?? [], currentConnections) };
+    return { repositories: items, connections: currentConnections, manualConnections: manualReferences(result?.active ?? []) };
   }
 }
 

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
 import { readRecordFile, withRecordLock, writeRecordFile } from "./finish-record.js";
-import type { ConnectionEvidence as Endpoint, EvidenceResult, HttpConnection, HttpFact } from "./graph.js";
+import type { ConnectionEvidence as Endpoint, EvidenceResult, HttpFact, ManualConnection } from "./graph.js";
 import { httpMethods, isStaticHttpPath } from "./group.js";
 import { RequestError } from "./local-http.js";
 import { hasFunctionOwner, readPublishedNode } from "./published-source.js";
@@ -10,7 +10,7 @@ type Connection = {
   id: string;
   from: Endpoint;
   to: Endpoint;
-  http?: { method: string; path: string };
+  http?: ManualConnection["http"];
   status: "confirmed" | "review";
 };
 type Registry = { schemaVersion: 1; revision: string; connections: Connection[] };
@@ -84,13 +84,20 @@ function locate(endpoint: Endpoint, file: string, excerpt: { path: string; line:
   if (excerpt.path !== endpoint.path) return null;
   const lines = file.split(/\r?\n/);
   const declaration = excerpt.text.split(/\r?\n/);
+  // 선언 첫 줄의 들여쓰기는 발췌문에서 빠진다. 두 지문 모두 같은 범위로 중복을 검사한다.
+  const first = declaration.slice(0, endpoint.lines).join("\n");
+  const firstLine = lines.slice(excerpt.line - 1, excerpt.line - 1 + endpoint.lines).join("\n");
+  const declarationStart = endpoint.lines <= declaration.length && first === firstLine.replace(/^[ \t]+/, "") &&
+    (digest(firstLine) === endpoint.digest || digest(first) === endpoint.digest);
   let match: number | undefined;
   for (let i = 0; i + endpoint.lines <= lines.length; i++) {
     const span = lines.slice(i, i + endpoint.lines).join("\n");
-    if (!span.trim() || digest(span) !== endpoint.digest) continue;
+    if (!span.trim()) continue;
+    if (declarationStart ? span.replace(/^[ \t]+/, "") !== first : digest(span) !== endpoint.digest) continue;
     if (match !== undefined) return null;
     const offset = i + 1 - excerpt.line;
-    if (offset < 0 || declaration.slice(offset, offset + endpoint.lines).join("\n") !== span) return null;
+    if (offset < 0 || offset + endpoint.lines > declaration.length) return null;
+    if (declarationStart ? offset !== 0 : declaration.slice(offset, offset + endpoint.lines).join("\n") !== span) return null;
     match = i + 1;
   }
   return match === undefined ? null : { ...endpoint, line: match };
@@ -147,17 +154,11 @@ function matchesHttp(link: Connection, sources: Sources): boolean {
   return Boolean(matches(from, "request") && matches(to, "route"));
 }
 
-function sameRoute(link: Connection, http: HttpConnection): boolean {
-  return link.from.repository === http.from && link.to.repository === http.to &&
-    link.http?.method === http.method && link.http.path === http.path;
-}
-
-export function visibleConnections(active: Connection[], http: HttpConnection[]) {
+export function manualReferences(active: Connection[]): ManualConnection[] {
   const reference = ({ repository, node }: Endpoint) => ({ repository, node });
-  return {
-    connections: http.filter(route => !active.some(link => sameRoute(link, route))),
-    manualConnections: active.map(({ id, from, to }) => ({ id, from: reference(from), to: reference(to) })),
-  };
+  return active.map(({ id, from, to, http }) => ({
+    id, from: reference(from), to: reference(to), ...(http ? { http } : {}),
+  }));
 }
 
 export class ConnectionRegistry {
