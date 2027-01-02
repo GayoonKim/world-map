@@ -3170,8 +3170,10 @@ test("움직이는 전체 지도에서 누른 순간의 점만 선택하고 끌�
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "sample");
   await mkdir(join(repository, "App"), { recursive: true });
-  await writeFile(join(repository, "App", "Code.ts"), Array.from({ length: 128 },
-    (_, index) => `export function handler${index}() { return ${index} }`).join("\n"));
+  const codePath = join(repository, "App", "Code.ts");
+  const source = Array.from({ length: 128 },
+    (_, index) => `export function handler${index}() { return ${index} }`).join("\n");
+  await writeFile(codePath, source);
   await mkdir(join(project, ".worldmap"));
   await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "sample", path: repository }));
   const server = await startServer(project);
@@ -3288,6 +3290,14 @@ test("움직이는 전체 지도에서 누른 순간의 점만 선택하고 끌�
   const zoomIn = page.getByRole("button", { name: "확대", exact: true });
   const zoomOut = page.getByRole("button", { name: "축소", exact: true });
   const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  const camera = () => markers.evaluate(el => el.style.transform);
+  const checkDismissed = async (point, before) => {
+    await dialog.waitFor({ state: "hidden" });
+    assert.equal(await active.count(), 0);
+    assert.equal(await page.getByRole("button", { name: "선택 해제" }).isVisible(), false);
+    assert.equal(await camera(), before);
+    assert.equal(await point.evaluate(el => el === document.activeElement), true);
+  };
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.getByRole("button", { name: "초기화", exact: true }).click();
   await visibleNames("folder").first().waitFor();
@@ -3295,25 +3305,36 @@ test("움직이는 전체 지도에서 누른 순간의 점만 선택하고 끌�
   for (let i = 0; i < 3; i++) await zoomIn.click();
   await visibleNames("file").first().waitFor();
   assert.equal(await visibleNames("function").count(), 0);
+  const file = markers.getByRole("button", { name: "Code.ts", exact: true });
+  await file.press("Enter");
+  await dialog.getByRole("heading", { name: "Code.ts", exact: true }).waitFor();
+  const fileCamera = await camera();
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  await checkDismissed(file, fileCamera);
   for (let i = 0; i < 4; i++) await zoomIn.click();
   await visibleNames("function").first().waitFor();
   const names = await visibleNames("function").evaluateAll(items => items.map(item => item.textContent));
   assert.ok(names.length > 1);
-  const camera = () => markers.evaluate(el => el.style.transform);
   const before = await camera();
   const firstFunction = markers.getByRole("button", { name: names[0], exact: true });
   await firstFunction.press("Enter");
   await dialog.getByRole("heading", { name: names[0], exact: true }).waitFor();
+  await atomicSave(codePath, source.replaceAll("return ", "return 1000 + "));
+  await dialog.locator("#node-source-code").filter({ hasText: "1000" }).waitFor();
   await page.keyboard.press("Escape");
-  assert.equal(await camera(), before);
-  assert.equal(await firstFunction.evaluate(el => el === document.activeElement), true);
+  await checkDismissed(firstFunction, before);
   const secondFunction = markers.getByRole("button", { name: names[1], exact: true });
   await secondFunction.press("Space");
   await dialog.getByRole("heading", { name: names[1], exact: true }).waitFor();
-  await page.keyboard.press("Escape");
+  await dialog.getByRole("button", { name: "코드 창 닫기" }).click();
+  await checkDismissed(secondFunction, before);
   await page.getByRole("button", { name: "뒤로 가기", exact: true }).click();
   assert.equal(await camera(), before);
   assert.equal(await firstFunction.getAttribute("aria-pressed"), "true");
+  assert.equal(await dialog.isVisible(), false);
+  await page.getByRole("button", { name: "앞으로 가기", exact: true }).click();
+  assert.equal(await secondFunction.getAttribute("aria-pressed"), "true");
+  assert.equal(await dialog.isVisible(), false);
   await page.getByRole("button", { name: "선택 해제" }).click();
   for (let i = 0; i < 4; i++) await zoomOut.click();
   await visibleNames("function").first().waitFor({ state: "detached" });

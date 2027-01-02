@@ -534,8 +534,9 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     ctx.shadowColor = "#61e9cf";
     ctx.shadowBlur = 8;
     ctx.lineCap = "round";
-    for (const { from, to, emphasis } of manualLinks) {
+    for (const { from, to, emphasis: selectedEndpoint } of manualLinks) {
       const { control, angle, end } = quadraticLink(from, to, 0, false);
+      const emphasis = selection && selectedEndpoint;
       ctx.globalAlpha = emphasis ? 1 : selection ? .26 : .8;
       ctx.lineWidth = emphasis ? 2.3 : 1.6;
       ctx.beginPath();
@@ -1027,7 +1028,10 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   function saveVisit(): void {
     if (!flow) {
       const current = movement && !movement.zoom ? movement.to : camera;
-      visits[visitIndex] = { folder, selection, beforeFocus, camera: current && cameraSnapshot(current) };
+      // 원문을 닫은 뒤에도 다음 점에서 뒤로 가면 직전에 본 점으로 돌아간다.
+      const previous = visits[visitIndex]?.selection;
+      const saved = !selection && previous?.overview && !previous.restoreSource && isFullMap() ? previous : selection;
+      visits[visitIndex] = { folder, selection: saved, beforeFocus, camera: current && cameraSnapshot(current) };
     }
   }
 
@@ -1753,7 +1757,16 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       applyCamera();
     },
     sourceClosed(repository: string, id: string): void {
-      if (selection?.repository === repository && selection.node.id === id) selection.restoreSource = false;
+      if (selection?.repository !== repository || selection.node.id !== id) return;
+      selection.restoreSource = false;
+      if (!selection.overview || !layer.hasAttribute("data-live-overview")) return;
+      saveVisit();
+      selection = undefined;
+      pulseStart = undefined;
+      points.get(pointKey(repository, id))?.setAttribute("aria-pressed", "false");
+      paint();
+      onSelect();
+      updateHistoryControls();
     },
     focusNode(repository: string, id: string): void {
       const point = points.get(pointKey(repository, id));
