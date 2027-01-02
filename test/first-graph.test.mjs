@@ -1811,6 +1811,30 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     t.diagnostic(`Chrome ${browser.version()}에서 앱과 서버의 원문, 흐름 지도 복귀, 1280px 및 520px에서 폴더와 파일 확장을 확인했습니다.`);
   });
 
+async function connectionApi(url) {
+  const headers = { "x-world-map-project": (await fetch(url)).headers.get("x-world-map-project") };
+  const api = async (body, status = 200) => {
+    const response = await fetch(url + "/api/connections", body ? {
+      method: "POST", headers: { ...headers, origin: url, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    } : { headers });
+    const result = await response.json();
+    assert.equal(response.status, status, JSON.stringify(result));
+    return result;
+  };
+  const endpoint = async (entry, label, fragment) => {
+    const node = entry.graph.nodes.find(node => node.label === label);
+    const query = new URLSearchParams({ repository: entry.repository.id, node: node.id, publication: entry.publication });
+    const source = await (await fetch(url + "/api/node-source?" + query)).json();
+    const lines = source.text.split("\n");
+    const offset = lines.findIndex(line => line.includes(fragment));
+    assert.ok(offset >= 0);
+    return { repository: entry.repository.id, node: node.id, path: node.path, publication: entry.publication,
+      line: source.line + offset, lines: 1, digest: createHash("sha256").update(lines[offset]).digest("hex") };
+  };
+  return { api, endpoint };
+}
+
 test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 중복 라우트는 연결하지 않는다",
   { timeout: 35_000 }, async t => {
     const { root, project, after } = await makeWorkspace(t);
@@ -1858,20 +1882,22 @@ test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 �
     const swiftLocation = (symbol, line) => ({ repository: app.id, path: "src/PhotoSender.swift", symbol, line });
     const attach = swiftLocation("attachPhoto(_:)", 3), send = swiftLocation("sendPhoto(_:)", 6);
     const receive = { repository: backend.id, path: "src/routes.ts", symbol: "receivePhoto", line: 3 };
-    const result = await call("show_code_flow", { title: "Swift 사진 첨부와 전송", start: attach, segments: [
+    const showFlow = () => call("show_code_flow", { title: "Swift 사진 첨부와 전송", start: attach, segments: [
       { kind: "call", from: attach, to: send },
       { kind: "request", from: send, to: receive, request: swiftLocation("URLSession.shared.upload", 11),
         route: { ...receive, symbol: "app.post", line: 4 } },
       { kind: "response", from: receive, to: swiftLocation("sendPhoto", 11), requestSegment: 1, label: "202 Accepted" },
     ] });
+    const result = await showFlow();
     assert.equal(result.isError, false);
     await page.getByRole("heading", { name: "Swift 사진 첨부와 전송" }).waitFor();
     const relations = page.locator("#map-relations li");
-    assert.deepEqual(await relations.allTextContents(), [
+    const expected = [
       "photo-swift / attachPhoto(_:) → photo-swift / sendPhoto(_:)",
       "photo-swift / sendPhoto(_:) → photo-backend / receivePhoto (POST /images)",
       "photo-backend / receivePhoto → photo-swift / sendPhoto(_:) (202 Accepted)",
-    ]);
+    ];
+    assert.deepEqual(await relations.allTextContents(), expected);
     const markers = page.locator("#map-nodes");
     await markers.getByRole("button", { name: "sendPhoto(_:)", exact: true }).click();
     const source = page.locator("#node-source");
@@ -1884,6 +1910,16 @@ test("Chrome에서 Swift 앱과 백엔드의 HTTP 흐름 및 원문을 열고 �
     await read(/photo-swift \/ src\/PhotoSender\.swift:6/, "URLSession.shared.upload");
     await markers.getByRole("button", { name: "receivePhoto", exact: true }).click();
     await read(/photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
+    await page.getByRole("button", { name: "전체 지도 보기" }).click();
+    const { api, endpoint } = await connectionApi(server.url);
+    const from = await endpoint(group.repositories[0], send.symbol, "URLSession.shared.upload");
+    const to = await endpoint(group.repositories[1], "routes.ts", "app.post");
+    await api({ id: "upload", revision: (await api()).revision, from, to, http: { method: "POST", path: "/images" } });
+    await relations.getByText("photo-swift sendPhoto(_:) → photo-backend routes.ts", { exact: true }).waitFor({ state: "attached" });
+    assert.equal(await relations.count(), 1);
+    assert.equal((await showFlow()).isError, false);
+    assert.deepEqual(await relations.allTextContents(), expected);
+    assert.equal(await page.locator("#map-flow-boundary").isVisible(), false);
     await writeFile(alternateFile, route);
     await page.locator("#map-flow-boundary").waitFor();
     assert.deepEqual(await relations.allTextContents(), [
@@ -2847,6 +2883,47 @@ test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 �
   t.diagnostic(JSON.stringify({ browser: browser.version(), navigations, source: "validate.js", before: "validatePrimary", after: "validateAlternate" }));
 });
 
+test("들여쓴 한 줄 함수는 발췌문과 파일 줄의 지문으로 연결하고 중복 근거는 거절한다", { timeout: 30_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const app = join(root, "app"), backend = join(root, "backend"), config = join(project, ".worldmap");
+  for (const dir of [app, backend, config]) await mkdir(dir);
+  const swift = "  func send() { consume() }";
+  const script = "\tfunction receive() { return 1; }";
+  const appFile = join(app, "Sender.swift");
+  await writeFile(appFile, ["struct Sender {", swift, "}"].join("\n"));
+  await writeFile(join(backend, "receiver.ts"), script);
+  await writeFile(join(config, "repository.json"), JSON.stringify({ repositories: [
+    { id: "app", path: app }, { id: "backend", path: backend },
+  ] }));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const { api, endpoint } = await connectionApi(server.url);
+  const group = async previous => {
+    const deadline = performance.now() + 10_000;
+    while (performance.now() < deadline) {
+      const view = await (await fetch(server.url + "/api/group")).json();
+      if (view.repositories.every(entry => entry.repository.status === "ready") &&
+          view.repositories[0].publication !== previous) return view;
+      await wait(60);
+    }
+    assert.fail("최신 지도 공개본을 기다리는 시간이 초과됐습니다.");
+  };
+  const [client, service] = (await group()).repositories;
+  const from = await endpoint(client, "send()", "consume");
+  const to = await endpoint(service, "receive", "return");
+  const request = { id: "send", from, to, revision: (await api()).revision };
+  const saved = await api(request);
+  const fullLine = (side, line) => ({ ...side, digest: createHash("sha256").update(line).digest("hex") });
+  await api({ ...request, revision: saved.revision, from: fullLine(from, swift), to: fullLine(to, script) });
+  assert.deepEqual((await group()).manualConnections.map(link => link.id), ["send"]);
+  await api({ ...request, revision: (await api()).revision });
+  await api({ ...request, revision: (await api()).revision, from: fullLine(from, swift.replace("consume", "other")) }, 409);
+  await api({ ...request, revision: (await api()).revision, from: { ...from, lines: 2 } }, 409);
+  await atomicSave(appFile, ["struct Sender {", swift, "}", "struct Duplicate {", "    " + swift.trim(), "}"].join("\n"));
+  await group(client.publication);
+  assert.equal((await api()).connections[0].status, "review");
+});
+
 test("직접 확인한 연결은 원문이 달라지면 숨기고 양쪽 재등록으로만 복원한다", { timeout: 70_000 }, async t => {
   const { root, project, after } = await makeWorkspace(t);
   const app = join(root, "PhotoApp"), serverRoot = join(root, "PhotoServer");
@@ -2877,26 +2954,7 @@ test("직접 확인한 연결은 원문이 달라지면 숨기고 양쪽 재등�
   const rows = page.locator("#map-relations li");
   const http = rows.getByText("PhotoApp → POST /photos → PhotoServer", { exact: true });
   const group = async () => (await fetch(server.url + "/api/group")).json();
-  const headers = { "x-world-map-project": (await fetch(server.url)).headers.get("x-world-map-project") };
-  const api = async (body, status = 200) => {
-    const response = await fetch(server.url + "/api/connections", body ? {
-      method: "POST", headers: { ...headers, origin: server.url, "content-type": "application/json" },
-      body: JSON.stringify(body),
-    } : { headers });
-    const result = await response.json();
-    assert.equal(response.status, status, JSON.stringify(result));
-    return result;
-  };
-  const endpoint = async (entry, label, fragment) => {
-    const node = entry.graph.nodes.find(node => node.label === label);
-    const query = new URLSearchParams({ repository: entry.repository.id, node: node.id, publication: entry.publication });
-    const source = await (await fetch(server.url + "/api/node-source?" + query)).json();
-    const lines = source.text.split("\n");
-    const offset = lines.findIndex(line => line.includes(fragment));
-    assert.ok(offset >= 0);
-    return { repository: entry.repository.id, node: node.id, path: node.path, publication: entry.publication,
-      line: source.line + offset, lines: 1, digest: createHash("sha256").update(lines[offset]).digest("hex") };
-  };
+  const { api, endpoint } = await connectionApi(server.url);
   const ready = async (previous, count = 2) => {
     const deadline = performance.now() + 12_000;
     while (performance.now() < deadline) {
@@ -3325,6 +3383,28 @@ test("움직이는 전체 지도에서 누른 순간의 점만 선택하고 끌�
   await visibleNames("function").first().waitFor();
   const names = await visibleNames("function").evaluateAll(items => items.map(item => item.textContent));
   assert.ok(names.length > 1);
+  // 이름표가 덮은 점을 눌러도 해당 점의 원문을 열어야 한다.
+  const overlap = await page.evaluate(() => {
+    const stage = document.querySelector("#map-stage").getBoundingClientRect();
+    const labels = [...document.querySelectorAll('#map-nodes [data-kind="function"] .map-label')];
+    const label = labels[0];
+    const point = [...window.currentMap.markers.values()].find(marker => marker.node.kind === "function" &&
+      marker.node.id !== label.parentElement.dataset.node && marker.screen.x > 40 && marker.screen.y > 100 &&
+      marker.screen.x < stage.width - 40 && marker.screen.y < stage.height - 70);
+    const x = point.screen.x + stage.left, y = point.screen.y + stage.top;
+    const bounds = label.getBoundingClientRect();
+    label.parentElement.style.zIndex = "10";
+    label.style.transform = "translate(" + (x - bounds.left - bounds.width / 2) + "px, " +
+      (y - bounds.top - bounds.height / 2) + "px)";
+    const covering = document.elementFromPoint(x, y)?.closest("button")?.dataset.node;
+    return { x, y, expected: point.node.label, covering, label: label.parentElement.dataset.node };
+  });
+  assert.equal(overlap.covering, overlap.label);
+  await page.mouse.click(overlap.x, overlap.y);
+  await dialog.waitFor();
+  assert.equal(await dialog.getByRole("heading").textContent(), overlap.expected);
+  await page.keyboard.press("Escape");
+  await dialog.waitFor({ state: "hidden" });
   const before = await camera();
   const firstFunction = markers.getByRole("button", { name: names[0], exact: true });
   await firstFunction.press("Enter");
