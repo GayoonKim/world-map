@@ -22,6 +22,13 @@ interface MapItem {
 
 const angleStep = Math.PI * (3 - Math.sqrt(5));
 
+// 폴더와 파일을 같은 중심 주위에 배치하고 새 항목은 빈자리부터 찾는다.
+export function spiralPoint(index: number, spacing: number, rotation = 0): Point {
+  const distance = spacing * Math.sqrt(index);
+  const angle = index * angleStep + rotation;
+  return { x: Math.cos(angle) * distance, y: Math.sin(angle) * distance };
+}
+
 export function overlapping(a: MapArea, b: MapArea): boolean {
   return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
 }

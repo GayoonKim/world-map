@@ -13,6 +13,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright-core";
 import { matchHttp } from "../dist/group.js";
+import { RepositoryOverview } from "../dist/map-overview.js";
 import { extractHttpFacts } from "../dist/http.js";
 import { parsePhasePlan, parseTaskPlan, phaseOrder } from "../dist/plan.js";
 import { createTaskPlan, openTaskCatalogAt } from "../dist/tasks.js";
@@ -2921,6 +2922,126 @@ test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 �
   await reopened.locator("#map-relations li").getByText("사진 웹 → POST /photos → 미디어 서버", { exact: true })
     .waitFor({ state: "attached" });
   t.diagnostic("저장소 일부 실패, HTTP 최초 표시, 라우트 변경과 복원 시 한 응답으로 반영, 재실행 후 그룹 등록 복원");
+});
+
+test("전체 지도는 갱신 중 기존 점의 기준 위치와 관계를 유지하고 추가된 파일만 배치한다", () => {
+  const file = (path) => ({ id: path, kind: "file", path, label: path, line: 1 });
+  const nodes = Array.from({ length: 150 }, (_, i) => file(`App/Feature${i}.ts`));
+  const graph = { nodes, relations: [{ from: nodes[0].id, to: nodes[1].id, kind: "calls" }] };
+  const entry = { repository: { id: "app" }, graph, trackedPaths: [nodes[0].path, "README.md"] };
+  const blank = new RepositoryOverview({ ...entry, graph: { nodes: [], relations: [] }, trackedPaths: [] });
+  const first = new RepositoryOverview(entry, blank);
+  assert.equal(first.markers.size, nodes.length + 1);
+  assert.equal(first.edges.length, 1);
+  const region = { x: 0, y: 0, width: 500, height: 480 };
+  const origin = { x: 0, y: 0 };
+  const camera = { ...origin, scale: 1 };
+  first.project(region, camera, origin, 0, false);
+  const marker = first.markers.get(nodes[0].id);
+  const initial = { ...marker.screen };
+  first.project(region, camera, origin, 3000, false);
+  assert.ok([...first.markers.values()].every(({ screen }) =>
+    screen.x >= 0 && screen.y >= 0 && screen.x <= region.width && screen.y <= region.height));
+  const settled = { ...marker.screen };
+  first.project(region, camera, origin, 4500, false);
+  assert.notDeepEqual(initial, settled);
+  assert.notDeepEqual(settled, marker.screen);
+  assert.ok(Math.hypot(settled.x - marker.screen.x, settled.y - marker.screen.y) < 12);
+  const next = new RepositoryOverview({ ...entry, graph: {
+    nodes: [...nodes.slice(2), file("App/Added.ts")], relations: [],
+  } }, first);
+  next.project(region, camera, origin, 4500, false);
+  assert.equal(next.markers.has(nodes[0].id), false);
+  assert.equal(next.edges.length, 0);
+  assert.ok(next.markers.has("App/Added.ts"));
+  for (const node of nodes.slice(2)) {
+    assert.deepEqual(next.markers.get(node.id).screen, first.markers.get(node.id).screen);
+  }
+  next.project(region, camera, origin, 5000, true);
+  const staticPoint = { ...next.markers.get(nodes[2].id).screen };
+  next.project(region, camera, origin, 8000, true);
+  assert.deepEqual(next.markers.get(nodes[2].id).screen, staticPoint);
+});
+
+test("움직이는 전체 지도에서 누른 순간의 점만 선택하고 끌기와 취소를 구분한다", { timeout: 30_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "sample");
+  await mkdir(join(repository, "App"), { recursive: true });
+  await writeFile(join(repository, "App", "Code.ts"), Array.from({ length: 128 },
+    (_, index) => `export function handler${index}() { return ${index} }`).join("\n"));
+  await mkdir(join(project, ".worldmap"));
+  await writeFile(join(project, ".worldmap", "repository.json"), JSON.stringify({ id: "sample", path: repository }));
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1280, height: 800 } });
+  page.setDefaultTimeout(7000);
+  await page.goto(server.url);
+  const stage = page.locator("#map-stage");
+  await page.locator("#map-nodes[data-live-overview]").waitFor();
+  await page.evaluate(async () => {
+    const { RepositoryOverview } = await import("/map-overview.js");
+    const project = RepositoryOverview.prototype.project;
+    RepositoryOverview.prototype.project = function (...args) {
+      project.apply(this, args);
+      window.currentMap = this;
+    };
+    const stage = document.querySelector("#map-stage");
+    stage.addEventListener("pointerdown", event => {
+      const bounds = stage.getBoundingClientRect();
+      const point = { x: event.clientX - bounds.left, y: event.clientY - bounds.top };
+      const markers = [...window.currentMap.markers.values()];
+      const distance = marker => Math.hypot(marker.screen.x - point.x, marker.screen.y - point.y);
+      const nearest = markers.reduce((best, marker) => distance(marker) < distance(best) ? marker : best);
+      window.pressed = distance(nearest) < 6 ? nearest.node.id : undefined;
+      window.pointer = event.pointerId;
+    }, true);
+  });
+  await page.waitForFunction(() => window.currentMap);
+  const scale = () => page.locator("#map-nodes").evaluate(layer => new DOMMatrix(layer.style.transform).a);
+  const initialScale = await scale();
+  await page.mouse.move(650, 350);
+  await page.mouse.wheel(0, -120);
+  await page.waitForFunction(initial => new DOMMatrix(document.querySelector("#map-nodes").style.transform).a > initial, initialScale);
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  assert.equal(await scale(), initialScale);
+  assert.ok(await page.locator('#map-nodes [data-kind="folder"][data-path="App"]').isVisible());
+  const press = async () => {
+    const target = await page.evaluate(() => {
+      const bounds = document.querySelector("#map-stage").getBoundingClientRect();
+      for (const { screen } of window.currentMap.markers.values()) {
+        const x = Math.round(screen.x + bounds.left), y = Math.round(screen.y + bounds.top);
+        if (document.elementFromPoint(x, y)?.id === "map-stage") return { x, y };
+      }
+    });
+    await page.mouse.move(target.x, target.y);
+    await page.mouse.down();
+    assert.ok(await page.evaluate(() => window.pressed));
+    return target;
+  };
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const first = await press();
+  await page.mouse.move(first.x + 18, first.y + 12);
+  await page.mouse.up();
+  const active = page.locator('#map-nodes [aria-pressed="true"]');
+  assert.equal(await active.count(), 0);
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(resolve)));
+  await press();
+  await stage.evaluate(element => element.dispatchEvent(new PointerEvent("pointercancel", { pointerId: window.pointer })));
+  await page.mouse.up();
+  assert.equal(await active.count(), 0);
+  for (const settled of [false, true]) {
+    if (settled) await page.waitForFunction(() => performance.now() - window.currentMap.start > 3100);
+    await press();
+    const expected = await page.evaluate(() => window.pressed);
+    await wait(180);
+    await page.mouse.up();
+    await active.waitFor();
+    assert.deepEqual(JSON.parse(await active.getAttribute("data-point")), ["sample", expected]);
+    await page.getByRole("button", { name: "선택 해제" }).click();
+    await active.waitFor({ state: "detached" });
+  }
 });
 
 test("전체 지도에서 저장소와 폴더를 묶고 폴더 안의 긴 파일 이름을 온전히 읽고 연다", { timeout: 35_000 }, async (t) => {

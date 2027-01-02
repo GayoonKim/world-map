@@ -59,6 +59,7 @@ const staticFiles = new Map([
   ["/graph.js", [new URL("./graph.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/file-tree-browser.js", [new URL("./file-tree-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/map-spacing.js", [new URL("./map-spacing.js", import.meta.url), "text/javascript; charset=utf-8"]],
+  ["/map-overview.js", [new URL("./map-overview.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/world-map-browser.js", [new URL("./world-map-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/source-window-browser.js", [new URL("./source-window-browser.js", import.meta.url), "text/javascript; charset=utf-8"]],
   ["/source-prism.js", [new URL("./source-prism.js", import.meta.url), "text/javascript; charset=utf-8"]],

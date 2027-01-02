@@ -314,6 +314,18 @@ button:disabled { opacity: .65; cursor: default; }
   left: auto; right: calc(50% + 9px);
 }
 #map-nodes[data-spatial-map] .map-position[data-map-hidden] { visibility: hidden; }
+#map-nodes[data-live-overview] .map-cluster h2.map-position { width: max-content; }
+#map-nodes[data-live-overview] .map-cluster h2.map-position .map-label {
+  position: static; border: none; background: transparent;
+  white-space: nowrap; max-width: 38vw; text-overflow: ellipsis;
+}
+#map-nodes[data-live-overview] .map-cluster h2 .map-dot { margin-right: 4px; }
+#map-nodes[data-live-overview] .map-point { pointer-events: none; }
+#map-nodes[data-live-overview] .map-point[data-kind="folder"] .map-label {
+  left: 50%; transform: translateX(-50%); pointer-events: auto; white-space: nowrap;
+  background: #0a1322b8; color: #f3f7ff; max-width: 145px; font-size: 11px;
+}
+#map-nodes[data-live-overview] .map-point .map-dot { visibility: hidden; }
 #map-nodes[data-spatial-map] .map-cluster[data-color="1"] { --node-color: #8ed8c6; }
 #map-nodes[data-spatial-map] [data-folder-anchor] .map-anchor {
   border-radius: 1px; background: var(--node-color); box-shadow: 0 0 12px var(--node-color);

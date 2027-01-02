@@ -1,0 +1,285 @@
+import { fileTree } from "./file-tree-browser.js";
+import type { CodeNode, GroupView } from "./graph.js";
+import { spiralPoint, type MapArea } from "./map-spacing.js";
+
+type Repository = GroupView["repositories"][number];
+type Point = { x: number; y: number };
+type Camera = Point & { scale: number };
+type Group = Point & { radius: number; color: number; phase: number; screen: Point };
+type Marker = Point & { node: CodeNode; group: Group; phase: number; screen: Point; anchor?: Point };
+type Edge = { from: Marker; to: Marker; kind: "contains" | "calls" | "callback" };
+
+const palette = ["#c5b4ff", "#88c7ff", "#8ce3d2", "#ffbc93", "#ec9fca", "#f8d887", "#b2c4ff"];
+const folderOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
+const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
+
+function star(color: string): HTMLCanvasElement {
+  const image = document.createElement("canvas");
+  image.width = image.height = 32;
+  const ctx = image.getContext("2d")!;
+  const light = ctx.createRadialGradient(16, 16, 0, 16, 16, 16);
+  light.addColorStop(0, "#ffffff");
+  light.addColorStop(.23, color);
+  light.addColorStop(.36, color + "a6");
+  light.addColorStop(.58, color + "30");
+  light.addColorStop(1, color + "00");
+  ctx.fillStyle = light;
+  ctx.fillRect(0, 0, 32, 32);
+  return image;
+}
+
+let stars: HTMLCanvasElement[] | undefined;
+
+function phase(key: string): number {
+  let hash = 0;
+  for (let i = 0; i < key.length; i++) hash = Math.imul(hash, 31) + key.charCodeAt(i) | 0;
+  return (hash >>> 0) / 0x100000000 * Math.PI * 2;
+}
+
+// 큰 폴더만 하위 폴더로 나눠서 저장소 안의 주요 영역을 구분한다.
+function folderGroups(entry: Repository, nodes: CodeNode[]): Map<string, CodeNode[]> {
+  const tree = fileTree(entry.graph!, entry.trackedPaths);
+  const counts = new Map<string, number>();
+  for (const node of nodes) {
+    for (let path = folderOf(node.path); path; path = folderOf(path)) {
+      counts.set(path, (counts.get(path) ?? 0) + 1);
+    }
+  }
+  const expanded = new Set(entry.repository.mapExpandedPaths ?? []);
+  const groups = new Map<string, CodeNode[]>();
+  for (const node of nodes) {
+    const folders = node.path.split("/").slice(0, -1);
+    let path = "";
+    for (const folder of folders) {
+      path = path ? path + "/" + folder : folder;
+      const children = tree.get(path)?.folders;
+      if (!children?.size || (!expanded.has(path) && (counts.get(path) ?? 0) < Math.max(48, nodes.length * .30))) break;
+    }
+    const group = groups.get(path) ?? [];
+    group.push(node);
+    groups.set(path, group);
+  }
+  return groups;
+}
+
+function placeGroup(path: string, size: number, groups: Map<string, Group>): Group {
+  const radius = 7 + Math.sqrt(size) * 2.8;
+  const angle = phase(path);
+  const occupied = [...groups.values()];
+  let center = { x: 0, y: 0 };
+  // 큰 무리부터 놓고, 기존 폴더가 있으면 그 자리를 그대로 쓴다.
+  for (let step = 0; step < 2000; step++) {
+    center = spiralPoint(step, 7, angle);
+    if (occupied.every(group => distance(center, group) >= radius + group.radius + 3)) break;
+  }
+  return { ...center, radius, color: groups.size % palette.length, phase: angle, screen: { x: 0, y: 0 } };
+}
+
+function placeFiles(nodes: CodeNode[], group: Group, previous: Map<string, Marker>, markers: Map<string, Marker>): void {
+  const files = new Map<string, CodeNode[]>();
+  for (const node of nodes) {
+    const file = files.get(node.path) ?? [];
+    file.push(node);
+    files.set(node.path, file);
+  }
+  const ordered = [...files.values()].sort((a, b) => b.length - a.length);
+  const occupied = new Set<string>();
+  const cell = (x: number, y: number) => Math.round(x / 2) + ":" + Math.round(y / 2);
+  if (previous.size) {
+    for (const node of nodes) {
+      const marker = previous.get(node.id);
+      if (marker) occupied.add(cell(marker.x, marker.y));
+    }
+  }
+  let area = 0;
+  for (const file of ordered) {
+    const offset = spiralPoint(area + file.length * .5, group.radius / Math.sqrt(nodes.length), group.phase);
+    area += file.length;
+    const filePoint = file.find(node => node.kind === "file");
+    let anchor = (filePoint && previous.get(filePoint.id)) ?? { x: group.x + offset.x, y: group.y + offset.y };
+    let index = 0;
+    const rotation = phase(file[0].path);
+    for (const node of file) {
+      const old = previous.get(node.id);
+      const step = node === filePoint ? 0 : ++index;
+      const spot = spiralPoint(step, 2.8, rotation);
+      let x = old?.x ?? anchor.x + spot.x;
+      let y = old?.y ?? anchor.y + spot.y;
+      if (!old && previous.size) {
+        for (let attempt = 1; occupied.has(cell(x, y)); attempt++) {
+          const nearby = spiralPoint(attempt, 2.6, rotation);
+          x = anchor.x + spot.x + nearby.x;
+          y = anchor.y + spot.y + nearby.y;
+        }
+        occupied.add(cell(x, y));
+        if (node === filePoint) anchor = { x, y };
+      }
+      markers.set(node.id, { node, x, y, phase: phase(node.id), group, screen: { x: 0, y: 0 } });
+    }
+  }
+}
+
+function codeNodes(entry: Repository): CodeNode[] {
+  const nodes = entry.graph!.nodes.slice();
+  const ids = new Set(nodes.map(node => node.id));
+  for (const folder of fileTree(entry.graph!, entry.trackedPaths).values()) {
+    for (const file of folder.files) if (!ids.has(file.id)) nodes.push(file);
+  }
+  return nodes;
+}
+
+export class RepositoryOverview {
+  readonly groups = new Map<string, Group>();
+  readonly markers = new Map<string, Marker>();
+  readonly edges: Edge[] = [];
+  readonly colors = palette.map(() => [] as Marker[]);
+  readonly bounds: MapArea;
+  readonly repository: string;
+  private start?: number;
+  private anchored = false;
+  private readonly source: Repository;
+
+  constructor(entry: Repository, previous?: RepositoryOverview) {
+    this.source = entry;
+    this.repository = entry.repository.id;
+    this.start = previous?.start;
+    const nodes = codeNodes(entry);
+    const groups = folderGroups(entry, nodes);
+    for (const [path, group] of previous?.groups ?? []) {
+      if (groups.has(path)) this.groups.set(path, group);
+    }
+    for (const [path, members] of [...groups].sort((a, b) => b[1].length - a[1].length)) {
+      const group = this.groups.get(path) ?? placeGroup(path, members.length, this.groups);
+      this.groups.set(path, group);
+      placeFiles(members, group, previous?.markers ?? new Map(), this.markers);
+    }
+    let left = 0, top = 0, right = 0, bottom = 0;
+    for (const marker of this.markers.values()) {
+      this.colors[marker.group.color].push(marker);
+      left = Math.min(left, marker.x);
+      top = Math.min(top, marker.y);
+      right = Math.max(right, marker.x);
+      bottom = Math.max(bottom, marker.y);
+    }
+    this.bounds = previous?.markers.size ? previous.bounds : { x: left, y: top, width: right - left, height: bottom - top };
+    for (const { from, to, kind } of entry.graph!.relations) {
+      const a = this.markers.get(from), b = this.markers.get(to);
+      if (a && b) this.edges.push({ from: a, to: b, kind });
+    }
+  }
+
+  matches(entry: Repository): boolean {
+    return this.source.graph === entry.graph && this.source.trackedPaths === entry.trackedPaths &&
+      this.source.repository.mapExpandedPaths === entry.repository.mapExpandedPaths;
+  }
+
+  // 작은 지도에서는 기존 폴더와 파일의 이름표 위치를 기준으로 소속 점을 펼친다.
+  anchorTo(positions: Map<string, Point>): void {
+    this.anchored = true;
+    const files = new Map<string, Marker>();
+    for (const marker of this.markers.values()) {
+      if (marker.node.kind === "file") files.set(marker.node.path, marker);
+    }
+    for (const marker of this.markers.values()) {
+      const file = files.get(marker.node.path);
+      if (!file) continue;
+      const direct = positions.get(file.node.path);
+      const position = direct ?? positions.get(file.node.path.split("/")[0]) ?? positions.get("");
+      if (!position) continue;
+      const origin = direct ? file : file.group;
+      marker.anchor = { x: position.x + (marker.x - origin.x) * 5, y: position.y + (marker.y - origin.y) * 5 };
+    }
+  }
+
+  useRegion(): void {
+    if (!this.anchored) return;
+    this.anchored = false;
+    for (const marker of this.markers.values()) marker.anchor = undefined;
+  }
+
+  project(region: MapArea, camera: Camera, origin: Point, time: number, reduced: boolean): void {
+    const { x, y, width, height } = this.bounds;
+    const scale = Math.min(Math.max(1, region.width - 22) / Math.max(1, width),
+      Math.max(1, region.height - 22) / Math.max(1, height));
+    const centerX = region.x + region.width / 2;
+    const centerY = region.y + region.height / 2;
+    this.start ??= time;
+    const elapsed = reduced ? 3 : Math.max(0, time - this.start) / 1000;
+    const progress = Math.min(1, elapsed / 3);
+    const scatter = (1 - progress) ** 2;
+    const drift = elapsed * .36;
+    const spread = Math.min(region.width, region.height);
+    const offset = scatter * spread * .21;
+    const left = origin.x + camera.x + (centerX - (x + width / 2) * scale) * camera.scale;
+    const top = origin.y + camera.y + (centerY - (y + height / 2) * scale) * camera.scale;
+    const zoom = scale * camera.scale;
+    for (const group of this.groups.values()) {
+      group.screen.x = left + group.x * zoom + Math.sin(group.phase + drift) * 6 * camera.scale;
+      group.screen.y = top + group.y * zoom + Math.cos(group.phase + drift * .87) * 6 * camera.scale;
+    }
+    for (const marker of this.markers.values()) {
+      const angle = marker.phase + drift;
+      const { group, screen } = marker;
+      if (marker.anchor) {
+        const travel = marker.node.kind === "file" ? 0 : 2.2 + scatter * 26;
+        screen.x = origin.x + camera.x + (marker.anchor.x + Math.cos(angle) * travel) * camera.scale;
+        screen.y = origin.y + camera.y + (marker.anchor.y + Math.sin(angle) * travel) * camera.scale;
+        continue;
+      }
+      const travel = (offset + 2.8) * camera.scale;
+      screen.x = group.screen.x + (marker.x - group.x) * zoom + Math.cos(angle) * travel;
+      screen.y = group.screen.y + (marker.y - group.y) * zoom + Math.sin(angle) * travel;
+    }
+  }
+
+  draw(ctx: CanvasRenderingContext2D, scale: number, selected?: string): void {
+    const focus = selected && this.markers.get(selected);
+    for (const kind of ["contains", "calls", "callback"]) {
+      ctx.beginPath();
+      let hasEdges = false;
+      for (const edge of this.edges) {
+        if (edge.kind !== kind) continue;
+        const from = edge.from.screen, to = edge.to.screen;
+        ctx.moveTo(from.x, from.y);
+        ctx.lineTo(to.x, to.y);
+        hasEdges = true;
+      }
+      if (!hasEdges) continue;
+      ctx.strokeStyle = kind === "contains" ? "#a3bfff" : "#b6d5ff";
+      ctx.lineWidth = this.anchored ? 1.15 : kind === "contains" ? .65 : .85;
+      ctx.globalAlpha = focus ? .09 : kind === "contains" ? .18 : .24;
+      ctx.stroke();
+    }
+    const size = Math.min(16, 5.5 + scale * 2.1);
+    ctx.globalAlpha = focus ? .58 : .94;
+    stars ??= palette.map(star);
+    for (const [index, markers] of this.colors.entries()) {
+      const image = stars[index];
+      for (const { screen, node } of markers) {
+        const length = node.kind === "file" ? size * 1.5 : size;
+        ctx.drawImage(image, screen.x - length / 2, screen.y - length / 2, length, length);
+      }
+    }
+    ctx.globalAlpha = 1;
+    if (focus) {
+      const { x, y } = focus.screen;
+      ctx.strokeStyle = "#e2fff5";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      ctx.arc(x, y, 7, 0, Math.PI * 2);
+      ctx.stroke();
+    }
+  }
+
+  pick(point: Point, limit = 6): { node: CodeNode; distance: number } | undefined {
+    let closest: CodeNode | undefined;
+    for (const marker of this.markers.values()) {
+      const delta = distance(marker.screen, point);
+      if (delta < limit) {
+        closest = marker.node;
+        limit = delta;
+      }
+    }
+    return closest && { node: closest, distance: limit };
+  }
+}
