@@ -206,6 +206,16 @@ async function makeWorkspace(t) {
   return { root, project, after };
 }
 
+async function clickMovingFolder(page, folder) {
+  const dot = folder.locator(".map-dot");
+  await dot.waitFor();
+  const path = await folder.getAttribute("data-path");
+  await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
+  const bounds = await dot.boundingBox();
+  await page.mouse.click(bounds.x + bounds.width / 2, bounds.y + bounds.height / 2);
+  await page.locator("#map-folder-path [aria-current]").getByText(basename(path), { exact: true }).waitFor();
+}
+
 async function makeFixture(t, repositoryName = "repo") {
   const workspace = await makeWorkspace(t);
   const repository = join(workspace.root, repositoryName);
@@ -3656,7 +3666,7 @@ test("지도 원문 창에서 확장자별 핵심 구문의 색과 원문을 확
     if (dirname(path) !== currentFolder) {
       if (currentFolder) await map.getByRole("button", { name: "Source", exact: true }).click();
       currentFolder = dirname(path);
-      await map.locator(`[data-kind="folder"][data-path="${currentFolder}"]`).click();
+      await clickMovingFolder(page, map.locator(`[data-kind="folder"][data-path="${currentFolder}"]`));
     }
     await file(path).click();
     await code.getByText(text, { exact: true }).waitFor();
@@ -3690,7 +3700,7 @@ test("지도 원문 창에서 확장자별 핵심 구문의 색과 원문을 확
   }
 
   await map.getByRole("button", { name: "Source", exact: true }).click();
-  await map.locator('[data-kind="folder"][data-path="Source/Code"]').click();
+  await clickMovingFolder(page, map.locator('[data-kind="folder"][data-path="Source/Code"]'));
   const captured = Promise.withResolvers();
   const release = Promise.withResolvers();
   await page.route("**/api/node-source?*", async route => {
@@ -3861,7 +3871,7 @@ test("폴더 지도에서 직속 항목이 움직이고 확대하면 하위 파�
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "Example");
   const files = [
-    ["Chat/Root.ts", "export const root = 1;"],
+    ["Chat/Root.ts", "import { upload } from './Domain/UseCases/Upload.js'; export function root() { return upload(); }"],
     ["Chat/Domain/UseCases/Upload.ts", "export function upload() { return 42; }"],
     ["ChatArchive/Archive.ts", "export function archive() { return 0; }"],
   ];
@@ -3894,11 +3904,23 @@ test("폴더 지도에서 직속 항목이 움직이고 확대하면 하위 파�
   await folder.click();
   await child.waitFor();
   await direct();
+  await page.waitForFunction(() => document.querySelector("#map-nodes").hasAttribute("data-live-overview"));
+  await page.evaluate(async () => {
+    const { RepositoryOverview } = await import("/map-overview.js");
+    const draw = RepositoryOverview.prototype.draw;
+    RepositoryOverview.prototype.draw = function (...args) {
+      draw.apply(this, args);
+      if (this.folder === "Chat") window.folderRelations = this.groupEdges.length;
+    };
+  });
+  await page.waitForFunction(() => window.folderRelations !== undefined);
+  assert.equal(await page.evaluate(() => window.folderRelations), 1);
   await page.waitForFunction(() => {
-    const dots = [...document.querySelectorAll("#map-nodes [data-path] .map-dot")];
+    const dots = [...document.querySelectorAll("#map-nodes [data-direct-item]")];
     const positions = dots.map(dot => dot.getBoundingClientRect());
     window.initialDots ??= positions;
-    return positions.every(({ x, y }, i) => Math.hypot(x - window.initialDots[i].x, y - window.initialDots[i].y) > 1);
+    return positions.length === 2 && positions.every(({ x, y }, i) =>
+      Math.hypot(x - window.initialDots[i].x, y - window.initialDots[i].y) > 1);
   });
   await page.emulateMedia({ reducedMotion: "reduce" });
   await page.waitForFunction(() => document.querySelector("#map-nodes").style.transform === "translate(0px, 0px) scale(1)");
@@ -3906,6 +3928,7 @@ test("폴더 지도에서 직속 항목이 움직이고 확대하면 하위 파�
   await map.locator('[data-path="Chat/Root.ts"]').press("Enter");
   await dialog.getByRole("heading", { name: "Root.ts" }).waitFor();
   await page.keyboard.press("Escape");
+  assert.equal(await map.locator('[data-path="Chat/Root.ts"]').evaluate(el => el === document.activeElement), true);
   const center = await child.locator(".map-dot").boundingBox();
   await page.mouse.move(center.x + center.width / 2, center.y + center.height / 2);
   await page.mouse.wheel(0, -530);
@@ -4007,7 +4030,7 @@ test("지도 방문 이력이 폴더와 코드 선택, 카메라를 복원한다
   assert.notEqual(chatCamera, overview);
   assert.equal(await current.textContent(), "Chat");
   const directPaths = await marks.locator("[data-path]").evaluateAll(nodes => nodes.map(node => node.dataset.path));
-  await marker(domain).click();
+  await clickMovingFolder(page, marker(domain));
   await settle();
   assert.equal(await current.textContent(), "Domain");
   await map.getByRole("button", { name: "확대", exact: true }).click();

@@ -343,6 +343,19 @@ button:disabled { opacity: .65; cursor: default; }
 #map-nodes[data-folder-graph] .map-point[data-kind="file"] .map-dot {
   flex-basis: 8px; height: 8px;
 }
+#map-nodes[data-live-overview][data-folder-graph] .map-point .map-dot {
+  opacity: 0; pointer-events: auto;
+}
+#map-nodes[data-live-overview][data-folder-graph] .map-point[data-kind="folder"] .map-label {
+  top: auto;
+  bottom: calc(50% + 8px);
+}
+#map-nodes[data-live-overview][data-folder-graph] .map-point[data-kind="file"] .map-label {
+  max-width: min(210px, 40vw); text-overflow: ellipsis;
+}
+#map-nodes[data-spatial-map][data-folder-graph] [data-folder-anchor] .map-anchor {
+  border-radius: 50%; background: radial-gradient(circle, #fff 12%, var(--node-color) 56%, transparent 72%);
+}
 #map-nodes[data-spatial-map] .map-cluster[data-color="1"] { --node-color: #8ed8c6; }
 #map-nodes[data-spatial-map] [data-folder-anchor] .map-anchor {
   border-radius: 1px; background: var(--node-color); box-shadow: 0 0 12px var(--node-color);

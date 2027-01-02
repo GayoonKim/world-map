@@ -8,10 +8,26 @@ type Camera = Point & { scale: number };
 type Group = Point & { radius: number; color: number; phase: number; screen: Point; anchor?: Point };
 type Marker = Point & { node: CodeNode; group: Group; phase: number; screen: Point; anchor?: Point; minScale: number };
 type Edge = { from: Marker; to: Marker; kind: "contains" | "calls" | "callback" };
+type ProjectedEdge = { from: Group | Marker; to: Group | Marker };
+
+function projectEdges(edges: Edge[], endpoint: (marker: Marker) => Group | Marker): ProjectedEdge[] {
+  const pairs = new Map<Group | Marker, Set<Group | Marker>>();
+  const projected: ProjectedEdge[] = [];
+  for (const edge of edges) {
+    const from = endpoint(edge.from), to = endpoint(edge.to);
+    if (from === to || pairs.get(from)?.has(to) || pairs.get(to)?.has(from)) continue;
+    const neighbors = pairs.get(from) ?? new Set<Group | Marker>();
+    neighbors.add(to);
+    pairs.set(from, neighbors);
+    projected.push({ from, to });
+  }
+  return projected;
+}
 
 const palette = ["#c5b4ff", "#88c7ff", "#8ce3d2", "#ffbc93", "#ec9fca", "#f8d887", "#b2c4ff"];
 export const fileScale = 2;
-export const labelScale = (node: CodeNode) => node.kind === "file" ? fileScale : 5;
+const symbolScale = 5;
+export const labelScale = (node: CodeNode) => node.kind === "file" ? fileScale : symbolScale;
 const folderOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 
@@ -149,6 +165,8 @@ export class RepositoryOverview {
   readonly groups = new Map<string, Group>();
   readonly markers = new Map<string, Marker>();
   readonly edges: Edge[] = [];
+  readonly groupEdges: ProjectedEdge[] = [];
+  readonly fileEdges: ProjectedEdge[] = [];
   readonly colors = palette.map(() => [] as Marker[]);
   readonly bounds: MapArea;
   readonly repository: string;
@@ -167,7 +185,7 @@ export class RepositoryOverview {
       if (groups.has(path)) this.groups.set(path, group);
     }
     for (const [path, members] of [...groups].sort((a, b) => b[1].length - a[1].length)) {
-      const group = this.groups.get(path) ?? placeGroup(path, members.length, folder === undefined ? this.groups : new Map());
+      const group = this.groups.get(path) ?? placeGroup(path, members.length, this.groups);
       this.groups.set(path, group);
       placeFiles(members, group, previous?.markers ?? new Map(), this.markers, folder === undefined ? undefined : path);
     }
@@ -179,10 +197,27 @@ export class RepositoryOverview {
       right = Math.max(right, marker.x);
       bottom = Math.max(bottom, marker.y);
     }
+    if (folder !== undefined) {
+      for (const group of this.groups.values()) {
+        left = Math.min(left, group.x - group.radius);
+        top = Math.min(top, group.y - group.radius);
+        right = Math.max(right, group.x + group.radius);
+        bottom = Math.max(bottom, group.y + group.radius);
+      }
+    }
     this.bounds = previous?.markers.size ? previous.bounds : { x: left, y: top, width: right - left, height: bottom - top };
     for (const { from, to, kind } of entry.graph!.relations) {
       const a = this.markers.get(from), b = this.markers.get(to);
-      if (a && b) this.edges.push({ from: a, to: b, kind });
+      if (!a || !b) continue;
+      this.edges.push({ from: a, to: b, kind });
+    }
+    if (folder !== undefined) {
+      const files = new Map<string, Marker>();
+      for (const marker of this.markers.values()) {
+        if (marker.node.kind === "file") files.set(marker.node.path, marker);
+      }
+      this.groupEdges = projectEdges(this.edges, marker => marker.group);
+      this.fileEdges = projectEdges(this.edges, marker => files.get(marker.node.path) ?? marker.group);
     }
   }
 
@@ -243,12 +278,18 @@ export class RepositoryOverview {
         group.screen.y = origin.y + camera.y + (group.anchor.y + Math.cos(group.phase + drift * .87) * travel) * camera.scale;
         continue;
       }
-      group.screen.x = left + group.x * zoom + Math.sin(group.phase + drift) * 6 * camera.scale;
-      group.screen.y = top + group.y * zoom + Math.cos(group.phase + drift * .87) * 6 * camera.scale;
+      const travel = this.folder === undefined ? 6 : reduced ? 0 : 6 + scatter * spread * .16;
+      group.screen.x = left + group.x * zoom + Math.sin(group.phase + drift) * travel * camera.scale;
+      group.screen.y = top + group.y * zoom + Math.cos(group.phase + drift * .87) * travel * camera.scale;
     }
     for (const marker of this.markers.values()) {
       const angle = marker.phase + drift;
       const { group, screen } = marker;
+      if (this.folder !== undefined && !marker.minScale) {
+        screen.x = group.screen.x;
+        screen.y = group.screen.y;
+        continue;
+      }
       if (group.anchor) {
         const travel = marker.minScale && !reduced ? 2.8 + scatter * 20 : 0;
         const spacing = marker.minScale ? 4 : 0;
@@ -262,25 +303,38 @@ export class RepositoryOverview {
         screen.y = origin.y + camera.y + (marker.anchor.y + Math.sin(angle) * travel) * camera.scale;
         continue;
       }
-      const travel = (offset + 2.8) * camera.scale;
+      const travel = (this.folder !== undefined && reduced ? 0 : offset + 2.8) * camera.scale;
       screen.x = group.screen.x + (marker.x - group.x) * zoom + Math.cos(angle) * travel;
       screen.y = group.screen.y + (marker.y - group.y) * zoom + Math.sin(angle) * travel;
     }
   }
 
   draw(ctx: CanvasRenderingContext2D, scale: number, selected?: string): void {
-    const focus = selected && this.markers.get(selected);
-    if (this.folder !== undefined && scale >= fileScale) {
+    const current = selected ? this.markers.get(selected) : undefined;
+    const focus = current && current.minScale <= scale ? current : undefined;
+    if (this.folder !== undefined && scale < symbolScale) {
+      const edges = scale < fileScale ? this.groupEdges : this.fileEdges;
       ctx.beginPath();
-      for (const marker of this.markers.values()) {
-        if (marker.node.kind !== "file" || !marker.minScale) continue;
-        ctx.moveTo(marker.group.screen.x, marker.group.screen.y);
-        ctx.lineTo(marker.screen.x, marker.screen.y);
+      for (const { from, to } of edges) {
+        ctx.moveTo(from.screen.x, from.screen.y);
+        ctx.lineTo(to.screen.x, to.screen.y);
       }
-      ctx.strokeStyle = "#a3bfff";
+      ctx.strokeStyle = "#b6d5ff";
       ctx.lineWidth = .85;
-      ctx.globalAlpha = focus ? .09 : .25;
+      ctx.globalAlpha = focus ? .09 : .35;
       ctx.stroke();
+      if (focus) {
+        const endpoint = scale < fileScale ? focus.group : focus;
+        ctx.beginPath();
+        for (const { from, to } of edges) {
+          if (from !== endpoint && to !== endpoint) continue;
+          ctx.moveTo(from.screen.x, from.screen.y);
+          ctx.lineTo(to.screen.x, to.screen.y);
+        }
+        ctx.globalAlpha = 1;
+        ctx.lineWidth = 1.4;
+        ctx.stroke();
+      }
     }
     for (const kind of ["contains", "calls", "callback"]) {
       ctx.beginPath();
@@ -301,6 +355,17 @@ export class RepositoryOverview {
     const size = Math.min(16, 5.5 + scale * 2.1);
     ctx.globalAlpha = focus ? .58 : .94;
     stars ??= palette.map(star);
+    if (this.folder !== undefined && !this.anchored) {
+      for (const group of this.groups.values()) {
+        const { x, y } = group.screen;
+        const image = stars[group.color];
+        const halo = Math.min(128, 24 + group.radius * 1.6);
+        ctx.globalAlpha = focus ? .12 : .3;
+        ctx.drawImage(image, x - halo / 2, y - halo / 2, halo, halo);
+        ctx.globalAlpha = focus ? .58 : .94;
+        ctx.drawImage(image, x - 9, y - 9, 18, 18);
+      }
+    }
     for (const [index, markers] of this.colors.entries()) {
       const image = stars[index];
       for (const { screen, node, minScale } of markers) {
@@ -310,7 +375,7 @@ export class RepositoryOverview {
       }
     }
     ctx.globalAlpha = 1;
-    if (focus && focus.minScale <= scale) {
+    if (focus) {
       ctx.strokeStyle = "#d5ecff";
       ctx.lineWidth = 1.4;
       ctx.beginPath();
@@ -332,7 +397,7 @@ export class RepositoryOverview {
   pick(point: Point, limit = 6): { node: CodeNode; distance: number } | undefined {
     let closest: CodeNode | undefined;
     for (const marker of this.markers.values()) {
-      if (marker.minScale > this.scale || (this.folder !== undefined && !marker.minScale)) continue;
+      if (marker.minScale > this.scale || (this.folder !== undefined && this.anchored && !marker.minScale)) continue;
       const delta = distance(marker.screen, point);
       if (delta < limit) {
         closest = marker.node;
