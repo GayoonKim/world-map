@@ -277,6 +277,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   const clouds = new Map<string, MapCloud>();
   let compactLabels: boolean | undefined;
   let overview: OverviewScene[] = [];
+  let manualLinks: { from: Point; to: Point; emphasis: boolean }[] = [];
   let pointer: PointerEvent | undefined;
   const labelWidths = new Map<string, number>();
   let hiddenAt: number | undefined;
@@ -526,6 +527,35 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     return button;
   }
 
+  function drawManualLinks(ctx: CanvasRenderingContext2D): void {
+    if (!manualLinks.length) return;
+    ctx.save();
+    ctx.strokeStyle = "#90e9d5";
+    ctx.shadowColor = "#61e9cf";
+    ctx.shadowBlur = 8;
+    ctx.lineCap = "round";
+    for (const { from, to, emphasis } of manualLinks) {
+      const { control, angle, end } = quadraticLink(from, to, 0, false);
+      ctx.globalAlpha = emphasis ? 1 : selection ? .26 : .8;
+      ctx.lineWidth = emphasis ? 2.3 : 1.6;
+      ctx.beginPath();
+      ctx.moveTo(from.x, from.y);
+      ctx.quadraticCurveTo(control.x, control.y, end.x, end.y);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(end.x - 8 * Math.cos(angle - .48), end.y - 8 * Math.sin(angle - .48));
+      ctx.lineTo(end.x, end.y);
+      ctx.lineTo(end.x - 8 * Math.cos(angle + .48), end.y - 8 * Math.sin(angle + .48));
+      ctx.stroke();
+      for (const point of [from, to]) {
+        ctx.beginPath();
+        ctx.arc(point.x, point.y, 5.5, 0, 2 * Math.PI);
+        ctx.stroke();
+      }
+    }
+    ctx.restore();
+  }
+
   function drawOverview(ctx: CanvasRenderingContext2D, now: number): void {
     const camera = currentCamera();
     const origin = { x: stage.clientWidth / 2, y: stage.clientHeight / 2 };
@@ -550,6 +580,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       const selected = selection?.repository === cloud.repository ? selection.node.id : undefined;
       cloud.draw(ctx, camera.scale, selected);
     }
+    drawManualLinks(ctx);
     if (!live && camera.scale < fileScale && !layer.querySelector("[data-overview-label]")) return;
 
     const hovered = pointer && !drag ? pickOverview(pointer) : undefined;
@@ -1606,6 +1637,17 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
           { ...link, label: index === 0 ? label : undefined }));
       } else links.push(link);
     }
+    manualLinks = [];
+    for (const link of fullMap ? view.manualConnections ?? [] : []) {
+      const from = clouds.get(link.from.repository)?.markers.get(link.from.node);
+      const to = clouds.get(link.to.repository)?.markers.get(link.to.node);
+      if (!from || !to) continue;
+      // 이름표를 생략해도 점의 화면 좌표는 매 프레임 갱신된다.
+      const emphasis = [link.from, link.to].some(side =>
+        selected?.repository === side.repository && selected.node.id === side.node);
+      manualLinks.push({ from: from.screen, to: to.screen, emphasis });
+      accessible.push(`${names.get(link.from.repository)} ${from.node.label} → ${names.get(link.to.repository)} ${to.node.label}`);
+    }
     for (const connection of flow ? [] : view.connections) {
       if (connection.ambiguous) continue;
       const from = anchors.get(connection.from), to = anchors.get(connection.to);
@@ -1775,7 +1817,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     },
     update(next: GroupView, nextNames: Map<string, string>, nextFlow?: ResolvedFlowGraph): void {
       const flowChanged = (flow?.overviewRequestId ?? flow?.requestId) !== (nextFlow?.overviewRequestId ?? nextFlow?.requestId);
-      const changed = nextFlow !== flow || next.connections !== view.connections || next.repositories.length !== view.repositories.length ||
+      const changed = nextFlow !== flow || next.connections !== view.connections ||
+        next.manualConnections !== view.manualConnections || next.repositories.length !== view.repositories.length ||
         next.repositories.some((item, i) => view.repositories[i]?.graph !== item.graph ||
           view.repositories[i]?.trackedPaths !== item.trackedPaths ||
           view.repositories[i]?.repository.id !== item.repository.id || names.get(item.repository.id) !== nextNames.get(item.repository.id));

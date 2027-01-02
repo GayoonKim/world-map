@@ -10,7 +10,9 @@ import { promisify } from "node:util";
 import { watch } from "chokidar";
 import { json, readJsonInput, RequestError } from "./local-http.js";
 import { readCodeSearch, readGraph } from "./database.js";
-import { trackedFileId, type AnalysisRequest, type AnalysisResult, type GroupView, type HttpConnection, type HttpFact,
+import { ConnectionRegistry, visibleConnections, type ConnectionSource } from "./connections.js";
+import { readPublishedNode } from "./published-source.js";
+import { trackedFileId, type AnalysisRequest, type AnalysisResult, type EvidenceResult, type GroupView, type HttpConnection, type HttpFact,
   type PublishedSource, type RepositorySearch, type RepositoryState } from "./graph.js";
 import { matchHttp } from "./group.js";
 import { searchTerms } from "./search.js";
@@ -72,6 +74,7 @@ const staticFiles = new Map([
 ] as const);
 
 interface PublishedDatabase {
+  evidence?: EvidenceResult[];
   commit?: string;
   ruleRevision: number;
   publication: string;
@@ -104,14 +107,16 @@ interface Entry {
   timer?: ReturnType<typeof setTimeout>;
   unapplied: Set<string>;
   ruleRevision: number;
+  sourceRevision: number;
 }
 
 function repositoryEntry(state: RepositoryState): Entry {
-  return { state, unapplied: new Set(), ruleRevision: 0, watchGeneration: 0, watchAttempts: 0 };
+  return { state, unapplied: new Set(), ruleRevision: 0, sourceRevision: 0, watchGeneration: 0, watchAttempts: 0 };
 }
 
 const repositories = new Map<string, Entry>();
 let connections: HttpConnection[] = [];
+const manual = new ConnectionRegistry(config, connectionSnapshot);
 let registering = false;
 let stopping = false;
 const activeChildren = new Set<ReturnType<typeof fork>>();
@@ -307,6 +312,7 @@ function schedule(repository: Entry): void {
 }
 
 function recordChange(repository: Entry, path: string): void {
+  repository.sourceRevision++;
   const now = performance.now();
   const batch = repository.pending ?? { paths: new Set<string>(), first: now, last: now };
   batch.last = now;
@@ -612,7 +618,8 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       if (previous) request = !watching || recovering || commit || previous.ruleRevision !== ruleRevision
         ? { ...target, mode: "recover", baseDatabasePath: previous.path }
         : { ...target, mode: "update", baseDatabasePath: previous.path, changedPaths: [...paths] };
-      const result = await runAnalysis(request);
+      const evidence = await manual.targets(repository.state.id).catch(() => []);
+      const result = await runAnalysis({ ...request, evidence });
       if (!("changed" in result)) throw new Error("기본 그래프 분석 응답을 확인해 주세요.");
       const graph = result.changed && canPublish() ? await readGraph(databasePath) : undefined;
       if (!canPublish()) {
@@ -645,7 +652,7 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
           id: item.state.id, facts: item === repository ? http : item.database?.http ?? [],
         })));
         repository.database = { publication: analysisId, commit, ruleRevision,
-          path: databasePath, http, requests: Promise.resolve() };
+          path: databasePath, http, evidence: result.evidence, requests: Promise.resolve() };
         connections = nextConnections;
         if (previous) retire(previous);
       } else {
@@ -654,6 +661,8 @@ function begin(repository: Entry, batch?: ChangeBatch, commit?: string): void {
       const recovered = recovering && previous && generation === repository.watchGeneration;
       if (recovered) repository.watchAttempts = 0;
       repository.state = { ...repository.state, status: "ready", watch: recovered ? undefined : repository.state.watch };
+      // 열린 탭이 없어도 매 발행본에서 불일치를 기록한다.
+      await manual.update().catch(() => console.error("연결 기록을 확인해 주세요. .worldmap/connections.json"));
       if (result.replication && result.changed) {
         console.log("World Map 갱신 " + JSON.stringify({
           ...result.replication, parsedFiles: result.parsedFiles,
@@ -789,6 +798,33 @@ function readPublished<T>(database: PublishedDatabase, read: (path: string) => P
   return reading;
 }
 
+function connectionSnapshot() {
+  const sources = new Map<string, ConnectionSource>();
+  const states: { entry: Entry; state: RepositoryState; revision: number }[] = [];
+  for (const [id, entry] of repositories) {
+    const { state, rootIdentity } = entry;
+    states.push({ entry, state, revision: entry.sourceRevision });
+    const database = !state.watch && state.status !== "failed" && rootIdentity ? entry.database : undefined;
+    sources.set(id, {
+      publication: database?.publication,
+      evidence: database?.evidence,
+      ready: state.status === "ready" && !entry.pending,
+      http: database?.http ?? [],
+      read: async target => {
+        if (stopping || !database || !rootIdentity || entry.database !== database) return undefined;
+        return readPublished(database, databasePath => readPublishedNode({
+          target, databasePath, sourcePath: state.path, rootIdentity,
+        }, true)).catch(() => undefined);
+      },
+    });
+  }
+  return {
+    sources,
+    current: () => states.length === repositories.size && states.every(({ entry, state, revision }) =>
+      repositories.get(state.id) === entry && entry.state === state && entry.sourceRevision === revision),
+  };
+}
+
 async function trackedMapFiles(root: string, target?: string): Promise<string[]> {
   const metadata = await lstat(join(root, ".git")).catch(() => undefined);
   if (!metadata?.isDirectory() && !metadata?.isFile()) return [];
@@ -825,19 +861,25 @@ async function trackedMapFiles(root: string, target?: string): Promise<string[]>
 }
 
 async function readGroup(): Promise<GroupView> {
-  // 조회를 시작할 때 공개된 그래프와 연결을 함께 잡아 두고 각 DB의 읽기를 등록한다.
-  const currentConnections = connections;
-  const reads = Array.from(repositories.values(), async ({ state, database, rootIdentity }) => {
-    const tracked = database && rootIdentity && !state.watch ?
-      trackedMapFiles(state.path).catch(() => undefined) : undefined;
-    return {
-      repository: state,
-      publication: database?.publication,
-      graph: database ? await readPublished(database, readGraph) : null,
-      trackedPaths: await tracked,
-    };
-  });
-  return { repositories: await Promise.all(reads), connections: currentConnections };
+  for (;;) {
+    // 그래프와 연결을 같은 발행본에서 읽는다. 그 사이에 교체된 경우 최신 쌍으로 다시 읽는다.
+    const currentConnections = connections;
+    const reads = Array.from(repositories.values(), async ({ state, database, rootIdentity }) => {
+      const tracked = database && rootIdentity && !state.watch ?
+        trackedMapFiles(state.path).catch(() => undefined) : undefined;
+      return {
+        repository: state,
+        publication: database?.publication,
+        graph: database ? await readPublished(database, readGraph) : null,
+        trackedPaths: await tracked,
+      };
+    });
+    const [items, result] = await Promise.all([Promise.all(reads), manual.update().catch(() => undefined)]);
+    if (currentConnections !== connections || items.length !== repositories.size ||
+        items.some(item => repositories.get(item.repository.id)?.state !== item.repository) ||
+        result && result.registry.revision !== manual.revision) continue;
+    return { repositories: items, ...visibleConnections(result?.active ?? [], currentConnections) };
+  }
 }
 
 async function readInput(request: IncomingMessage): Promise<{ path: string; syncBranch?: string }> {
@@ -892,6 +934,14 @@ async function route(request: IncomingMessage, response: ServerResponse): Promis
   const route = url.pathname;
   const repositoryId = url.searchParams.get("repository");
   const entry = repositoryId === null ? repositories.values().next().value : repositories.get(repositoryId);
+  if (route === "/api/connections" && (request.method === "GET" || request.method === "POST")) {
+    if (expectedProject !== projectId) throw new RequestError(403, "같은 World Map 프로젝트에서 연결을 확인해 주세요.");
+    const input = request.method === "POST" ? await readJsonInput(request) : undefined;
+    const { registry, changed } = await manual.update(input);
+    if (changed) emitEvent("repository");
+    json(response, 200, registry);
+    return;
+  }
   if (route === "/api/finish-pr-publication" && request.method === "GET") {
     if (expectedProject !== projectId) throw new RequestError(409, "같은 World Map 프로젝트를 확인해 주세요.");
     const key = url.searchParams.get("key") ?? "";
@@ -1262,6 +1312,7 @@ async function stop(): Promise<void> {
       await closeWatcher(repository);
       await repository.database?.requests;
     }));
+    await manual.drain();
     await Promise.all(retiring);
     await rm(work, { recursive: true, force: true });
   }

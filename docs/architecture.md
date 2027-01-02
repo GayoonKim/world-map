@@ -8,6 +8,16 @@
 
 기울임과 회전을 제공하는 3D 지도를 구현해 확인한 뒤, 3D를 보조 보기로 유지하는 안과 2D로 전환하는 안을 비교했습니다. 파일과 함수를 찾고 이전 위치로 돌아오는 조작을 단순하게 유지하기 위해 노드 중심 2D를 선택했습니다. 지도는 위치와 직접 호출을 표시하고, 작업의 진행 조건과 선택 근거는 계획에서 읽습니다. [지도 배치와 조작](../src/world-map-browser.ts), [작업 화면](../src/task-browser.ts), [코드 원문 창](../src/source-window-browser.ts)
 
+## 저장소 사이의 직접 연결
+
+에이전트는 사용자가 지정한 양쪽 코드를 확인한 뒤 로컬 서버의 `/api/connections`에 직접 연결을 등록합니다. 지도는 확인한 두 점을 잇고, 근거가 바뀌면 해당 선만 숨깁니다. 등록 기록은 프로젝트의 `.worldmap/connections.json`에 저장합니다.
+
+1. `GET /api/group`에서 저장소 ID, 공개본 `publication`, 노드 ID와 상대 경로를 읽습니다. `GET /api/node-source`에 `repository`, `publication`, `node`를 전달해 양쪽 원문을 확인합니다. 소속 함수가 지도에 있다면 그 함수의 점을 선택합니다.
+2. `GET /api/connections`에서 현재 `revision`을 읽습니다. `POST /api/connections`에 `id`, `revision`, `from`, `to`를 보냅니다. 양쪽에는 `repository`, `publication`, `node`, `path`, `line`, `lines`, `digest`를 지정합니다. `line`은 파일에서 1부터 세고, `lines`는 근거 줄 수입니다. 줄 끝을 LF로 통일한 뒤 선택한 줄만 LF로 이어 UTF-8 SHA-256 지문을 계산합니다. 등록 요청은 서버의 로컬 주소를 `Origin`으로, 같은 프로젝트의 `X-World-Map-Project` 응답 헤더 값을 요청 헤더로 전달합니다.
+3. 서버는 양쪽 공개본과 제외 규칙, 소속 노드, 지문을 검사합니다. 같은 근거가 파일에서 유일하게 이동하면 줄 번호를 갱신합니다. 내용이 달라지거나 근거가 사라지거나 중복되면 상태가 `review`로 바뀝니다. 양쪽 원문을 다시 확인하고 같은 ID로 등록하면 선이 돌아옵니다. 변경된 기록과 공개본은 다시 읽어야 합니다.
+
+자동 HTTP 분석은 계속 실행합니다. 같은 방향의 `http.method`와 `http.path`를 지정한 직접 연결이 양쪽 HTTP 근거와 일치할 때만 해당 자동 선을 생략합니다. [등록과 대조](../src/connections.ts), [원문 범위 확인](../src/published-source.ts), [전체 지도 표시](../src/world-map-browser.ts)
+
 ## 작업 설명은 하나의 계획 버전으로 검토
 
 새 작업은 공통 파일 `worldmap-task.json`에 `schemaVersion: 3`을 지정합니다. 이 값은 같은 폴더에서 참조한 모든 단계에 적용됩니다. 저장과 파일 갱신에서 같은 검사기를 사용합니다. [계획 입력 검사](../src/plan.ts)

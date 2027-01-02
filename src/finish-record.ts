@@ -51,6 +51,10 @@ async function directory(path: string, create: boolean): Promise<boolean> {
 }
 
 export async function readFinishFile<T>(path: string, maxBytes = 1_048_576): Promise<T | undefined> {
+  return readRecordFile<T>(path, maxBytes);
+}
+
+export async function readRecordFile<T>(path: string, maxBytes = 1_048_576): Promise<T | undefined> {
   if (!await directory(dirname(path), false)) return;
   const file = await open(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK).catch((error: NodeJS.ErrnoException) => {
     if (error.code !== "ENOENT") throw error;
@@ -58,16 +62,22 @@ export async function readFinishFile<T>(path: string, maxBytes = 1_048_576): Pro
   if (!file) return;
   try {
     const info = await file.stat();
-    if (!info.isFile() || info.size > maxBytes) throw new Error("PR 마무리 기록을 확인해 주세요.");
+    if (!info.isFile() || info.size > maxBytes) throw new Error("기록 파일의 형식과 크기를 확인해 주세요.");
     return JSON.parse(await file.readFile("utf8")) as T;
   } finally { await file.close(); }
 }
 
 export async function writeFinishFile(path: string, value: unknown): Promise<void> {
-  if (!await directory(dirname(path), false)) throw new Error("PR 마무리 기록 폴더를 확인해 주세요.");
+  await writeRecordFile(path, value);
+}
+
+export async function writeRecordFile(path: string, value: unknown,
+  verify?: (temporary: string) => Promise<void>): Promise<void> {
+  if (!await directory(dirname(path), false)) throw new Error("기록 폴더를 확인해 주세요.");
   const temporary = join(dirname(path), randomUUID() + ".tmp");
   try {
     await writeFile(temporary, JSON.stringify(value) + "\n", { flag: "wx", mode: 0o600 });
+    if (verify) await verify(temporary);
     await rename(temporary, path);
   } finally { await rm(temporary, { force: true }); }
 }
@@ -97,7 +107,10 @@ export async function withFinishLock<T>(config: string, key: string, run: () => 
   await directory(config, false);
   const locks = join(config, "finish-pr-locks");
   await directory(locks, true);
-  const path = join(locks, key + ".lock");
+  return withRecordLock(join(locks, key + ".lock"), run, shared);
+}
+
+export async function withRecordLock<T>(path: string, run: () => Promise<T>, shared = false): Promise<T> {
   if (process.platform === "win32") {
     const library = koffi.load("kernel32.dll");
     const openExclusive = library.func("intptr_t __stdcall CreateFileW(str16, uint32, uint32, void *, uint32, uint32, void *)");

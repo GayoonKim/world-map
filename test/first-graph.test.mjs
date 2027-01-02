@@ -571,7 +571,7 @@ async function observeCallDrawing(page) {
       return quadraticCurveTo.call(this, cx, cy, endX, endY);
     };
     CanvasRenderingContext2D.prototype.stroke = function (...args) {
-      if (this.canvas.id === "map-edges" && curve && ["#7898c7", "#b6d5ff"].includes(this.strokeStyle)) {
+      if (this.canvas.id === "map-edges" && curve && ["#7898c7", "#b6d5ff", "#90e9d5"].includes(this.strokeStyle)) {
         window.callCurves.push({ ...curve, dashed: this.getLineDash().length > 0 });
       }
       return stroke.apply(this, args);
@@ -2822,6 +2822,171 @@ test("JavaScript 직접 호출 지도와 검색을 저장 후 같은 탭에서 �
   assert.equal(navigations, 1);
   assert.deepEqual(errors, []);
   t.diagnostic(JSON.stringify({ browser: browser.version(), navigations, source: "validate.js", before: "validatePrimary", after: "validateAlternate" }));
+});
+
+test("직접 확인한 연결은 원문이 달라지면 숨기고 양쪽 재등록으로만 복원한다", { timeout: 70_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const app = join(root, "PhotoApp"), serverRoot = join(root, "PhotoServer");
+  const config = join(project, ".worldmap");
+  for (const dir of [app, serverRoot, config]) await mkdir(dir);
+  const caller = 'export function send() {\n  return fetch("/photos", { method: "POST" });\n}\n';
+  const serverCode = 'import express from "express";\nconst app = express();\n' +
+    'app.post("/photos", handle);\n' +
+    'export function handle() {\n  return "accepted";\n}\n';
+  const target = join(serverRoot, "server.js");
+  await mkdir(join(app, "Upload"));
+  await writeFile(join(app, "Upload", "upload.js"), caller);
+  await writeFile(target, serverCode);
+  // 이름표가 숨겨져도 큰 지도에서 점 사이의 선을 확인한다.
+  await writeFile(join(app, "other.js"), Array.from({ length: 100 }, (_, index) => `function job${index}() {}\n`).join(""));
+  const repositories = [{ id: "app", path: app }, { id: "server", path: serverRoot }];
+  const registration = join(config, "repository.json");
+  await writeFile(registration, JSON.stringify({ repositories }));
+  const barriers = join(root, "barriers");
+  await mkdir(barriers);
+  let server = await startServer(project, { WORLDMAP_TEST_PUBLICATION_BARRIERS: barriers });
+  after.push(() => server?.stop());
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  await observeCallDrawing(page);
+  await page.goto(server.url);
+  const rows = page.locator("#map-relations li");
+  const http = rows.getByText("PhotoApp → POST /photos → PhotoServer", { exact: true });
+  const group = async () => (await fetch(server.url + "/api/group")).json();
+  const headers = { "x-world-map-project": (await fetch(server.url)).headers.get("x-world-map-project") };
+  const api = async (body, status = 200) => {
+    const response = await fetch(server.url + "/api/connections", body ? {
+      method: "POST", headers: { ...headers, origin: server.url, "content-type": "application/json" },
+      body: JSON.stringify(body),
+    } : { headers });
+    const result = await response.json();
+    assert.equal(response.status, status, JSON.stringify(result));
+    return result;
+  };
+  const endpoint = async (entry, label, fragment) => {
+    const node = entry.graph.nodes.find(node => node.label === label);
+    const query = new URLSearchParams({ repository: entry.repository.id, node: node.id, publication: entry.publication });
+    const source = await (await fetch(server.url + "/api/node-source?" + query)).json();
+    const lines = source.text.split("\n");
+    const offset = lines.findIndex(line => line.includes(fragment));
+    assert.ok(offset >= 0);
+    return { repository: entry.repository.id, node: node.id, path: node.path, publication: entry.publication,
+      line: source.line + offset, lines: 1, digest: createHash("sha256").update(lines[offset]).digest("hex") };
+  };
+  const ready = async (previous, count = 2) => {
+    const deadline = performance.now() + 12_000;
+    while (performance.now() < deadline) {
+      const view = await group();
+      if (view.repositories.length === count && view.repositories.every(item => item.repository.status === "ready") &&
+          (!previous || view.repositories[1].publication !== previous)) return view;
+      await wait(60);
+    }
+    assert.fail("최신 지도 공개본을 기다리는 시간이 초과됐습니다.");
+  };
+  let view = await ready();
+  const [client, backend] = view.repositories;
+  const from = await endpoint(client, "send", "fetch");
+  const to = await endpoint(backend, "server.js", "app.post");
+  const second = await endpoint(backend, "handle", "accepted");
+  const { revision } = await api();
+  const request = { revision, id: "upload", from, to, http: { method: "POST", path: "/photos" } };
+  await api({ ...request, to: { ...second, node: to.node }, http: undefined }, 409);
+  await api({ ...request, to: { ...to, path: "../server.js" } }, 400);
+  await api({ ...request, to: { ...to, digest: "0".repeat(64) } }, 409);
+  const saved = await api(request);
+  await api({ ...request, id: "duplicate", revision: saved.revision }, 409);
+  await api({ ...request, id: "another", to: second, http: undefined }, 409);
+  await api({ ...request, id: "receipt", to: second, http: undefined, revision: saved.revision });
+  await http.waitFor({ state: "detached" });
+  await page.waitForFunction(() => window.callCurves.length === 2);
+  assert.equal(await rows.count(), 2);
+  await checkReadOnlyLinks(page);
+  await writeFile(join(serverRoot, "other.js"), "function unrelated() {}\n");
+  const pending = await pendingPublication(barriers);
+  const during = await group();
+  assert.equal(during.repositories[1].publication, backend.publication);
+  assert.deepEqual(during.manualConnections.map(item => item.id), ["upload", "receipt"]);
+  assert.deepEqual(during.connections, []);
+  await api({ ...request, revision: (await api()).revision }, 409);
+  await writeFile(join(barriers, pending.replace("ready-", "release-")), "");
+  view = await ready(backend.publication);
+  assert.deepEqual(view.manualConnections.map(item => item.id), ["upload", "receipt"]);
+  const previous = view.repositories[1].publication;
+  await atomicSave(target, "\n" + serverCode);
+  const moving = await pendingPublication(barriers, pending);
+  const movingView = await group();
+  assert.equal(movingView.repositories[1].publication, previous);
+  assert.deepEqual(movingView.manualConnections.map(item => item.id), ["upload", "receipt"]);
+  assert.deepEqual(movingView.connections, []);
+  await writeFile(join(barriers, moving.replace("ready-", "release-")), "");
+  view = await ready(previous);
+  assert.equal((await api()).connections[0].to.line, to.line + 1);
+  // 변경본이 실제로 공개되면 원복본이 먼저 디스크에 있어도 재확인 상태를 남겨야 한다.
+  await atomicSave(target, serverCode.replace("app.post", "app.put"));
+  const edited = await pendingPublication(barriers, pending, moving);
+  await atomicSave(target, serverCode);
+  await wait(400);
+  await writeFile(join(barriers, edited.replace("ready-", "release-")), "");
+  const restored = await pendingPublication(barriers, pending, moving, edited);
+  await writeFile(join(barriers, restored.replace("ready-", "release-")), "");
+  view = await ready(edited.slice("ready-".length));
+  assert.deepEqual(view.manualConnections.map(item => item.id), ["receipt"]);
+  assert.equal((await api()).connections[0].status, "review");
+  await api({ ...request, revision: (await api()).revision, from: await endpoint(view.repositories[0], "send", "fetch"),
+    to: await endpoint(view.repositories[1], "server.js", "app.post") });
+  await server.stop();
+  server = await startServer(project);
+  view = await ready();
+  assert.deepEqual((await api()).connections.map(item => item.status), ["confirmed", "confirmed"]);
+  assert.deepEqual(view.manualConnections.map(item => item.id), ["upload", "receipt"]);
+  const change = async value => {
+    const previous = view.repositories[1].publication;
+    await atomicSave(target, value);
+    view = await ready(previous);
+    return view.manualConnections.map(item => item.id);
+  };
+  assert.deepEqual(await change("\n\n" + serverCode), ["upload", "receipt"]);
+  assert.equal((await api()).connections[0].to.line, to.line + 2);
+  assert.deepEqual(await change(serverCode.replace("app.post", "app.put")), ["receipt"]);
+  assert.equal((await api()).connections[0].status, "review");
+  assert.deepEqual(await change(serverCode), ["receipt"]);
+  await http.waitFor({ state: "attached" });
+  await server.stop();
+  server = await startServer(project);
+  view = await ready();
+  assert.deepEqual(view.manualConnections.map(item => item.id), ["receipt"]);
+  const confirm = async (expected = ["upload", "receipt"]) => {
+    const [left, right] = view.repositories;
+    const current = { ...request, revision: (await api()).revision, from: await endpoint(left, "send", "fetch"),
+      to: await endpoint(right, "server.js", "app.post") };
+    await api({ ...current, from }, 409);
+    await api(current);
+    assert.deepEqual((await group()).manualConnections.map(item => item.id), expected);
+  };
+  await confirm();
+  assert.deepEqual(await change(serverCode.replace("app.post", 'app.post("/photos", handle);\napp.post')), ["receipt"]);
+  assert.deepEqual(await change(serverCode), ["receipt"]);
+  await confirm();
+  await unlink(target);
+  view = await ready(view.repositories[1].publication);
+  assert.deepEqual(view.manualConnections, []);
+  assert.ok((await api()).connections.every(item => item.status === "review"));
+  await writeFile(target, serverCode);
+  view = await ready(view.repositories[1].publication);
+  assert.deepEqual(view.manualConnections, []);
+  await confirm(["upload"]);
+  await writeFile(join(serverRoot, ".worldmapignore"), "server.js\n");
+  view = await ready(view.repositories[1].publication);
+  assert.deepEqual(view.manualConnections, []);
+  await atomicSave(join(serverRoot, ".worldmapignore"), "");
+  view = await ready(view.repositories[1].publication);
+  await confirm(["upload"]);
+  await server.stop();
+  await writeFile(registration, JSON.stringify({ repositories: [repositories[0]] }));
+  server = await startServer(project);
+  assert.deepEqual((await ready(undefined, 1)).manualConnections, []);
+  assert.deepEqual((await api()).connections.map(item => item.status), ["review", "review"]);
 });
 
 test("두 저장소의 HTTP 연결을 표시하고 라우트 변경과 복원 때 같은 탭을 함께 갱신한다", { timeout: 55_000 }, async (t) => {
