@@ -236,6 +236,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   const scroll = get("base-map").parentElement!;
   const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
   const stars = spaceStars();
+  const skyCanvas = document.createElement("canvas");
+  skyCanvas.width = 0;
   let view: GroupView = { repositories: [], connections: [] };
   let names = new Map<string, string>();
   let flow: ResolvedFlowGraph | undefined;
@@ -721,21 +723,32 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     };
     if (!layer.hasAttribute("data-live-overview")) drawStructureLinks(ctx, bounds, point);
     if (overview.length) drawOverview(ctx, now);
-    const count = Math.min(stars.length, Math.round(25 + bounds.width * bounds.height / 8_000));
-    ctx.fillStyle = "#c8d7ff";
-    for (let index = 0; index < count; index++) {
-      const star = stars[index];
-      const x = star.x * bounds.width, y = star.y * bounds.height;
-      const size = .5 + star.light * 1.1;
-      ctx.globalAlpha = .13 + .48 * star.light ** 2;
-      ctx.fillRect(x, y, size, size);
-      if (star.light > .97) {
-        ctx.globalAlpha = .16;
-        ctx.fillRect(x - 2, y + .35, size + 4, .55);
-        ctx.fillRect(x + .35, y - 2, .55, size + 4);
+    // 화면 크기가 같으면 별의 위치와 밝기를 같은 픽셀로 유지한다.
+    if (skyCanvas.width !== width || skyCanvas.height !== height) {
+      skyCanvas.width = width;
+      skyCanvas.height = height;
+      const sky = skyCanvas.getContext("2d")!;
+      sky.setTransform(scale, 0, 0, scale, 0, 0);
+      const count = Math.min(stars.length, Math.round(25 + bounds.width * bounds.height / 8_000));
+      sky.fillStyle = "#c8d7ff";
+      for (let index = 0; index < count; index++) {
+        const star = stars[index];
+        const x = star.x * bounds.width, y = star.y * bounds.height;
+        const size = .5 + star.light * 1.1;
+        sky.globalAlpha = .13 + .48 * star.light ** 2;
+        sky.fillRect(x, y, size, size);
+        if (star.light > .97) {
+          sky.globalAlpha = .16;
+          sky.fillRect(x - 2, y + .35, size + 4, .55);
+          sky.fillRect(x + .35, y - 2, .55, size + 4);
+        }
       }
+      sky.globalAlpha = 1;
     }
-    ctx.globalAlpha = 1;
+    ctx.save();
+    ctx.resetTransform();
+    ctx.drawImage(skyCanvas, 0, 0);
+    ctx.restore();
     const progress = pulseStart === undefined || reducedMotion.matches ? 1 : Math.max(0, (now - pulseStart) / 740);
     let pulsing = false;
     const labels: { text: string; x: number; y: number }[] = [];
