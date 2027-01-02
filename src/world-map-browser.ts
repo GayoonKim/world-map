@@ -272,7 +272,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   let spatialLayout: { key: string; positions: Map<string, MapPlacement> } | undefined;
   let frame = 0;
   let camera: Camera | undefined;
-  let movement: { from: Camera; to?: Camera; start: number } | undefined;
+  let movement: { from: Camera; to?: Camera; start: number; zoom: boolean; drawnAt?: number } | undefined;
   let drag: { pointer: number; x: number; y: number; camera: Camera; hit?: ReturnType<typeof pickOverview>; moved: boolean } | undefined;
   const clouds = new Map<string, MapCloud>();
   let compactLabels: boolean | undefined;
@@ -443,13 +443,15 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     paint();
   }
 
-  function animateCamera(from: Camera, to?: Camera): void {
+  function animateCamera(from: Camera, to?: Camera, zoom = false): void {
     const target = to ?? automaticCamera();
     if (reducedMotion.matches || (from.x === target.x && from.y === target.y && from.scale === target.scale)) {
       movement = undefined;
       camera = to;
     } else {
-      movement = { from, to, start: performance.now() };
+      // 트랙패드가 매 프레임 입력을 보내도 직전 화면 이후의 시간을 반영한다.
+      const start = zoom && movement?.zoom ? movement.drawnAt ?? movement.start : performance.now();
+      movement = { from, to, start, zoom };
       camera = from;
     }
     applyCamera();
@@ -467,19 +469,20 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   }
 
   function zoom(factor: number, anchor?: Point): void {
-    movement = undefined;
-    const current = currentCamera();
+    const from = currentCamera();
+    // 연속 입력은 화면에 보이는 중간 배율이 아니라 직전 입력의 목표 배율에 더한다.
+    const current = movement?.zoom && movement.to ? movement.to : from;
     const scale = Math.max(minimumScale(), Math.min(maximumScale(), current.scale * factor));
-    const ratio = scale / current.scale;
+    if (scale === current.scale) return;
+    const ratio = scale / from.scale;
     const origin = anchor ?? (repositoryOverview && !spatialMarkers.length && !overview.length ?
       { x: -stage.clientWidth / 2, y: -stage.clientHeight / 2 } : { x: 0, y: 0 });
-    camera = {
-      x: origin.x + (current.x - origin.x) * ratio,
-      y: origin.y + (current.y - origin.y) * ratio,
+    animateCamera(from, {
+      x: origin.x + (from.x - origin.x) * ratio,
+      y: origin.y + (from.y - origin.y) * ratio,
       scale,
-      sourceOffset: (current.sourceOffset ?? 0) * ratio,
-    };
-    applyCamera();
+      sourceOffset: (from.sourceOffset ?? 0) * ratio,
+    }, true);
   }
 
   function paint(): void {
@@ -692,12 +695,15 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     frame = 0;
     if (document.hidden) return;
     if (movement) {
-      const { from, to, start } = movement;
+      const { from, to, start, zoom } = movement;
+      movement.drawnAt = now;
       const target = to ?? automaticCamera();
-      const progress = reducedMotion.matches ? 1 : Math.min(1, Math.max(0, (now - start) / 320));
-      const eased = progress ** 2 * (3 - 2 * progress);
+      const duration = zoom ? 180 : 320;
+      const progress = reducedMotion.matches ? 1 : Math.min(1, Math.max(0, (now - start) / duration));
+      const eased = zoom ? progress * (2 - progress) : progress ** 2 * (3 - 2 * progress);
       camera = progress === 1 ? to : { x: from.x + (target.x - from.x) * eased,
-        y: from.y + (target.y - from.y) * eased, scale: from.scale + (target.scale - from.scale) * eased };
+        y: from.y + (target.y - from.y) * eased, scale: from.scale + (target.scale - from.scale) * eased,
+        sourceOffset: (from.sourceOffset ?? 0) + ((target.sourceOffset ?? 0) - (from.sourceOffset ?? 0)) * eased };
       if (progress === 1) movement = undefined;
       positionCamera();
     }
@@ -989,7 +995,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
 
   function saveVisit(): void {
     if (!flow) {
-      const current = movement ? movement.to : camera;
+      const current = movement && !movement.zoom ? movement.to : camera;
       visits[visitIndex] = { folder, selection, beforeFocus, camera: current && cameraSnapshot(current) };
     }
   }

@@ -3026,12 +3026,50 @@ test("움직이는 전체 지도에서 누른 순간의 점만 선택하고 끌�
   await page.waitForFunction(() => window.currentMap);
   const scale = () => page.locator("#map-nodes").evaluate(layer => new DOMMatrix(layer.style.transform).a);
   const initialScale = await scale();
+  await page.locator("#map-nodes").evaluate(layer => {
+    window.zoomSteps = [];
+    new MutationObserver(() => {
+      const value = new DOMMatrix(layer.style.transform).a;
+      if (value !== window.zoomSteps.at(-1)) window.zoomSteps.push(value);
+    }).observe(layer, { attributes: true, attributeFilter: ["style"] });
+  });
   await page.mouse.move(650, 350);
   await page.mouse.wheel(0, -120);
-  await page.waitForFunction(initial => new DOMMatrix(document.querySelector("#map-nodes").style.transform).a > initial, initialScale);
+  const targetScale = initialScale * Math.exp(120 * .0015);
+  await page.waitForFunction(target =>
+    Math.abs(new DOMMatrix(document.querySelector("#map-nodes").style.transform).a - target) < .00001, targetScale);
+  const steps = await page.evaluate(() => window.zoomSteps);
+  assert.ok(steps.some(value => value > initialScale && value < targetScale - .00001),
+    "한 번의 휠 입력에도 시작 배율과 목표 배율 사이를 그려야 한다.");
+  assert.ok(steps.every((value, index) => index === 0 || value >= steps[index - 1]));
   await page.getByRole("button", { name: "초기화", exact: true }).click();
   assert.equal(await scale(), initialScale);
-  assert.ok(await page.locator('#map-nodes [data-kind="folder"][data-path="App"]').isVisible());
+  const burst = await stage.evaluate(async element => {
+    const layer = element.querySelector("#map-nodes");
+    const rect = element.getBoundingClientRect();
+    const x = Math.round(rect.width * .38), y = Math.round(rect.height * .63);
+    const before = new DOMMatrix(layer.style.transform);
+    const scales = [];
+    for (let i = 0; i < 12; i++) {
+      element.dispatchEvent(new WheelEvent("wheel", { deltaY: -55, cancelable: true,
+        clientX: rect.left + x, clientY: rect.top + y }));
+      await new Promise(resolve => requestAnimationFrame(resolve));
+      scales.push(new DOMMatrix(layer.style.transform).a);
+    }
+    return { before: { x: before.e, y: before.f }, x, y, scales };
+  });
+  assert.ok(burst.scales.filter((value, index) => index > 0 && value > burst.scales[index - 1]).length > 1);
+  const finalScale = Math.exp(12 * 55 * .0015);
+  await page.waitForFunction(target =>
+    Math.abs(new DOMMatrix(document.querySelector("#map-nodes").style.transform).a - target) < .00001, finalScale);
+  const end = await page.locator("#map-nodes").evaluate(layer => {
+    const matrix = new DOMMatrix(layer.style.transform);
+    return { x: matrix.e, y: matrix.f };
+  });
+  assert.ok(Math.abs(end.x - (burst.x + (burst.before.x - burst.x) * finalScale)) < .01);
+  assert.ok(Math.abs(end.y - (burst.y + (burst.before.y - burst.y) * finalScale)) < .01);
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  await page.locator('#map-nodes [data-kind="folder"][data-path="App"]').waitFor({ state: "visible" });
   const press = async () => {
     const target = await page.evaluate(() => {
       const bounds = document.querySelector("#map-stage").getBoundingClientRect();
@@ -3681,6 +3719,7 @@ test("지도 방문 이력이 폴더와 코드 선택, 카메라를 복원한다
   await settle();
   assert.equal(await current.textContent(), "Domain");
   await map.getByRole("button", { name: "확대", exact: true }).click();
+  await settle();
   const domainCamera = await camera();
   await marker(useCases).press("Enter");
   await settle();
@@ -4340,7 +4379,8 @@ test("실행 중 CLI 등록으로 분석을 자동 시작하고 열린 브라우
   });
   await page.mouse.move(wheelX, wheelY);
   await page.mouse.wheel(0, -110);
-  await page.waitForFunction(([node, scale]) => new DOMMatrix(getComputedStyle(node).transform).a > scale,
+  await page.waitForFunction(([node, scale]) =>
+    Math.abs(new DOMMatrix(getComputedStyle(node).transform).a - scale * Math.exp(110 * .0015)) < .00001,
     [await camera.elementHandle(), initialView.scale]);
   const zoomed = await cameraState();
   const ratio = zoomed.scale / initialView.scale;
