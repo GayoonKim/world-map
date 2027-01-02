@@ -332,6 +332,17 @@ button:disabled { opacity: .65; cursor: default; }
   left: 50%; transform: translateX(-50%); pointer-events: auto; white-space: nowrap;
   background: #0a1322b8; color: #f3f7ff; max-width: 145px; font-size: 11px;
 }
+#map-nodes[data-folder-graph] .map-point :is(.map-dot, .map-label) {
+  translate: var(--map-drift-x, 0px) var(--map-drift-y, 0px);
+}
+#map-nodes[data-folder-graph] .map-point .map-dot {
+  border: none; border-radius: 50%;
+  background: radial-gradient(circle, #fff 12%, var(--node-color) 48%, transparent 72%);
+  box-shadow: 0 0 9px var(--node-color);
+}
+#map-nodes[data-folder-graph] .map-point[data-kind="file"] .map-dot {
+  flex-basis: 8px; height: 8px;
+}
 #map-nodes[data-spatial-map] .map-cluster[data-color="1"] { --node-color: #8ed8c6; }
 #map-nodes[data-spatial-map] [data-folder-anchor] .map-anchor {
   border-radius: 1px; background: var(--node-color); box-shadow: 0 0 12px var(--node-color);

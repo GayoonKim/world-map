@@ -3857,6 +3857,99 @@ test("지도에서 저장소별 폴더를 펼치고 직속 파일을 기존 원�
   await marker("App/Features").waitFor();
 });
 
+test("폴더 지도에서 직속 항목이 움직이고 확대하면 하위 파일과 함수만 나타난다", { timeout: 35_000 }, async t => {
+  const { root, project, after } = await makeWorkspace(t);
+  const repository = join(root, "Example");
+  const files = [
+    ["Chat/Root.ts", "export const root = 1;"],
+    ["Chat/Domain/UseCases/Upload.ts", "export function upload() { return 42; }"],
+    ["ChatArchive/Archive.ts", "export function archive() { return 0; }"],
+  ];
+  await mkdir(repository);
+  execFileSync("git", ["-C", repository, "init", "--quiet"], { env: gitEnvironment });
+  for (const [path, source] of files) {
+    await mkdir(dirname(join(repository, path)), { recursive: true });
+    await writeFile(join(repository, path), source);
+  }
+  const server = await startServer(project);
+  after.push(() => server.stop());
+  addRepository(server.url, repository);
+  const browser = await chromium.launch({ executablePath: chrome, headless: true });
+  after.unshift(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 1440, height: 900 } });
+  page.setDefaultTimeout(7000);
+  await page.goto(server.url);
+  const map = page.locator("#map-nodes");
+  const path = page.locator("#map-folder-path [aria-current]");
+  const folder = map.locator('[data-kind="folder"][data-path="Chat"]');
+  const child = map.locator('[data-kind="folder"][data-path="Chat/Domain"]');
+  const file = map.locator('[data-kind="file"][data-path="Chat/Domain/UseCases/Upload.ts"]');
+  const fn = map.locator('[data-kind="function"][data-path="Chat/Domain/UseCases/Upload.ts"]');
+  const camera = () => map.evaluate(el => el.style.transform);
+  const direct = async () => {
+    assert.equal(await path.innerText(), "Chat");
+    assert.deepEqual(await map.locator("[data-path]").evaluateAll(nodes => nodes.map(node => node.dataset.path).sort()),
+      ["Chat/Domain", "Chat/Root.ts"]);
+  };
+  await folder.click();
+  await child.waitFor();
+  await direct();
+  await page.waitForFunction(() => {
+    const dots = [...document.querySelectorAll("#map-nodes [data-path] .map-dot")];
+    const positions = dots.map(dot => dot.getBoundingClientRect());
+    window.initialDots ??= positions;
+    return positions.every(({ x, y }, i) => Math.hypot(x - window.initialDots[i].x, y - window.initialDots[i].y) > 1);
+  });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.waitForFunction(() => document.querySelector("#map-nodes").style.transform === "translate(0px, 0px) scale(1)");
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  await map.locator('[data-path="Chat/Root.ts"]').press("Enter");
+  await dialog.getByRole("heading", { name: "Root.ts" }).waitFor();
+  await page.keyboard.press("Escape");
+  const center = await child.locator(".map-dot").boundingBox();
+  await page.mouse.move(center.x + center.width / 2, center.y + center.height / 2);
+  await page.mouse.wheel(0, -530);
+  await file.waitFor();
+  assert.equal(await fn.count(), 0);
+  const fileCamera = await camera();
+  await file.press("Enter");
+  await dialog.getByText("export function upload() { return 42; }", { exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  const filePosition = await file.boundingBox();
+  await page.mouse.move(filePosition.x + filePosition.width / 2, filePosition.y + filePosition.height / 2);
+  await page.mouse.wheel(0, -630);
+  await fn.waitFor();
+  const before = await camera();
+  await fn.press("Enter");
+  await dialog.getByRole("heading", { name: "upload" }).waitFor();
+  assert.equal(await path.innerText(), "Chat");
+  assert.equal(await camera(), before);
+  await page.keyboard.press("Escape");
+  assert.equal(await fn.evaluate(el => el === document.activeElement), true);
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  await file.waitFor({ state: "detached" });
+  await direct();
+  await child.press("Enter");
+  await page.getByRole("button", { name: "뒤로 가기", exact: true }).click();
+  assert.equal(await camera(), before);
+  assert.equal(await fn.getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: "뒤로 가기", exact: true }).click();
+  assert.equal(await file.getAttribute("aria-pressed"), "true");
+  assert.equal(await camera(), fileCamera);
+  await page.getByRole("button", { name: "앞으로 가기", exact: true }).click();
+  assert.equal(await fn.getAttribute("aria-pressed"), "true");
+  assert.equal(await camera(), before);
+  await page.getByRole("button", { name: "선택 해제" }).click();
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  await file.waitFor({ state: "detached" });
+  await direct();
+  await page.locator("#map-folder-path").getByRole("button", { name: "전체 지도", exact: true }).click();
+  const explorer = page.locator("#directory-list");
+  await explorer.locator('summary[aria-label="Example 목록"]').click();
+  await explorer.locator('button.explorer-folder-name[title="Chat"]').click();
+  await direct();
+});
+
 test("지도 방문 이력이 폴더와 코드 선택, 카메라를 복원한다", { timeout: 40_000 }, async (t) => {
   const { project, repository, after } = await makeFixture(t, "Example");
   const chat = "App/Chat";

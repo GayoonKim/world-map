@@ -5,11 +5,13 @@ import { spiralPoint, type MapArea } from "./map-spacing.js";
 type Repository = GroupView["repositories"][number];
 type Point = { x: number; y: number };
 type Camera = Point & { scale: number };
-type Group = Point & { radius: number; color: number; phase: number; screen: Point };
-type Marker = Point & { node: CodeNode; group: Group; phase: number; screen: Point; anchor?: Point };
+type Group = Point & { radius: number; color: number; phase: number; screen: Point; anchor?: Point };
+type Marker = Point & { node: CodeNode; group: Group; phase: number; screen: Point; anchor?: Point; minScale: number };
 type Edge = { from: Marker; to: Marker; kind: "contains" | "calls" | "callback" };
 
 const palette = ["#c5b4ff", "#88c7ff", "#8ce3d2", "#ffbc93", "#ec9fca", "#f8d887", "#b2c4ff"];
+export const fileScale = 2;
+export const labelScale = (node: CodeNode) => node.kind === "file" ? fileScale : 5;
 const folderOf = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf("/")));
 const distance = (a: Point, b: Point) => Math.hypot(a.x - b.x, a.y - b.y);
 
@@ -37,7 +39,20 @@ function phase(key: string): number {
 }
 
 // 큰 폴더만 하위 폴더로 나눠서 저장소 안의 주요 영역을 구분한다.
-function folderGroups(entry: Repository, nodes: CodeNode[]): Map<string, CodeNode[]> {
+function folderGroups(entry: Repository, nodes: CodeNode[], folder?: string): Map<string, CodeNode[]> {
+  const groups = new Map<string, CodeNode[]>();
+  if (folder !== undefined) {
+    // 선택한 폴더의 직속 파일과 하위 폴더가 각각 한 무리의 기준점이다.
+    const prefix = folder ? folder + "/" : "";
+    for (const node of nodes) {
+      if (!node.path.startsWith(prefix)) continue;
+      const path = prefix + node.path.slice(prefix.length).split("/")[0];
+      const group = groups.get(path) ?? [];
+      group.push(node);
+      groups.set(path, group);
+    }
+    return groups;
+  }
   const tree = fileTree(entry.graph!, entry.trackedPaths);
   const counts = new Map<string, number>();
   for (const node of nodes) {
@@ -46,7 +61,6 @@ function folderGroups(entry: Repository, nodes: CodeNode[]): Map<string, CodeNod
     }
   }
   const expanded = new Set(entry.repository.mapExpandedPaths ?? []);
-  const groups = new Map<string, CodeNode[]>();
   for (const node of nodes) {
     const folders = node.path.split("/").slice(0, -1);
     let path = "";
@@ -75,7 +89,8 @@ function placeGroup(path: string, size: number, groups: Map<string, Group>): Gro
   return { ...center, radius, color: groups.size % palette.length, phase: angle, screen: { x: 0, y: 0 } };
 }
 
-function placeFiles(nodes: CodeNode[], group: Group, previous: Map<string, Marker>, markers: Map<string, Marker>): void {
+function placeFiles(nodes: CodeNode[], group: Group, previous: Map<string, Marker>, markers: Map<string, Marker>,
+  scope?: string): void {
   const files = new Map<string, CodeNode[]>();
   for (const node of nodes) {
     const file = files.get(node.path) ?? [];
@@ -114,7 +129,9 @@ function placeFiles(nodes: CodeNode[], group: Group, previous: Map<string, Marke
         occupied.add(cell(x, y));
         if (node === filePoint) anchor = { x, y };
       }
-      markers.set(node.id, { node, x, y, phase: phase(node.id), group, screen: { x: 0, y: 0 } });
+      const direct = node.kind === "file" && node.path === scope;
+      const minScale = scope === undefined || direct ? 0 : labelScale(node);
+      markers.set(node.id, { node, x, y, phase: phase(node.id), group, minScale, screen: { x: 0, y: 0 } });
     }
   }
 }
@@ -137,21 +154,22 @@ export class RepositoryOverview {
   readonly repository: string;
   private start?: number;
   private anchored = false;
+  private scale = 1;
   private readonly source: Repository;
 
-  constructor(entry: Repository, previous?: RepositoryOverview) {
+  constructor(entry: Repository, previous?: RepositoryOverview, readonly folder?: string) {
     this.source = entry;
     this.repository = entry.repository.id;
     this.start = previous?.start;
     const nodes = codeNodes(entry);
-    const groups = folderGroups(entry, nodes);
+    const groups = folderGroups(entry, nodes, folder);
     for (const [path, group] of previous?.groups ?? []) {
       if (groups.has(path)) this.groups.set(path, group);
     }
     for (const [path, members] of [...groups].sort((a, b) => b[1].length - a[1].length)) {
-      const group = this.groups.get(path) ?? placeGroup(path, members.length, this.groups);
+      const group = this.groups.get(path) ?? placeGroup(path, members.length, folder === undefined ? this.groups : new Map());
       this.groups.set(path, group);
-      placeFiles(members, group, previous?.markers ?? new Map(), this.markers);
+      placeFiles(members, group, previous?.markers ?? new Map(), this.markers, folder === undefined ? undefined : path);
     }
     let left = 0, top = 0, right = 0, bottom = 0;
     for (const marker of this.markers.values()) {
@@ -176,6 +194,10 @@ export class RepositoryOverview {
   // 작은 지도에서는 기존 폴더와 파일의 이름표 위치를 기준으로 소속 점을 펼친다.
   anchorTo(positions: Map<string, Point>): void {
     this.anchored = true;
+    if (this.folder !== undefined) {
+      for (const [path, group] of this.groups) group.anchor = positions.get(path);
+      return;
+    }
     const files = new Map<string, Marker>();
     for (const marker of this.markers.values()) {
       if (marker.node.kind === "file") files.set(marker.node.path, marker);
@@ -198,6 +220,7 @@ export class RepositoryOverview {
   }
 
   project(region: MapArea, camera: Camera, origin: Point, time: number, reduced: boolean): void {
+    this.scale = camera.scale;
     const { x, y, width, height } = this.bounds;
     const scale = Math.min(Math.max(1, region.width - 22) / Math.max(1, width),
       Math.max(1, region.height - 22) / Math.max(1, height));
@@ -214,12 +237,25 @@ export class RepositoryOverview {
     const top = origin.y + camera.y + (centerY - (y + height / 2) * scale) * camera.scale;
     const zoom = scale * camera.scale;
     for (const group of this.groups.values()) {
+      if (group.anchor) {
+        const travel = reduced ? 0 : 4 + scatter * 7;
+        group.screen.x = origin.x + camera.x + (group.anchor.x + Math.sin(group.phase + drift) * travel) * camera.scale;
+        group.screen.y = origin.y + camera.y + (group.anchor.y + Math.cos(group.phase + drift * .87) * travel) * camera.scale;
+        continue;
+      }
       group.screen.x = left + group.x * zoom + Math.sin(group.phase + drift) * 6 * camera.scale;
       group.screen.y = top + group.y * zoom + Math.cos(group.phase + drift * .87) * 6 * camera.scale;
     }
     for (const marker of this.markers.values()) {
       const angle = marker.phase + drift;
       const { group, screen } = marker;
+      if (group.anchor) {
+        const travel = marker.minScale && !reduced ? 2.8 + scatter * 20 : 0;
+        const spacing = marker.minScale ? 4 : 0;
+        screen.x = group.screen.x + ((marker.x - group.x) * spacing + Math.cos(angle) * travel) * camera.scale;
+        screen.y = group.screen.y + ((marker.y - group.y) * spacing + Math.sin(angle) * travel) * camera.scale;
+        continue;
+      }
       if (marker.anchor) {
         const travel = marker.node.kind === "file" ? 0 : 2.2 + scatter * 26;
         screen.x = origin.x + camera.x + (marker.anchor.x + Math.cos(angle) * travel) * camera.scale;
@@ -234,11 +270,23 @@ export class RepositoryOverview {
 
   draw(ctx: CanvasRenderingContext2D, scale: number, selected?: string): void {
     const focus = selected && this.markers.get(selected);
+    if (this.folder !== undefined && scale >= fileScale) {
+      ctx.beginPath();
+      for (const marker of this.markers.values()) {
+        if (marker.node.kind !== "file" || !marker.minScale) continue;
+        ctx.moveTo(marker.group.screen.x, marker.group.screen.y);
+        ctx.lineTo(marker.screen.x, marker.screen.y);
+      }
+      ctx.strokeStyle = "#a3bfff";
+      ctx.lineWidth = .85;
+      ctx.globalAlpha = focus ? .09 : .25;
+      ctx.stroke();
+    }
     for (const kind of ["contains", "calls", "callback"]) {
       ctx.beginPath();
       let hasEdges = false;
       for (const edge of this.edges) {
-        if (edge.kind !== kind) continue;
+        if (edge.kind !== kind || edge.from.minScale > scale || edge.to.minScale > scale) continue;
         const from = edge.from.screen, to = edge.to.screen;
         ctx.moveTo(from.x, from.y);
         ctx.lineTo(to.x, to.y);
@@ -255,18 +303,19 @@ export class RepositoryOverview {
     stars ??= palette.map(star);
     for (const [index, markers] of this.colors.entries()) {
       const image = stars[index];
-      for (const { screen, node } of markers) {
+      for (const { screen, node, minScale } of markers) {
+        if (minScale > scale || (this.folder !== undefined && !minScale)) continue;
         const length = node.kind === "file" ? size * 1.5 : size;
         ctx.drawImage(image, screen.x - length / 2, screen.y - length / 2, length, length);
       }
     }
     ctx.globalAlpha = 1;
-    if (focus) {
+    if (focus && focus.minScale <= scale) {
       ctx.strokeStyle = "#d5ecff";
       ctx.lineWidth = 1.4;
       ctx.beginPath();
       for (const edge of this.edges) {
-        if (edge.from !== focus && edge.to !== focus) continue;
+        if ((edge.from !== focus && edge.to !== focus) || edge.from.minScale > scale || edge.to.minScale > scale) continue;
         ctx.moveTo(edge.from.screen.x, edge.from.screen.y);
         ctx.lineTo(edge.to.screen.x, edge.to.screen.y);
       }
@@ -283,6 +332,7 @@ export class RepositoryOverview {
   pick(point: Point, limit = 6): { node: CodeNode; distance: number } | undefined {
     let closest: CodeNode | undefined;
     for (const marker of this.markers.values()) {
+      if (marker.minScale > this.scale || (this.folder !== undefined && !marker.minScale)) continue;
       const delta = distance(marker.screen, point);
       if (delta < limit) {
         closest = marker.node;

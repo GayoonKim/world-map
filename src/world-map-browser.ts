@@ -2,7 +2,7 @@ import type { CodeNode, CodeRelation, GroupView } from "./graph.js";
 import { flowIncludesFile, type FlowConnection, type ResolvedFlowGraph } from "./flow-graph.js";
 import { buildFileTree, fileTree } from "./file-tree-browser.js";
 import { overlapping, spreadMapItems, type MapArea, type MapPlacement } from "./map-spacing.js";
-import { RepositoryOverview as MapCloud } from "./map-overview.js";
+import { RepositoryOverview as MapCloud, fileScale, labelScale } from "./map-overview.js";
 
 const get = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const regionOf = (path: string) => path.includes("/") ? path.split("/")[0] : "";
@@ -29,8 +29,6 @@ interface Point {
   y: number;
 }
 
-const fileScale = 2;
-const labelScale = (node: CodeNode) => node.kind === "file" ? fileScale : 5;
 interface OverviewScene {
   cloud: MapCloud;
   region: MapArea;
@@ -275,6 +273,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   let movement: { from: Camera; to?: Camera; start: number; zoom: boolean; drawnAt?: number } | undefined;
   let drag: { pointer: number; x: number; y: number; camera: Camera; hit?: ReturnType<typeof pickOverview>; moved: boolean } | undefined;
   const clouds = new Map<string, MapCloud>();
+  let folderCloud: MapCloud | undefined;
   let compactLabels: boolean | undefined;
   let overview: OverviewScene[] = [];
   let manualLinks: { from: Point; to: Point; emphasis: boolean }[] = [];
@@ -371,9 +370,10 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
 
   function visibleFolder(): FolderSelection | undefined {
     if ((flow && flow.layout !== "hierarchy") || !folder) return;
-    if (!selection || (selection.repository === folder.repository && parentPath(selection.node.path) === folder.path)) {
-      return folder;
-    }
+    if (!selection) return folder;
+    if (selection.repository !== folder.repository) return;
+    if (parentPath(selection.node.path) === folder.path) return folder;
+    if (selection.overview && (!folder.path || selection.node.path.startsWith(folder.path + "/"))) return folder;
   }
 
   function markerPoint(element: HTMLElement): Point {
@@ -392,13 +392,12 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     return Math.min(.25, fit(visiblePoints).scale);
   }
 
-  function positionSpatialMarkers(): void {
+  function positionSpatialMarkers(cloud?: MapCloud, occupied: MapArea[] = []): void {
     if (!spatialMarkers.length) return;
     const { x, y, scale } = currentCamera();
     const { width, height } = repositoryOverviewSize;
     const dx = width / 2 + x, dy = height / 2 + y;
     const narrow = repositoryOverview === "narrow";
-    const occupied: MapArea[] = [];
     if (!folderPath.hidden) {
       const stageBounds = stage.getBoundingClientRect();
       const pathBounds = folderPath.getBoundingClientRect();
@@ -409,9 +408,16 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     let shownFiles = 0;
     for (const { element, placement } of spatialMarkers) {
       const { area } = placement;
+      const group = cloud?.groups.get(element.dataset.path ?? "");
+      const px = group ? group.screen.x : placement.x * scale + dx;
+      const py = group ? group.screen.y : placement.y * scale + dy;
+      if (group) {
+        element.style.setProperty("--map-drift-x", `${px - placement.x * scale - dx}px`);
+        element.style.setProperty("--map-drift-y", `${py - placement.y * scale - dy}px`);
+      }
       const onscreen = { ...area,
-        x: placement.x * scale + dx + area.x - placement.x,
-        y: placement.y * scale + dy + area.y - placement.y,
+        x: px + area.x - placement.x,
+        y: py + area.y - placement.y,
       };
       const selected = element.getAttribute("aria-pressed") === "true";
       const file = element.dataset.kind === "file";
@@ -436,7 +442,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     layer.style.setProperty("--map-column-label-width", `${Math.max(24, folderColumnGap * scale - folderRailOffset(scale) - 24)}px`);
     zoomIn.disabled = scale >= maximumScale();
     zoomOut.disabled = scale <= minimumScale();
-    positionSpatialMarkers();
+    if (!layer.hasAttribute("data-folder-graph")) positionSpatialMarkers();
   }
 
   function applyCamera(): void {
@@ -578,6 +584,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     const live = layer.hasAttribute("data-live-overview");
     for (const { cloud, region } of overview) {
       cloud.project(region, camera, origin, now - hiddenTime, reducedMotion.matches);
+      if (cloud.folder !== undefined) positionSpatialMarkers(cloud, occupied);
       const selected = selection?.repository === cloud.repository ? selection.node.id : undefined;
       cloud.draw(ctx, camera.scale, selected);
     }
@@ -590,7 +597,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       const key = pointKey(scene.cloud.repository, node.id);
       if (used.has(key) || (!live && points.has(key) && !points.get(key)?.hasAttribute("data-overview-label"))) return;
       const marker = scene.cloud.markers.get(node.id);
-      if (!marker) return;
+      if (!marker || camera.scale < marker.minScale) return;
       const { screen } = marker;
       if (screen.x < 0 || screen.x > origin.x * 2 || screen.y < 0 || screen.y > origin.y * 2) return;
       let measured = labelWidths.get(node.label);
@@ -759,8 +766,10 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       }
       return center;
     };
-    if (!layer.hasAttribute("data-live-overview")) drawStructureLinks(ctx, bounds, point);
+    const scoped = layer.hasAttribute("data-folder-graph");
+    if (!scoped && !layer.hasAttribute("data-live-overview")) drawStructureLinks(ctx, bounds, point);
     if (overview.length) drawOverview(ctx, now);
+    if (scoped) drawStructureLinks(ctx, bounds, point);
     // 화면 크기가 같으면 별의 위치와 밝기를 같은 픽셀로 유지한다.
     if (skyCanvas.width !== width || skyCanvas.height !== height) {
       skyCanvas.width = width;
@@ -949,7 +958,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     if (drag || event.button !== 0) return;
     const target = event.target instanceof Element ? event.target : undefined;
     const hit = overview.length ? pickOverview(event) : undefined;
-    if (target?.closest("button") && (!hit || target.closest(".map-label"))) return;
+    if (target?.closest("button") && (!hit || target.closest(".map-label, .map-dot"))) return;
     if (target?.closest("button") && hit) event.preventDefault();
     movement = undefined;
     drag = { pointer: event.pointerId, x: event.clientX, y: event.clientY, camera: currentCamera(),
@@ -975,7 +984,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     const current = entry(repository);
     const marker = overview.find(item => item.cloud.repository === repository)?.cloud.markers.get(node.id);
     if (!current?.graph || current.publication !== publication || !marker) return;
-    select(repository, node.id, marker.node, false, layer.hasAttribute("data-live-overview"));
+    select(repository, node.id, marker.node, false, layer.hasAttribute("data-live-overview") || layer.hasAttribute("data-folder-graph"));
   });
   stage.addEventListener("pointercancel", event => {
     if (drag?.pointer === event.pointerId) drag.moved = true;
@@ -1030,8 +1039,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       const current = movement && !movement.zoom ? movement.to : camera;
       // 원문을 닫은 뒤에도 다음 점에서 뒤로 가면 직전에 본 점으로 돌아간다.
       const previous = visits[visitIndex]?.selection;
-      const saved = !selection && previous?.overview && !previous.restoreSource && isFullMap() ? previous : selection;
-      visits[visitIndex] = { folder, selection: saved, beforeFocus, camera: current && cameraSnapshot(current) };
+      if (!selection && previous?.overview && !previous.restoreSource) return;
+      visits[visitIndex] = { folder, selection, beforeFocus, camera: current && cameraSnapshot(current) };
     }
   }
 
@@ -1266,8 +1275,10 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       else compactLabels ??= count > 96;
     }
     const live = fullMap && compactLabels === true;
+    const scoped = activeFolder && !flow && !beforeFocus && (!selected || selected.overview);
     overview = [];
     layer.toggleAttribute("data-live-overview", live);
+    layer.toggleAttribute("data-folder-graph", Boolean(scoped));
     const previousOverview = repositoryOverview;
     const previousSize = repositoryOverviewSize;
     repositoryOverviewSize = { width: stage.clientWidth, height: stage.clientHeight };
@@ -1361,10 +1372,11 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       const nodes = new Map((shownFlowNodes ?? graph.nodes).map(node => [node.id, node]));
       const focus = selected?.repository === repository.id ? selected.node : undefined;
       const focusedPaths = new Set(focus ? [focus.path] : []);
-      const mapCalls = focus && !flow ? graph.relations.filter(relation => (relation.kind === "calls" || relation.kind === "callback") &&
+      const mapCalls = focus && !flow && !scoped ? graph.relations.filter(relation => (relation.kind === "calls" || relation.kind === "callback") &&
         (relation.from === focus.id || relation.to === focus.id)) : [];
       const visible = new Map<string, Map<string, CodeNode>>();
       const structure = new Map<string, { point: Point; nextColumn: boolean }>();
+      let hasChildren = false;
       const folderDots = new Map<string, HTMLElement>([["", anchor]]);
       function add(node: CodeNode, representative = false): void {
         const region = regionOf(node.path);
@@ -1383,7 +1395,11 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
           for (let ancestor = path; ancestor && !expanded.has(ancestor); ancestor = parentPath(ancestor)) expanded.add(ancestor);
         }
         const paths = activeFolder ? activeFolder.repository === repository.id ? [activeFolder.path] : [] : [...expanded].sort();
-        if (activeFolder?.repository === repository.id) denseFolder = tree.get(activeFolder.path)!.files.length > 24;
+        if (activeFolder?.repository === repository.id) {
+          const contents = tree.get(activeFolder.path)!;
+          denseFolder = contents.files.length > 24;
+          hasChildren = contents.folders.size > 0;
+        }
         let startY = center.y + 62;
         if (!showSpatial && !activeFolder && expanded.size === 1) {
           for (const id of overviewFiles.get(repository.id) ?? []) {
@@ -1460,7 +1476,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
         }
         if (focus && hierarchy) {
           for (const node of shownFlowNodes ?? []) if (node.path === focus.path && node.kind !== "file") add(node);
-        } else if (focus) {
+        } else if (focus && !scoped) {
           for (const node of graph.nodes) if (node.kind === "file" && focusedPaths.has(node.path)) add(node);
           add(focus);
           if (focus.kind !== "function") {
@@ -1565,7 +1581,8 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
                 return;
               }
             }
-            select(repository.id, node.id, node, Boolean(expandsFile));
+            const inOverview = Boolean(scoped && (hasChildren || compactLabels || currentCamera().scale >= fileScale));
+            select(repository.id, node.id, node, Boolean(expandsFile), inOverview);
           });
           markersList.append(button);
           points.set(button.dataset.point, button);
@@ -1676,6 +1693,21 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     }
     layer.replaceChildren(...regions);
     if (showSpatial && !live && regions.length) spatialMarkers = spaceRepositoryMarkers(regions, activeFolder);
+    if (scoped && activeFolder) {
+      const item = entry(activeFolder.repository)!;
+      const previous = folderCloud?.repository === activeFolder.repository && folderCloud.folder === activeFolder.path
+        ? folderCloud : undefined;
+      const cloud = previous?.matches(item) ? previous : new MapCloud(item, previous, activeFolder.path);
+      folderCloud = cloud;
+      const positions = new Map<string, Point>();
+      for (const { element, placement } of spatialMarkers) {
+        if (element.dataset.path) positions.set(element.dataset.path, placement);
+      }
+      cloud.anchorTo(positions);
+      const scene = { cloud, cluster: regions[0], region: { x: 0, y: 0, ...repositoryOverviewSize }, labels: [] };
+      overview.push(scene);
+      if (selected && cloud.markers.has(selected.node.id)) overviewButton(scene, selected.node);
+    } else folderCloud = undefined;
     if (fullMap && !live) {
       for (const { repository, graph } of visibleRepositories) {
         const cloud = clouds.get(repository.id);
@@ -1694,7 +1726,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
       for (const label of labels) label.width = label.button.querySelector<HTMLElement>(".map-label")!.offsetWidth;
     }
     if (repositoryOverview) {
-      visiblePoints = Array.from(layer.querySelectorAll<HTMLElement>(".map-position"), markerPoint);
+      visiblePoints = Array.from(layer.querySelectorAll<HTMLElement>(".map-position:not([data-overview-label])"), markerPoint);
       focusPoints = focusedMarkers.map(markerPoint);
     }
     {
@@ -1721,7 +1753,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     expandsFile = false, overview = false): void {
     if (!node) return;
     saveVisit();
-    const openedDetail = spatialMarkers.length > 0;
+    const openedDetail = spatialMarkers.length > 0 && !overview;
     const scale = currentCamera().scale;
     const interruptFocus = Boolean(movement?.to);
     if (interruptFocus) movement = undefined;
@@ -1759,11 +1791,15 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     sourceClosed(repository: string, id: string): void {
       if (selection?.repository !== repository || selection.node.id !== id) return;
       selection.restoreSource = false;
-      if (!selection.overview || !layer.hasAttribute("data-live-overview")) return;
+      if (!selection.overview || (!layer.hasAttribute("data-live-overview") && !layer.hasAttribute("data-folder-graph"))) return;
       saveVisit();
       selection = undefined;
       pulseStart = undefined;
       points.get(pointKey(repository, id))?.setAttribute("aria-pressed", "false");
+      if (folderCloud) {
+        for (const { element } of spatialMarkers) element.removeAttribute("data-dimmed");
+        for (const link of links) link.emphasis = false;
+      }
       paint();
       onSelect();
       updateHistoryControls();
