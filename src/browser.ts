@@ -645,6 +645,7 @@ clearMap.addEventListener("click", () => {
       // 흐름 진입 전에 전체 지도를 보고 있었다면 복원된 카메라를 다시 맞추지 않는다.
       if (worldMap.isFullMap()) {
         worldMap.clear();
+        get("map-stage").focus({ preventScroll: true });
         return;
       }
     }

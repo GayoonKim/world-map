@@ -1587,10 +1587,14 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     assert.equal(await selected.innerText(), "receivePhoto");
     assert.equal(await source.isVisible(), false);
 
-    await page.getByRole("button", { name: "전체 지도 보기" }).click();
+    await page.getByRole("button", { name: "전체 지도 보기" }).press("Enter");
     await expectOverview();
     await page.waitForTimeout(450);
     assert.equal(await mapScale(), overviewScale);
+    const offset = () => page.locator("#map-nodes").evaluate(el => new DOMMatrix(el.style.transform).e);
+    const previousX = await offset();
+    await page.keyboard.press("ArrowRight");
+    assert.ok(Math.abs(await offset() - previousX + 50) < .001);
     await page.locator("#reset-map-view").click();
     await page.getByRole("region", { name: "photo-client", exact: true })
       .getByRole("button", { name: "src", exact: true }).click();
