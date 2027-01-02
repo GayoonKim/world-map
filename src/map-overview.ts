@@ -262,6 +262,15 @@ export class RepositoryOverview {
     }
     ctx.globalAlpha = 1;
     if (focus) {
+      ctx.strokeStyle = "#d5ecff";
+      ctx.lineWidth = 1.4;
+      ctx.beginPath();
+      for (const edge of this.edges) {
+        if (edge.from !== focus && edge.to !== focus) continue;
+        ctx.moveTo(edge.from.screen.x, edge.from.screen.y);
+        ctx.lineTo(edge.to.screen.x, edge.to.screen.y);
+      }
+      ctx.stroke();
       const { x, y } = focus.screen;
       ctx.strokeStyle = "#e2fff5";
       ctx.lineWidth = 1.4;

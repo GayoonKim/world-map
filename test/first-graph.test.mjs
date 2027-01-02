@@ -551,7 +551,60 @@ test("Swift 확장과 클로저는 소유 타입이 확인된 호출만 연결�
   assert.ok((await readPublishedSource(db, replay.id)).unresolvedSites.some(site => site.label === "gateway.send" && site.line === 6));
 });
 
-test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시본을 대조한다", { timeout: 40_000 }, async t => {
+async function observeCallDrawing(page) {
+  await page.addInitScript(() => {
+    window.callCurves = [];
+    const { clearRect, moveTo, quadraticCurveTo, stroke } = CanvasRenderingContext2D.prototype;
+    let origin;
+    let curve;
+    CanvasRenderingContext2D.prototype.clearRect = function (...args) {
+      if (this.canvas.id === "map-edges") window.callCurves = [];
+      return clearRect.apply(this, args);
+    };
+    CanvasRenderingContext2D.prototype.moveTo = function (x, y) {
+      origin = { x, y };
+      curve = undefined;
+      return moveTo.call(this, x, y);
+    };
+    CanvasRenderingContext2D.prototype.quadraticCurveTo = function (cx, cy, endX, endY) {
+      curve = { ...origin, cx, cy, endX, endY };
+      return quadraticCurveTo.call(this, cx, cy, endX, endY);
+    };
+    CanvasRenderingContext2D.prototype.stroke = function (...args) {
+      if (this.canvas.id === "map-edges" && curve && ["#7898c7", "#b6d5ff"].includes(this.strokeStyle)) {
+        window.callCurves.push({ ...curve, dashed: this.getLineDash().length > 0 });
+      }
+      return stroke.apply(this, args);
+    };
+  });
+}
+
+async function checkReadOnlyLinks(page) {
+  const stage = page.locator("#map-stage");
+  const map = page.locator("#world-map");
+  assert.equal(await page.locator("#map-call-targets, .map-call-target, svg path[tabindex]").count(), 0);
+  assert.ok(await page.locator("#map-relations li").count());
+  const before = await map.locator('[aria-pressed="true"]').allTextContents();
+  const point = await stage.evaluate(element => {
+    const rect = element.getBoundingClientRect();
+    for (const curve of window.callCurves) {
+      for (const t of [.5, .4, .6, .3, .7]) {
+        const x = rect.left + (1 - t) ** 2 * curve.x + 2 * t * (1 - t) * curve.cx + t ** 2 * curve.endX;
+        const y = rect.top + (1 - t) ** 2 * curve.y + 2 * t * (1 - t) * curve.cy + t ** 2 * curve.endY;
+        if (document.elementFromPoint(x, y) === element) return { x, y };
+      }
+    }
+  });
+  assert.ok(point, "호출선에서 점이나 이름표와 겹치지 않는 위치를 찾는다.");
+  await page.mouse.click(point.x, point.y);
+  assert.equal(await page.locator("#node-source").isVisible(), false);
+  assert.deepEqual(await map.locator('[aria-pressed="true"]').allTextContents(), before);
+  await stage.focus();
+  await page.keyboard.press("Tab");
+  assert.equal(await page.evaluate(() => document.activeElement?.matches("#map-nodes button")), true);
+}
+
+test("전체 지도에서 호출선은 관계만 표시하고 점으로 원문과 방문 이력을 확인한다", { timeout: 40_000 }, async t => {
   const { root, project, after } = await makeWorkspace(t);
   const repository = join(root, "Example");
   await mkdir(repository);
@@ -589,6 +642,7 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   after.unshift(() => browser.close());
   const page = await browser.newPage({ viewport: { width: 1440, height: 900 }, reducedMotion: "reduce" });
   page.setDefaultTimeout(9_000);
+  await observeCallDrawing(page);
   await page.goto(server.url);
   const map = page.getByRole("region", { name: "코드 그래프" });
   const dialog = page.getByRole("dialog", { name: "코드 원문" });
@@ -596,28 +650,9 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   const location = dialog.locator("#node-source-location");
   const close = dialog.getByRole("button", { name: "코드 창 닫기" });
   const node = name => map.getByRole("button", { name, exact: true });
-  const edge = name => map.locator("#map-call-targets").getByRole("button", { name, exact: true });
-  const select = async name => {
+  const select = async (name, key = "Enter") => {
     if (await dialog.isVisible()) await close.click();
-    await node(name).press("Enter");
-  };
-  const clickEdge = async (name, fractions = [.5, .4, .6, .3, .7, .2, .8]) => {
-    if (await dialog.isVisible()) await close.click();
-    const line = edge(name);
-    await line.waitFor({ state: "visible" });
-    const hit = await line.evaluate((path, fractions) => {
-      const matrix = path.getScreenCTM();
-      const checked = [];
-      for (const fraction of fractions) {
-        const point = path.getPointAtLength(path.getTotalLength() * fraction).matrixTransform(matrix);
-        const target = document.elementFromPoint(point.x, point.y);
-        if (target === path) return { point: { x: point.x, y: point.y } };
-        checked.push([Math.round(point.x), Math.round(point.y), target?.closest("[aria-label], button")?.getAttribute("aria-label") ?? target?.textContent?.trim().slice(0, 60)]);
-      }
-      return { checked, path: path.getAttribute("d") };
-    }, fractions);
-    assert.ok(hit.point, name + " " + JSON.stringify(hit));
-    await page.mouse.click(hit.point.x, hit.point.y);
+    await node(name).press(key);
   };
 
   await node("Controllers").click();
@@ -626,31 +661,26 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   assert.equal(await dialog.locator("#node-source-navigation").count(), 0);
   await select("run()");
   await location.getByText(/Inheritance\.swift:14/).waitFor();
-  assert.equal(await edge(/deliver/).count(), 0);
-
   await select("Sender.swift");
   await node("confirm()").waitFor();
   await select("confirm()");
-  await clickEdge("콜백 confirm() → retry() 호출 근거 20행");
-  await mark.getByText("20", { exact: true }).waitFor();
-  assert.match(await dialog.locator("#node-source-code").textContent(), /self\?\.retry\(\)/);
-  await select("retry()");
+  await location.getByText(/Sender\.swift:/).waitFor();
+  assert.equal(await mark.count(), 0);
+  await close.click();
+  await page.waitForFunction(() => window.callCurves.some(curve => curve.dashed));
+  await checkReadOnlyLinks(page);
+  await select("retry()", "Space");
   await location.getByText(/Sender\.swift:21/).waitFor();
+  assert.equal(await mark.count(), 0);
+  await close.click();
+  assert.equal(await node("retry()").evaluate(element => element === document.activeElement), true);
   await node("뒤로 가기").click();
-  await mark.getByText("20", { exact: true }).waitFor();
+  assert.equal(await node("confirm()").getAttribute("aria-pressed"), "true");
   await node("앞으로 가기").click();
   assert.equal(await node("retry()").getAttribute("aria-pressed"), "true");
-  await dialog.waitFor({ state: "hidden" });
   await select("replay()");
+  await location.getByText(/Sender\+Media\.swift:2/).waitFor();
   await close.click();
-  await edge("replay() → probe() 호출 근거 4행").press("Enter");
-  await mark.getByText("4", { exact: true }).waitFor();
-  assert.match(await location.textContent(), /Sender\+Media\.swift:2/);
-  assert.equal(await mark.evaluate(node => {
-    const marked = node.getBoundingClientRect();
-    const body = node.closest("#node-source-body").getBoundingClientRect();
-    return marked.top >= body.top && marked.bottom <= body.bottom;
-  }), true);
 
   const changed = "\n" + sources.get("Controllers/Sender+Media.swift");
   let requestCaptured;
@@ -667,32 +697,25 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
     await route.fulfill({ response });
   });
   try {
-    await clickEdge("replay() → probe() 호출 근거 4행");
+    await node("replay()").press("Enter");
     await captured;
     await atomicSave(join(repository, "Controllers/Sender+Media.swift"), changed);
-    await dialog.waitFor({ state: "hidden" });
+    await location.getByText(/Sender\+Media\.swift:3/).waitFor();
   } finally {
     releaseResponse();
     await page.unrouteAll({ behavior: "wait" });
   }
-  assert.equal(await dialog.isVisible(), false);
-  await edge("replay() → probe() 호출 근거 5행").waitFor();
-  assert.equal(await edge("replay() → probe() 호출 근거 4행").count(), 0);
-  await clickEdge("replay() → probe() 호출 근거 5행");
-  await mark.getByText("5", { exact: true }).waitFor();
-  await close.click();
+  assert.match(await location.textContent(), /Sender\+Media\.swift:3/);
+  assert.equal(await mark.count(), 0);
   await select("Recursive.swift");
   await select("walk()");
-  for (const line of [7, 8, 9]) {
-    await clickEdge("walk() → walk() 호출 근거 " + line + "행");
-    await mark.getByText(String(line), { exact: true }).waitFor();
-  }
+  await close.click();
+  await page.waitForFunction(() => document.querySelectorAll("#map-relations li").length >= 3);
+  assert.equal(await map.locator("#map-relations li").filter({ hasText: "walk() → walk()" }).count(), 3);
   await select("Recursive.swift");
   await select("begin()");
-  assert.equal(await edge("begin() → ping() 호출 근거 3행").count(), 1);
-  await clickEdge("begin() → ping() 호출 근거 3행");
-  await mark.getByText("3", { exact: true }).waitFor();
   await close.click();
+  assert.equal(await map.locator("#map-relations li").filter({ hasText: "begin() → ping()" }).count(), 1);
   await select("Overlap.swift");
   await close.click();
   const graphNodes = map.locator("#map-nodes");
@@ -713,11 +736,8 @@ test("지도 호출선에서 원문 근거를 열고 방문 이력과 새 게시
   await page.addStyleTag({ url: fixtureStyle });
   await map.getByRole("button", { name: "축소", exact: true }).click();
   await page.evaluate(() => new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(resolve))));
-  for (const [from, to, line] of [["prepare", "bundle", 2], ["bundle", "stage", 3], ["stage", "store", 4]]) {
-    await clickEdge(from + "() → " + to + "() 호출 근거 " + line + "행", [.5]);
-    await mark.getByText(String(line), { exact: true }).waitFor();
-  }
-  await close.click();
+  await page.waitForFunction(() => window.callCurves.length >= 3);
+  await checkReadOnlyLinks(page);
   const selectedLabel = graphNodes.locator('[aria-pressed=true] .map-label');
   assert.equal(await selectedLabel.evaluate(label => getComputedStyle(label).boxShadow), "none");
   assert.equal(await page.getByRole("searchbox", { name: "기능 검색" }).inputValue(), "");
@@ -1496,6 +1516,7 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     const page = await browser.newPage({ viewport: { width: 1280, height: 850 }, reducedMotion: "reduce" });
     page.setDefaultTimeout(8_000);
     const call = await trackPageTools(page);
+    await observeCallDrawing(page);
     const map = page.waitForResponse(async response => response.url().endsWith("/api/group") && response.ok() &&
       (await response.json()).repositories.filter(entry => entry.publication).length === 3);
     await page.goto(server.url);
@@ -1536,8 +1557,12 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
       "photo-client / handleFailure → photo-client / retryPhoto (재전송)",
       "photo-client / retryPhoto → photo-client / sendPhoto (기존 전송 재사용)",
     ]);
+    await page.waitForFunction(() => window.callCurves.length > 0);
+    await checkReadOnlyLinks(page);
+    const flowScale = await page.locator("#map-nodes").evaluate(el => new DOMMatrix(el.style.transform).a);
     await expectSource("sendPhoto", /photo-client \/ src\/photo\.ts:4/, 'fetch("/images"');
     await page.getByRole("button", { name: "코드 창 닫기" }).press("Escape");
+    assert.equal(await page.locator("#map-nodes").evaluate(el => new DOMMatrix(el.style.transform).a), flowScale);
     await expectSource("receivePhoto", /photo-backend \/ src\/routes\.ts:3/, "res.sendStatus(202)");
     await showTasks(page);
     await openTask(page, task.title);
@@ -3042,6 +3067,44 @@ test("움직이는 전체 지도에서 누른 순간의 점만 선택하고 끌�
     await page.getByRole("button", { name: "선택 해제" }).click();
     await active.waitFor({ state: "detached" });
   }
+  const markers = page.locator("#map-nodes");
+  const visibleNames = kind => markers.locator(`[data-kind="${kind}"] .map-label:visible`);
+  const zoomIn = page.getByRole("button", { name: "확대", exact: true });
+  const zoomOut = page.getByRole("button", { name: "축소", exact: true });
+  const dialog = page.getByRole("dialog", { name: "코드 원문" });
+  await page.emulateMedia({ reducedMotion: "reduce" });
+  await page.getByRole("button", { name: "초기화", exact: true }).click();
+  await visibleNames("folder").first().waitFor();
+  assert.equal(await visibleNames("function").count(), 0);
+  for (let i = 0; i < 3; i++) await zoomIn.click();
+  await visibleNames("file").first().waitFor();
+  assert.equal(await visibleNames("function").count(), 0);
+  for (let i = 0; i < 4; i++) await zoomIn.click();
+  await visibleNames("function").first().waitFor();
+  const names = await visibleNames("function").evaluateAll(items => items.map(item => item.textContent));
+  assert.ok(names.length > 1);
+  const camera = () => markers.evaluate(el => el.style.transform);
+  const before = await camera();
+  const firstFunction = markers.getByRole("button", { name: names[0], exact: true });
+  await firstFunction.press("Enter");
+  await dialog.getByRole("heading", { name: names[0], exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  assert.equal(await camera(), before);
+  assert.equal(await firstFunction.evaluate(el => el === document.activeElement), true);
+  const secondFunction = markers.getByRole("button", { name: names[1], exact: true });
+  await secondFunction.press("Space");
+  await dialog.getByRole("heading", { name: names[1], exact: true }).waitFor();
+  await page.keyboard.press("Escape");
+  await page.getByRole("button", { name: "뒤로 가기", exact: true }).click();
+  assert.equal(await camera(), before);
+  assert.equal(await firstFunction.getAttribute("aria-pressed"), "true");
+  await page.getByRole("button", { name: "선택 해제" }).click();
+  for (let i = 0; i < 4; i++) await zoomOut.click();
+  await visibleNames("function").first().waitFor({ state: "detached" });
+  await visibleNames("file").first().waitFor();
+  for (let i = 0; i < 3; i++) await zoomOut.click();
+  await visibleNames("file").first().waitFor({ state: "detached" });
+  assert.equal(await page.evaluate(() => window.currentMap.markers.size), 129);
 });
 
 test("전체 지도에서 저장소와 폴더를 묶고 폴더 안의 긴 파일 이름을 온전히 읽고 연다", { timeout: 35_000 }, async (t) => {
