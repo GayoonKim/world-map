@@ -1538,6 +1538,12 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
     const failure = clientLocation("handleFailure", 8), retry = clientLocation("retryPhoto", 11);
     const receive = serverLocation("receivePhoto", 3);
     const flowName = "사진 전송과 재전송";
+    const mapScale = () => page.locator("#map-nodes").evaluate(el => new DOMMatrix(el.style.transform).a);
+    const initialScale = await mapScale();
+    await page.locator("#zoom-map-in").click();
+    await page.waitForFunction(scale => Math.abs(new DOMMatrix(document.querySelector("#map-nodes").style.transform).a -
+      scale * 1.3) < .00001, initialScale);
+    const overviewScale = await mapScale();
     const showFlow = () => call("show_code_flow", { title: flowName, start: attach, segments: [
       { kind: "call", from: attach, to: send },
       { kind: "request", from: send, to: receive, request: clientLocation("fetch", 6), route: serverLocation("app.post", 4) },
@@ -1583,6 +1589,9 @@ test("Chrome MCP에서 앱과 서버 흐름, 실패와 재전송, 원문 및 전
 
     await page.getByRole("button", { name: "전체 지도 보기" }).click();
     await expectOverview();
+    await page.waitForTimeout(450);
+    assert.equal(await mapScale(), overviewScale);
+    await page.locator("#reset-map-view").click();
     await page.getByRole("region", { name: "photo-client", exact: true })
       .getByRole("button", { name: "src", exact: true }).click();
     await expectSource("photo.ts", /photo-client \/ src\/photo\.ts:1/, "attachPhoto");

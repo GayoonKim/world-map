@@ -1183,7 +1183,11 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     return slots.sort((a, b) => priority(a) - priority(b));
   }
 
-  function render(): void {
+  function isFullMap(): boolean {
+    return !flow && !visibleFolder() && !beforeFocus && (!selection || Boolean(selection.overview));
+  }
+
+  function render(restoredCamera = false): void {
     map.hidden = !view.repositories.some(item => item.graph);
     folderColumns = availableFolderColumns();
     const active = document.activeElement;
@@ -1243,7 +1247,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     renderFolderPath(activeFolder);
     const visibleRepositories = view.repositories.filter(({ repository: { id } }) =>
       (!flow || flowNodes.has(id)) && (!activeFolder || id === activeFolder.repository || id === selected?.repository));
-    const fullMap = !flow && !activeFolder && !beforeFocus && (!selected || selected.overview);
+    const fullMap = isFullMap();
     if (fullMap) {
       let count = 0;
       for (const item of visibleRepositories) {
@@ -1276,9 +1280,9 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
     layer.toggleAttribute("data-multiple-repositories", showMultiple);
     if (repositoryOverview) layer.dataset.repositoryOverview = repositoryOverview;
     else delete layer.dataset.repositoryOverview;
-    if (previousOverview !== repositoryOverview && (previousOverview || repositoryOverview)) {
+    if (!restoredCamera && previousOverview !== repositoryOverview && (previousOverview || repositoryOverview)) {
       camera = movement = undefined;
-    } else if (previousOverview && repositoryOverview && camera) {
+    } else if (!restoredCamera && previousOverview && repositoryOverview && camera) {
       const dx = (previousSize.width - repositoryOverviewSize.width) / 2;
       const dy = (previousSize.height - repositoryOverviewSize.height) / 2;
       if (dx || dy) {
@@ -1731,6 +1735,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
   }
 
   return {
+    isFullMap,
     openFolder,
     keepFileVisible(repository: string, id: string, pane: DOMRect): void {
       if (selection?.repository !== repository || selection.node.id !== id) return;
@@ -1876,7 +1881,7 @@ export function showWorldMap(onSelect: (selection?: Selection, trigger?: HTMLBut
           camera = movement = undefined;
         }
       }
-      if (changed) render();
+      if (changed) render(flowChanged && !nextFlow && camera !== undefined);
       if (recovered && selection) {
         camera = keepSelectionInFrame();
         applyCamera();
